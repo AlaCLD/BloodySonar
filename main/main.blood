@@ -56,6 +56,7 @@ pub fn main() -> u8 {
                         .Ok(x) => {
                             let start = ui.Start { tray, quiet, settings: first_settings(quiet), file: "${win.folder()}\\settings.json" }
                             let settings = start.settings.clone()
+                            if settings.start_with_windows && !quiet { app.keep_starting_with_windows() }
                             let real = std.sync.Mutex.new(move x)
                             // the window gets a thread, and what makes the sound stays on this one
                             let front = Front { brain: brain.share(), start: move start }
@@ -121,7 +122,7 @@ priv fn wait_for_turn(tray: bool) -> Option<app.Only> needs { win.Win } {
     for _ in 0u64..80 {
         let only = app.Only.take(250)
         if only is .Some(_) { return only }
-        let h = win.Win.window_find(win.wide(ui.class_name()), 0)
+        let h = win.Win.window_find(0, 0, win.wide(ui.class_name()), 0)
         if h != 0 {
             if !tray {
                 let pid: u32 = 0

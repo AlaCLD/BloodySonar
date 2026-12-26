@@ -1809,3 +1809,19 @@ test "the notes of the first version can be read" {
     // and the other way round
     assert(std.json.encode(m) == text)
 }
+
+test "after an update Windows starts the new version" {
+    // a corner of the registry that Windows empties at sign-out
+    let (key, name) = ("Volatile Environment", "BloodySonarTest")
+    provide { std.Unsafe } { provide { win.Win } {
+        let _ = win.Win.reg_drop(audio.USER, win.wide(key), win.wide(name))
+        // somebody who has removed the entry doesn't get it back
+        assert !renew_entry(key, name, "--tray")
+        assert audio.registry_text(audio.USER, key, name) == .None
+        assert audio.set_registry_text(audio.USER, key, name, "\"C:\\Old\\Tizbas.exe\" --tray")
+        assert renew_entry(key, name, "--tray")
+        assert audio.registry_text(audio.USER, key, name) == .Some("\"${win.own_path()}\" --tray")
+        assert !renew_entry(key, name, "--tray")
+        let _ = win.Win.reg_drop(audio.USER, win.wide(key), win.wide(name))
+    } }
+}

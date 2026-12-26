@@ -7,7 +7,7 @@ A free equalizer, mixer and microphone processor for everything Windows plays, i
 - **Device profiles**. Every output has its own correction equalizer and preamp on top of the channels, and they switch by themselves when the output changes or is plugged in. One device can hold several profiles, for example one for each pair of headphones on the same DAC, and a profile can bring its own set of channel sounds.
 - **Microphone** with DeepFilterNet 3 noise removal, noise gate, compressor, low cut, equalizer and preamp. Every microphone remembers its own settings.
 - **Smart volume** and **spatial sound** for each channel, for headphones and for speakers, with 7.1 input where the silent device offers it.
-- **Themes**: Graphite, Blood, Dot matrix, Arctic, Tube amp, Forest, Neon and Daylight, one click each in the settings. Dot matrix writes its headings and meters in dots. The icons in the taskbar and the notification area go along. [This is what they look like](docs/themes.png).
+- **Themes**: Graphite, Blood, Dot matrix, Arctic, Tube amp, Forest, Neon and Daylight, one click each in the settings. Dot matrix writes its headings and meters in dots. The icons in the taskbar and the notification area go along. [This is what they look like](docs/themes.png), and [these are the icons](docs/icons.png).
 - **BloodySonar in every program**: on request it adds "BloodySonar - Gaming", "Chat", "Media", "Aux" and "Microphone" to Windows, for programs that let you pick a device.
 - **Presets**: built in, your own, or brought over from SteelSeries Sonar. The equalizer text of AutoEq, squig.link and Equalizer APO can be pasted and copied.
 
@@ -20,14 +20,16 @@ Everything starts out neutral: flat equalizers, no boost, and every effect off. 
 
 ## Getting started
 
-1. [Build it](#building). There is nothing to install.
+1. Download `BloodySonar.exe` from the [latest release](https://github.com/AlaCLD/BloodySonar/releases/latest) and put it where it can stay. There is nothing to install.
 2. Start it. The program isn't signed, so Windows may say that it protected your PC. *More info > Run anyway* starts it.
 3. If you use SteelSeries Sonar, switch it off first. Two mixers fight over the default device.
 4. Choose where you listen, and turn it on with the button at the bottom left.
 
 It is made for 64-bit Windows 11. A recent Windows 10 should do as well, but has not been tried. The interface speaks English and Turkish, and starts in the language of Windows if it can.
 
-It was called Tizbas until version 2.0, and began as a program in Rust. The folder with the settings still has that name, so both use the same ones. It is new and has run on very few PCs. If something is wrong on yours, an issue with the log is a great help. It never connects to the internet.
+It was called Tizbas until version 2.0, and began as a program in Rust. The folder with the settings still has that name, so both use the same ones, and only one of them runs at a time. Coming from Tizbas, quit it from the icon in the notification area, start BloodySonar, and delete `Tizbas.exe`. If it was started together with Windows, BloodySonar takes that over.
+
+It is new and has run on very few PCs. If something is wrong on yours, an issue with the log is a great help. It never connects to the internet.
 
 ## How it works
 
@@ -51,12 +53,12 @@ Whoever has used Sonar before starts with the output and the microphone that wer
 
 They are found automatically and can be chosen in the settings:
 
-1. **BloodySonar' own devices**, if they were added in the settings.
+1. **BloodySonar's own devices**, if they were added in the settings.
 2. **The devices of SteelSeries Sonar**, as long as Sonar itself is switched off. Channels go to the device of the same name, so programs that are still set to "SteelSeries Sonar - Chat" keep working. Sonar's plugin also plays them on the speakers by itself, even after Sonar was closed, which would be heard as an echo of everything. BloodySonar mutes that while it uses them.
 3. **Virtual devices and digital outputs that are switched off in Windows**, such as "Steam Streaming Speakers" or an unused optical output. BloodySonar switches them on while it runs.
 4. **Anything else you pick**, such as the headphone socket of a microphone or a monitor without speakers. It should have nothing plugged in: BloodySonar mutes it only if the device can do that itself, because Windows' own mute would silence the sound for BloodySonar too. While BloodySonar is off such a device stays switched off in Windows, because a program that was sent there would play into nothing. Set the channel to *Automatic* to get it back.
 
-### BloodySonar' own devices
+### BloodySonar's own devices
 
 A sound device needs a driver, and Windows only loads drivers that Microsoft has signed. Steam brings one along that does what is needed: it plays into nothing, and has a recording end where the same sound comes out again. Any number of devices can share a driver, so *Settings > BloodySonar in every program > Add devices* makes five more of them, with names of their own. Steam's device stays as it is.
 
@@ -111,7 +113,7 @@ Run `build.bat`. It needs [Blood](https://github.com/anomalyco/blood) 0.0.23 and
 | `BloodySonar.exe` | Opens the window, or brings the running one to the front |
 | `BloodySonar.exe --tray` | Starts with only the icon in the notification area |
 | `BloodySonar.exe --recover` | Puts Windows back in order after a crash |
-| `BloodySonar.exe --devices add` or `remove` | Adds or removes BloodySonar' own devices. Needs administrator rights |
+| `BloodySonar.exe --devices add` or `remove` | Adds or removes BloodySonar's own devices. Needs administrator rights |
 | `BloodySonar.exe --quiet` | For checks: everything works as usual, but nobody gets to see the window |
 
 ### Source

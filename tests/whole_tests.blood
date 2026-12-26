@@ -11,13 +11,17 @@ fn window_side(move x: Opening) -> str needs { win.Win, std.sys.Threads } {
     }
 }
 
-/// The window of this very program.
+/// The window of this very program. Other tests and trials may have one of the same kind above it.
 fn own_window() -> u64 needs { win.Win } {
     for _ in 0u64..400 {
-        let h = win.Win.window_find(win.wide(ui.class_name()), 0)
-        let pid: u32 = 0
-        if h != 0 { let _ = win.Win.window_pid(h, mut pid) }
-        if h != 0 && pid == win.Win.own_pid() { return h }
+        let h: u64 = 0
+        for _ in 0u64..50 {
+            h = win.Win.window_find(0, h, win.wide(ui.class_name()), 0)
+            if h == 0 { break }
+            let pid: u32 = 0
+            let _ = win.Win.window_pid(h, mut pid)
+            if pid == win.Win.own_pid() { return h }
+        }
         win.Win.sleep(10)
     }
     0

@@ -170,7 +170,7 @@ pub shareable extern service Win {
     fn window_place(h: u64, after: u64, x: i32, y: i32, w: i32, hi: i32, flags: u32) -> i32 = "SetWindowPos";
     fn window_valid(h: u64, at: u64) -> i32 = "ValidateRect";
     fn window_look(h: u64, what: u32, @ptr v: [u32], n: u32) -> i32 = "DwmSetWindowAttribute";
-    fn window_find(@ptr class: [u16], title: u64) -> u64 = "FindWindowW";
+    fn window_find(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
     fn window_pid(h: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
     fn window_let_front(pid: u32) -> i32 = "AllowSetForegroundWindow";
     fn window_around(@ptr mut at: [i32], style: u32, menu: i32, look: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi";

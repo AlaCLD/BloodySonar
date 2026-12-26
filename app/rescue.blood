@@ -296,6 +296,20 @@ priv fn set_entry(key: str, name: str, arg: str, on: bool) -> bool needs { win.W
 /// Starts BloodySonar together with Windows, or stops doing so.
 pub fn start_with_windows(on: bool) -> bool needs { win.Win } { set_entry(RUN, "Tizbas", "--tray", on) }
 
+/// After an update the program may have another name or place, and Windows would go on starting the one before.
+pub fn keep_starting_with_windows() needs { win.Win } {
+    if win.variable("TIZBAS_FOLDER") == "" && renew_entry(RUN, "Tizbas", "--tray") { win.note("Windows starts this version from now on") }
+}
+
+/// Has an entry start this program instead of another one. Leaves it alone if somebody has removed it.
+pub fn renew_entry(key: str, name: str, arg: str) -> bool needs { win.Win } {
+    let mine = "\"${win.own_path()}\" $arg"
+    match audio.registry_text(audio.USER, key, name) {
+        .Some(now) => now != mine && audio.set_registry_text(audio.USER, key, name, mine)
+        .None => false
+    }
+}
+
 /// Cleans up at the next sign-in in case the PC goes down while BloodySonar is on.
 pub fn clean_up_at_sign_in(on: bool) -> bool needs { win.Win } { set_entry(RUN_ONCE, "TizbasCleanUp", "--recover", on) }
 
