@@ -105,7 +105,8 @@ priv fn ear_x(right: bool) -> f64 {
 }
 priv fn ear_y() -> f64 { radians(EAR_ANGLE).cos() }
 
-priv fn ears_new(rate: f64) -> Ears {
+/// The ears alone, for sounds whose directions are worked out one by one.
+priv fn ears_plain(rate: f64) -> Ears {
     // Evens out the tone of ordinary front speakers, so switching this on moves the sound
     // instead of recolouring it.
     let eq: Vec<f64> = []
@@ -117,7 +118,11 @@ priv fn ears_new(rate: f64) -> Ears {
         }
         eq.push((2.0 / e).sqrt())
     }
-    let ears = Ears { table: [], rate, eq: move eq, fft: RealFft.new(TAPS) }
+    Ears { table: [], rate, eq: move eq, fft: RealFft.new(TAPS) }
+}
+
+priv fn ears_new(rate: f64) -> Ears {
+    let ears = ears_plain(rate)
     for b in 0..BOUNCES {
         for s in 0..=DIRECTIONS {
             let h = impulse(mut ears, (s.to_f64() * PI / DIRECTIONS.to_f64()).cos(), 1.6, b.to_f64(), 0.0)
@@ -284,6 +289,39 @@ priv fn impulses(shape: RoomShape, chans: u64, rate: f64) -> Vec<f32> {
         for i in from..from + 2 * len { out[i] *= k }
     }
     out
+}
+
+/// What makes a noise on the floor is heard from where it is: around you, and from below. Nothing comes
+/// back from any walls.
+pub struct Floor { ears: Ears, rate: f64 }
+
+pub fn Floor.new(rate: f64) -> Floor { Floor { ears: ears_plain(rate), rate } }
+
+/// Puts a sound down `around` you (radians, to the right) and `away` metres. It goes into the loop `out`
+/// from sample `start` on.
+pub fn Floor.put(mut f: Floor, dry: [f32], around: f64, away: f64, mut out: [f32], start: u64) {
+    let n: u64 = 1024
+    while n < dry.len() + TAPS { n *= 2 }
+    let fft = RealFft.new(n)
+    let x: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..dry.len() { x[i] = dry[i] }
+    let what: Vec<C32> = Vec.filled(n / 2 + 1, C32 {})
+    fft.forward(x, mut what)
+    let way: Vec<C32> = Vec.filled(n / 2 + 1, C32 {})
+    // the ears are a metre and a half above the floor
+    let d = std.f64.hypot(away, 1.5)
+    let rear = (-around.cos()).max(0.0)
+    let total = out.len() / 2
+    for e in 0u64..2 {
+        let h = impulse(mut f.ears, away * (around.sin() * ear_x(e == 1) + around.cos() * ear_y()) / d, d, 0.0, rear)
+        // the ear flap takes something out of what comes from below
+        let notch = bump(6300.0 + 500.0 * rear.to_f32(), 2.0, -5.0, f.rate.to_f32())
+        for i in 0..n { x[i] = if i < TAPS { notch.go(h[i]) * (1.9 / d).to_f32() } else { 0.0 } }
+        fft.forward(x, mut way)
+        for k in 0..way.len() { way[k] = what[k].mul(way[k]) }
+        fft.inverse(way, mut x)
+        for i in 0..dry.len() + TAPS { out[2 * ((start + i) % total) + e] += x[i] }
+    }
 }
 
 priv fn sum_squares(x: [f32]) -> f32 {

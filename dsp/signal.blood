@@ -15,7 +15,7 @@ pub fn make_sound(kind: TestSound, rate: f64) -> Vec<f32> {
     let r = rate.to_f32()
     let (s, level): (Vec<f32>, f32) = match kind {
         .Music => (music(r), 0.5)
-        .Steps => (steps(r), 0.45)
+        .Steps => (footsteps(rate, RUNNING), 0.5)
         .Sweep => (sweep(r), 0.16)
         .Noise => (pink(r), 0.32)
     }
@@ -117,36 +117,6 @@ priv fn music(rate: f32) -> Vec<f32> {
             add(mut out, rate, (b + echo) * beat, pan, 0.8) { t =>
                 let m = (t * f * 2.0 * TAU32).sin() * 1.6 * (-t * 7.0).exp()
                 (t * f * TAU32 + m).sin() * (-t * 5.0).exp() * (t * 800.0).min(1.0) * 0.16 * gain
-            }
-        }
-    }
-    out
-}
-
-/// Someone walking a circle around you.
-priv fn steps(rate: f32) -> Vec<f32> {
-    let gap: f32 = 0.52
-    let out: Vec<f32> = Vec.filled((16.0 * gap * rate).to_u64() * 2, 0.0)
-    let rng = Rng.new(0x57E95001)
-    let feet: [(f32, f32); 2] = [(0.0, 1.0), (0.085, 0.55)]
-    for i in 0u64..16 {
-        let around = i.to_f32() / 16.0 * TAU32
-        let pan = around.sin()
-        let near = 0.75 + 0.25 * around.cos()
-        let weight: f32 = if i % 2 == 0 { 1.0 } else { 0.88 }
-        for (late, part) in feet {
-            let lp: f32 = 0.0
-            let lp2: f32 = 0.0
-            let ph: f32 = 0.0
-            let grit = 0.10 + 0.05 * rng.next().abs()
-            add(mut out, rate, i.to_f32() * gap + late, pan * 0.95, 0.22) { t =>
-                let n = rng.next()
-                lp += (n - lp) * 0.42
-                lp2 += (lp - lp2) * 0.06
-                ph += (72.0 + 60.0 * (-t * 60.0).exp()) / rate
-                let thud = (ph * TAU32).sin() * (-t * 34.0).exp() * 0.8
-                let scrape = (lp - lp2) * ((-t * 55.0).exp() * 0.7 + (-t * 16.0).exp() * grit)
-                (thud + scrape) * near * weight * part
             }
         }
     }

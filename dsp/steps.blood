@@ -1,0 +1,209 @@
+/// Footsteps, made from what happens under a shoe.
+///
+/// The heel comes down, the weight rolls over the sole, the ball of the foot lands, and at the end the
+/// toes push off. Everything that can be heard comes from that: the force sets off the shoe and the
+/// floor, grit gets crushed grain by grain, and rubber drags over concrete. No two steps are alike.
+namespace dsp
+
+/// Who walks, and on what.
+pub struct Shoe {
+    /// Seconds from one step to the next, and how many it takes to go around you once.
+    pub gap: f32
+    pub count: u64
+    /// When the ball of the foot lands and the toes push off, seconds after the heel.
+    pub ball_at: f32
+    pub push_at: f32
+    /// How hard they do that, compared with the heel.
+    pub ball: f32
+    pub push: f32
+    /// How quickly the weight moves on. 1 is a walk.
+    pub pace: f32
+    /// How long the heel takes to stop, seconds. Hard ones are quick.
+    pub give: f32
+    /// How strongly shoe and floor answer around 80, 120, 180, 270, 400, 600, 900, 1350, 2000 and 3000 Hz, and how long they ring.
+    pub body: [f32; 10]
+    pub ring: f32
+    /// The parts: thump and knock, the edge of the heel, grit, rubber, clothes.
+    pub thump: f32
+    pub click: f32
+    pub grit: f32
+    pub rub: f32
+    pub cloth: f32
+}
+
+pub const RUNNING: Shoe = Shoe {
+    gap: 0.335, count: 24, ball_at: 0.036, push_at: 0.165, ball: 0.72, push: 0.2, pace: 0.62, give: 0.0021
+    body: [0.75, 1.0, 0.95, 0.7, 0.55, 0.5, 0.5, 0.5, 0.45, 0.35], ring: 2.6
+    thump: 1.0, click: 0.5, grit: 1.0, rub: 0.5, cloth: 0.05
+}
+
+/// Somebody walks a circle around you, as one loop of interleaved stereo.
+pub fn footsteps(rate: f64, shoe: Shoe) -> Vec<f32> {
+    let total = (shoe.gap.to_f64() * shoe.count.to_f64() * rate).to_u64()
+    let out: Vec<f32> = Vec.filled(total * 2, 0.0)
+    let floor = Floor.new(rate)
+    let rng = Rng.new(0x57E95001)
+    for i in 0..shoe.count {
+        let foot: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let dry = one_step(mut rng, rate.to_f32(), shoe, foot)
+        // left and right foot are not on the same line, and nobody keeps time like a clock
+        let around = i.to_f64() / shoe.count.to_f64() * TAU + foot.to_f64() * 0.05
+        let away = 1.9 - 0.35 * around.cos() + 0.12 * rng.next().to_f64()
+        let start = ((i.to_f64() + 0.02 + 0.018 * rng.next().to_f64()) * shoe.gap.to_f64() * rate).to_u64()
+        floor.put(dry, around, away, mut out, start)
+    }
+    out
+}
+
+/// A filter of the simplest kind, for one second-order peak or a resonance.
+@derive(Copy)
+pub struct Two { b0: f32 = 1.0, b1: f32 = 0.0, b2: f32 = 0.0, a1: f32 = 0.0, a2: f32 = 0.0, x1: f32 = 0.0, x2: f32 = 0.0, y1: f32 = 0.0, y2: f32 = 0.0 }
+
+pub fn Two.go(mut t: Two, x: f32) -> f32 {
+    let y = t.b0 * x + t.b1 * t.x1 + t.b2 * t.x2 - t.a1 * t.y1 - t.a2 * t.y2
+    t.x2 = t.x1
+    t.x1 = x
+    t.y2 = t.y1
+    t.y1 = y
+    y
+}
+
+/// Lets through what is around `hz`, at its own level.
+priv fn around(hz: f32, q: f32, rate: f32) -> Two {
+    let w = TAU32 * (hz / rate).min(0.45)
+    let a = w.sin() / (2.0 * q)
+    let n = 1.0 / (1.0 + a)
+    Two { b0: a * n, b2: -a * n, a1: -2.0 * w.cos() * n, a2: (1.0 - a) * n }
+}
+
+/// Raises or lowers what is around `hz`.
+pub fn bump(hz: f32, q: f32, db: f32, rate: f32) -> Two {
+    let w = TAU32 * (hz / rate).min(0.45)
+    let g = db_to_lin(db * 0.5)
+    let a = w.sin() / (2.0 * q)
+    let n = 1.0 / (1.0 + a / g)
+    Two { b0: (1.0 + a * g) * n, b1: -2.0 * w.cos() * n, b2: (1.0 - a * g) * n, a1: -2.0 * w.cos() * n, a2: (1.0 - a / g) * n }
+}
+
+/// Lets through what is below `hz`.
+priv fn below(hz: f32, q: f32, rate: f32) -> Two {
+    let w = TAU32 * (hz / rate).min(0.45)
+    let a = w.sin() / (2.0 * q)
+    let n = 1.0 / (1.0 + a)
+    let b = (1.0 - w.cos()) * n
+    Two { b0: b * 0.5, b1: b, b2: b * 0.5, a1: -2.0 * w.cos() * n, a2: (1.0 - a) * n }
+}
+
+priv fn pole(hz: f32, rate: f32) -> f32 { 1.0 - (-TAU32 * hz / rate).exp() }
+
+/// How a load comes and goes: up within `rise`, and then away with `fall`.
+priv fn weight_at(t: f32, rise: f32, fall: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t < rise { (0.5 - 0.5 * (t / rise * PI32).cos()) } else { (-(t - rise) / fall).exp() }
+}
+
+/// One step, heard from nowhere in particular. `foot` is -1 for the left one.
+priv fn one_step(mut rng: Rng, rate: f32, shoe: Shoe, foot: f32) -> Vec<f32> {
+    let len = ((shoe.push_at + 0.24 * shoe.pace + 0.05) * rate).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(len)
+    let z = shoe.pace
+    let force = db_to_lin(1.6 * rng.next())
+    let lead: f32 = 0.004
+    let ball_at = lead + shoe.ball_at * (1.0 + 0.16 * rng.next())
+    let push_at = lead + shoe.push_at * (1.0 + 0.08 * rng.next())
+    let ball = shoe.ball * db_to_lin(2.0 * rng.next())
+    let push = shoe.push * db_to_lin(3.0 * rng.next())
+    // the shoe and the floor. Every step finds another spot and tilts a little differently
+    let notes: [f32; 10] = [80.0, 120.0, 180.0, 270.0, 400.0, 600.0, 900.0, 1350.0, 2000.0, 3000.0]
+    let heel_body: [Two; 10] = [Two {}; 10]
+    let ball_body: [Two; 10] = [Two {}; 10]
+    let heel_mix: [f32; 10] = [0.0; 10]
+    let ball_mix: [f32; 10] = [0.0; 10]
+    for i in 0u64..10 {
+        let hz = notes[i] * (1.0 - 0.03 * foot) * (1.0 + 0.13 * rng.next())
+        heel_body[i] = around(hz, shoe.ring * (1.0 + 0.25 * rng.next()), rate)
+        ball_body[i] = around(hz * 0.88 * (1.0 + 0.06 * rng.next()), shoe.ring * 0.8, rate)
+        // narrow ones take less out of a blow, so they get more
+        let even = (400.0 / notes[i]).sqrt()
+        heel_mix[i] = shoe.body[i] * db_to_lin(3.5 * rng.next()) * even
+        ball_mix[i] = shoe.body[i] * db_to_lin(3.5 * rng.next()) * even * (if i > 5 { 0.6 } else { 1.0 })
+    }
+    // where shoe and grit rub, some tones come out more than others
+    let color = bump(3100.0 * (1.0 + 0.22 * rng.next()), 1.1, 4.5, rate)
+    let color2 = bump(6400.0 * (1.0 + 0.2 * rng.next()), 1.4, 3.0 * rng.next(), rate)
+    // rubber and dust are soft: the higher, the less gets out
+    let dull = below(7600.0 * (1.0 + 0.18 * rng.next()), 0.62, rate)
+    let bright = pole(13000.0, rate)
+    let edges: [f32; 3] = [lead, lead + 0.0032 + 0.002 * rng.next(), ball_at + 0.003 * rng.next()]
+    let edge_level: [f32; 3] = [1.0, 0.45 + 0.3 * rng.next(), ball * 0.35]
+    let (rough, small, large, coarse, fine, fine2, drag, slip, soft, cloth, cloth2): (f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let (k_rough, k_coarse, k_fine) = (pole(4200.0, rate), pole(900.0, rate), pole(2600.0, rate))
+    let (k_drag, k_slip, k_cloth, k_cloth2) = (pole(5200.0, rate), pole(70.0, rate), pole(2600.0, rate), pole(350.0, rate))
+    let (small_gone, large_gone) = ((-1.0 / (0.00028 * rate)).exp(), (-1.0 / (0.0015 * rate)).exp())
+    let (coarse2, drag2): (f32, f32) = (0.0, 0.0)
+    let k_wide = pole(4800.0, rate)
+    let k_low = pole(55.0, rate)
+    // noise spreads over everything a rate can carry, so it needs more of it at high ones
+    let hiss = (rate / 48000.0).sqrt()
+    let (low, low2): (f32, f32) = (0.0, 0.0)
+    for n in 0..len {
+        let t = n.to_f32() / rate
+        // ---- the force, uneven because no floor and no sole is flat ----
+        rough += (rng.next() * hiss - rough) * k_rough
+        let h = t - lead
+        let b = t - ball_at
+        let on_heel = force * (weight_at(h, shoe.give, shoe.give * 1.6) + 0.35 * weight_at(h, 0.007 * z, 0.011 * z))
+        let on_ball = force * ball * (weight_at(b, shoe.give * 1.8, shoe.give * 3.0) + 0.45 * weight_at(b, 0.012 * z, 0.016 * z))
+        let body: f32 = 0.0
+        for i in 0u64..10 {
+            body += heel_body[i].go(on_heel * (0.55 + 3.2 * rough)) * heel_mix[i]
+            body += ball_body[i].go(on_ball * (0.55 + 3.2 * rough)) * ball_mix[i]
+        }
+        // ---- edges that hit the floor first ----
+        let click: f32 = 0.0
+        for i in 0u64..3 {
+            let e = t - edges[i]
+            if e > 0.0 && e < 0.006 { click += edge_level[i] * (-e / 0.0007).exp() * (e / 0.00012).min(1.0) }
+        }
+        click *= rng.next() * hiss * force
+        // ---- grit ----
+        let weight = weight_at(h, 0.010 * z, 0.024 * z) + 0.30 * weight_at(h - 0.02 * z, 0.03 * z, 0.06 * z) + 0.05 * weight_at(h, 0.12 * z, 0.09 * z) +
+            ball * 0.85 * weight_at(b + 0.004, 0.014 * z, 0.032 * z) + push * 0.55 * weight_at(t - push_at, 0.045 * z, 0.05 * z)
+        small *= small_gone
+        large *= large_gone
+        let chance = weight.min(1.4) / rate
+        let loud = 0.25 + 0.75 * weight.sqrt().min(1.0)
+        if rng.next().abs() < chance * 5200.0 { small += (0.14 / rng.next().abs().max(0.004).sqrt()).min(1.6) * loud }
+        if rng.next().abs() < chance * 900.0 { large += (0.16 / rng.next().abs().max(0.004).sqrt()).min(1.8) * loud }
+        let raw = rng.next() * hiss
+        coarse += (raw - coarse) * k_wide
+        coarse2 += (coarse - coarse2) * k_coarse
+        let raw2 = rng.next() * hiss
+        fine += (raw2 - fine) * bright
+        fine2 += (fine - fine2) * k_fine
+        let ground = weight.sqrt().min(1.2)
+        let grit = color2.go(color.go((coarse - coarse2) * (large * 1.3 + 0.10 * ground) + (fine - fine2) * (small + 0.16 * ground))) * force
+        // ---- rubber that drags, in fits and starts ----
+        slip += (rng.next() * hiss - slip) * k_slip
+        let pull = 0.22 * weight_at(h - 0.012 * z, 0.03 * z, 0.05 * z) + 0.35 * ball * weight_at(b, 0.02 * z, 0.04 * z) + push * weight_at(t - push_at, 0.05 * z, 0.045 * z)
+        let raw3 = rng.next() * hiss
+        drag += (raw3 - drag) * k_drag
+        drag2 += (drag - drag2) * k_coarse
+        let rub = (drag - drag2) * pull * (0.35 + (slip * 14.0).abs()).min(1.8)
+        // ---- trousers ----
+        cloth += (raw - cloth) * k_cloth
+        cloth2 += (cloth - cloth2) * k_cloth2
+        let swing = (t / (len.to_f32() / rate) * PI32).sin()
+        let rustle = (cloth - cloth2) * swing * swing * (0.6 + (slip * 9.0).abs()).min(1.6)
+
+        let x = body * shoe.thump + dull.go(click * shoe.click * 1.9 + grit * shoe.grit * 1.15 + rub * shoe.rub) + rustle * shoe.cloth
+        // a shoe is no loudspeaker for the lowest tones
+        low += (x - low) * k_low
+        low2 += (x - low - low2) * k_low
+        soft = x - low - low2
+        let fade = ((len - n).to_f32() / (0.05 * rate)).min(1.0)
+        // the very top of a peak gives way, as in the air and in every recording
+        out.push((soft * 0.9).tanh() * fade)
+    }
+    out
+}

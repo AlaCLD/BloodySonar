@@ -1,0 +1,81 @@
+namespace dsp
+
+/// How much louder the right ear hears step `i` than the left one, in dB.
+priv fn side(x: [f32], gap: u64, i: u64) -> f32 {
+    let l: f32 = 0.0
+    let r: f32 = 0.0
+    for n in i * gap..(i + 1) * gap {
+        l += x[n * 2] * x[n * 2]
+        r += x[n * 2 + 1] * x[n * 2 + 1]
+    }
+    10.0 * ((r + 1e-12) / (l + 1e-12)).log10()
+}
+
+test "footsteps go around you" {
+    let x = footsteps(48000.0, RUNNING)
+    let gap = x.len() / 2 / RUNNING.count
+    let quarter = RUNNING.count / 4
+    assert(side(x, gap, 0).abs() < 1.5)
+    assert(side(x, gap, quarter) > 3.0)
+    assert(side(x, gap, quarter * 2).abs() < 1.5)
+    assert(side(x, gap, quarter * 3) < -3.0)
+}
+
+test "no two footsteps are alike" {
+    let rng = Rng.new(0x57E95001)
+    let all: Vec<Vec<f32>> = []
+    for i in 0u64..8 { all.push(one_step(mut rng, 48000.0, RUNNING, if i % 2 == 0 { -1.0 } else { 1.0 })) }
+    for a in 0u64..8 {
+        for b in 0..a {
+            let (ab, aa, bb): (f32, f32, f32) = (0.0, 0.0, 0.0)
+            for i in 0..all[a].len() {
+                ab += all[a][i] * all[b][i]
+                aa += all[a][i] * all[a][i]
+                bb += all[b][i] * all[b][i]
+            }
+            assert(aa > 1.0 && bb > 1.0)
+            assert(ab.abs() / (aa * bb).sqrt() < 0.7)
+        }
+    }
+}
+
+test "footsteps are clean at every rate" {
+    for rate in [44100.0f64, 48000.0, 96000.0, 192000.0] {
+        let x = footsteps(rate, RUNNING)
+        assert(x.len() == (RUNNING.gap.to_f64() * RUNNING.count.to_f64() * rate).to_u64() * 2)
+        let peak: f32 = 0.0
+        let mean: f64 = 0.0
+        for v in x {
+            assert(v.is_finite())
+            peak = peak.max(v.abs())
+            mean += v.to_f64()
+        }
+        assert(peak > 0.4 && peak < 2.5)
+        assert((mean / x.len().to_f64()).abs() < 0.001)
+    }
+}
+
+/// How loud the thump and the crunch are, in dB.
+priv fn thump_and_crunch(rate: f64) -> (f32, f32) {
+    let x = footsteps(rate, RUNNING)
+    let low = below(300.0, 0.7, rate.to_f32())
+    let high = around(3000.0, 0.7, rate.to_f32())
+    let (l, h): (f32, f32) = (0.0, 0.0)
+    for i in 0..x.len() / 2 {
+        let v = x[i * 2] + x[i * 2 + 1]
+        let a = low.go(v)
+        let b = high.go(v)
+        l += a * a
+        h += b * b
+    }
+    let n = (x.len() / 2).to_f32()
+    (10.0 * (l / n).log10(), 10.0 * (h / n).log10())
+}
+
+test "footsteps sound the same on every device" {
+    let (low, high) = thump_and_crunch(48000.0)
+    for rate in [44100.0f64, 96000.0, 192000.0] {
+        let (l, h) = thump_and_crunch(rate)
+        assert((l - low).abs() < 1.5 && (h - high).abs() < 1.5)
+    }
+}
