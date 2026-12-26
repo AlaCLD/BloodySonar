@@ -4,7 +4,7 @@ namespace ui
 fn devices_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Win } {
     let l = m.lang
     let a = page
-    ui.accent = theme.DEVICE
+    ui.accent = ui.g.skin.device
     // start with the device that is playing
     let there = if v.device is .Some((out, dev)) { if out { m.s.outputs.find(.Some(dev.clone())) is .Some(_) } else { m.s.inputs.find(.Some(dev.clone())) is .Some(_) } } else { false }
     if !there {
@@ -38,7 +38,7 @@ priv fn device_list(mut ui: Ui, m: app.Model, mut v: View, a: R) needs { win.Win
     let y = b.y + ui.scroll_begin(me, b)
     let start = y
     for out in [true, false] {
-        let _ = ui.g.text(r(b.x + 10.0, y, b.w - 20.0, 30.0), if out { l.t("Listening") } else { l.t("Microphones") }, style(12.0, 600), theme.FAINT, .Left)
+        let _ = ui.g.text(r(b.x + 10.0, y, b.w - 20.0, 30.0), if out { l.t("Listening") } else { l.t("Microphones") }, style(12.0, 600), ui.g.skin.faint, .Left)
         y += 32.0
         let rows: Vec<DeviceRow> = []
         for dev in if out { m.s.outputs.ids } else { m.s.inputs.ids } {
@@ -61,12 +61,12 @@ priv fn device_list(mut ui: Ui, m: app.Model, mut v: View, a: R) needs { win.Win
                 ui.scroll_to_top(id("page"))
             }
             let k = ui.glide(sub(7, x.dev, 0), if here { 1.0 } else if hit.hover { 0.5 } else { 0.0 }, 22.0)
-            ui.g.round(line, 9.0, theme.RAISED.a(k))
+            ui.g.round(line, 9.0, ui.g.skin.raised.a(k))
             ui.g.fade = if x.away { 0.5 } else { 1.0 }
-            ui.g.icon(r(line.x + 12.0, line.y, 21.0, line.h), x.icon, if x.playing { ui.accent } else { theme.SOFT })
+            ui.g.icon(r(line.x + 12.0, line.y, 21.0, line.h), x.icon, if x.playing { ui.accent } else { ui.g.skin.soft })
             let w = line.w - 56.0
-            let _ = ui.g.text(r(line.x + 44.0, line.y + 7.0, w, 19.0), x.title, if here { STRONG } else { BODY }, theme.INK, .Left)
-            let _ = ui.g.text(r(line.x + 44.0, line.y + 26.0, w, 16.0), about_device(m, x, out), TINY, if x.playing { ui.accent } else { theme.FAINT }, .Left)
+            let _ = ui.g.text(r(line.x + 44.0, line.y + 7.0, w, 19.0), x.title, if here { STRONG } else { BODY }, ui.g.skin.ink, .Left)
+            let _ = ui.g.text(r(line.x + 44.0, line.y + 26.0, w, 16.0), about_device(m, x, out), TINY, if x.playing { ui.accent } else { ui.g.skin.faint }, .Left)
             ui.g.fade = 1.0
         }
         y += 10.0
@@ -100,7 +100,7 @@ priv fn name_field(mut ui: Ui, mut v: View, key: str, a: R, text: str, st: Style
         return .None
     }
     let w = ui.g.width(text, st).min(a.w - 34.0)
-    let _ = ui.g.text(a, text, st, theme.INK, .Left)
+    let _ = ui.g.text(a, text, st, ui.g.skin.ink, .Left)
     if ui.icon_button(sub(9, key, 0), r(a.x + w + 6.0, a.center().y - 13.0, 26.0, 26.0), icons.PEN, false, l.t("Rename")) { v.rename = .Some((key.clone(), text.clone())) }
     .None
 }
@@ -214,8 +214,8 @@ priv fn tabs(mut ui: Ui, mut m: app.Model, mut v: View, a: R, at: u64, dev: str)
         if hit.double { v.rename = .Some((key, names[i].clone())) } else if hit.clicked { to = i }
         let on = i == current
         let k = ui.glide(me, if hit.hover { 1.0 } else { 0.0 }, 22.0)
-        ui.g.round(c, 9.0, if on { ui.accent.a(0.17) } else { theme.CARD.mix(theme.HOVER, k) })
-        let _ = ui.g.text(c.pad(10.0, 0.0), names[i], if on { STRONG } else { BODY }, if on { ui.accent } else { theme.SOFT.mix(theme.INK, k) }, .Center)
+        ui.g.round(c, 9.0, if on { ui.accent.a(0.17) } else { ui.g.skin.card.mix(ui.g.skin.hover, k) })
+        let _ = ui.g.text(c.pad(10.0, 0.0), names[i], if on { STRONG } else { BODY }, if on { ui.accent } else { ui.g.skin.soft.mix(ui.g.skin.ink, k) }, .Center)
     }
     let add = ui.icon_button(id("add profile"), r(x, a.y + 2.0, 32.0, 32.0), icons.PLUS, false, l.t("Another profile, for other headphones on the same device"))
     m.s.outputs.v[at].current = to
@@ -251,7 +251,7 @@ priv fn own_sounds(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win }
     let was = !m.s.outputs.v[i].profile().tunes.v.is_empty()
     let own = was
     card_switch(mut ui, mut b, id("own sounds"), icons.MIXER, l.t("Own channel sounds"), mut own)
-    let _ = ui.g.para(b, if own { l.t("Game, Chat and Media have their own presets and equalizers while this profile is in use.") } else { l.t("Game, Chat and Media sound the same on every device. Turn this on to give this profile its own set.") }, SMALL, theme.FAINT)
+    let _ = ui.g.para(b, if own { l.t("Game, Chat and Media have their own presets and equalizers while this profile is in use.") } else { l.t("Game, Chat and Media sound the same on every device. Turn this on to give this profile its own set.") }, SMALL, ui.g.skin.faint)
     if own != was { m.s.set_own_tunes(i, own) }
 }
 
@@ -261,7 +261,7 @@ priv fn measured(mut ui: Ui, mut m: app.Model, mut v: View, a: R, spot: app.Spot
     let b = a.pad(16.0, 14.0)
     let _ = card_title(mut ui, mut b, icons.IMPORT, l.t("Correction from a measurement"))
     let low = b.take_bottom(32.0)
-    let _ = ui.g.para(b, l.t("AutoEq and squig.link offer an equalizer for almost every headphone. Copy the text for Equalizer APO and paste it here."), SMALL, theme.FAINT)
+    let _ = ui.g.para(b, l.t("AutoEq and squig.link offer an equalizer for almost every headphone. Copy the text for Equalizer APO and paste it here."), SMALL, ui.g.skin.faint)
     let w = (low.w - 8.0) * 0.5
     if ui.button(id("paste eq"), low.left(w), l.t("Paste"), icons.IMPORT, .Plain) { paste_eq(mut ui, mut m, spot) }
     let _ = low.left(8.0)
@@ -271,7 +271,7 @@ priv fn measured(mut ui: Ui, mut m: app.Model, mut v: View, a: R, spot: app.Spot
 priv fn input_side(mut ui: Ui, mut m: app.Model, mut v: View, side: R, i: u64, dev: str) needs { win.Win } {
     let l = m.lang
     let a = side
-    ui.accent = theme.MIC
+    ui.accent = ui.g.skin.mic
     let (title, windows_name) = (m.s.inputs.v[i].title(), m.s.inputs.v[i].windows_name.clone())
     let here = if find_device(m, dev) is .Some(n) { m.status.devices[n].active } else { false }
     let used = here && m.s.now_input == .Some(dev.clone())
@@ -282,13 +282,13 @@ priv fn input_side(mut ui: Ui, mut m: app.Model, mut v: View, side: R, i: u64, d
     ui.g.icon(tile.mid(24.0, 24.0), icons.MIC, ui.accent)
     let _ = head.left(14.0)
     let about = if title != windows_name { windows_name.clone() } else if used { l.t("In use") } else { "" }
-    let _ = ui.g.text(r(head.x, head.y + 26.0, head.w, 18.0), about, SMALL, theme.FAINT, .Left)
+    let _ = ui.g.text(r(head.x, head.y + 26.0, head.w, 18.0), about, SMALL, ui.g.skin.faint, .Left)
     if name_field(mut ui, mut v, dev, r(head.x, head.y - 1.0, head.w, 28.0), title, TITLE) is .Some(name) { m.s.inputs.v[i].name = own_or_none(name, windows_name) }
     let c = a.top(150.0)
     ui.card(c)
     let b = c.pad(18.0, 16.0)
     let low = b.take_bottom(34.0)
-    let _ = ui.g.para(b, l.t("Every microphone remembers its own settings: preamp, noise removal, gate, compressor and equalizer. They come back by themselves when you switch to it."), BODY, theme.SOFT)
+    let _ = ui.g.para(b, l.t("Every microphone remembers its own settings: preamp, noise removal, gate, compressor and equalizer. They come back by themselves when you switch to it."), BODY, ui.g.skin.soft)
     if used {
         let text = l.t("Open its settings")
         let w = ui.button_width(text, false)

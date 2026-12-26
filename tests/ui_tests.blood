@@ -8,7 +8,7 @@ test "cuts and columns fill the space" {
     assert(a == r(30.0, 10.0, 50.0, 50.0))
     let c = r(0.0, 0.0, 110.0, 5.0).columns([1.0, 1.0, 2.0], 5.0)
     assert(c[0].w == 25.0 && c[2].x == 60.0 && c[2].right() == 110.0)
-    assert(theme.spectrum(0.0) == theme.SPECTRUM[0] && theme.spectrum(2.0) == theme.SPECTRUM[5])
+    assert(theme.GRAPHITE.tint(0.0) == theme.GRAPHITE.spectrum[0] && theme.GRAPHITE.tint(2.0) == theme.GRAPHITE.spectrum[5])
 }
 
 test "reads SVG paths" {
@@ -48,22 +48,22 @@ test "draws icons, curves and pictures of programs" {
         let com = win.com_begin()
         let g = Gfx.new()?
         g.picture(420.0, 150.0, 2.0)?
-        g.begin(theme.BACK)?
+        g.begin(theme.GRAPHITE.back)?
         let x: f32 = 10.0
         for icon in [icons.MIXER, icons.GAME, icons.CHAT, icons.MEDIA, icons.AUX, icons.MIC, icons.HEADPHONES, icons.GEAR, icons.POWER, icons.STAR] {
-            g.icon(r(x, 10.0, 28.0, 28.0), icon, theme.INK)
+            g.icon(r(x, 10.0, 28.0, 28.0), icon, theme.GRAPHITE.ink)
             x += 40.0
         }
-        g.icon_filled(r(10.0, 50.0, 24.0, 24.0), icons.STAR, theme.WARN)
+        g.icon_filled(r(10.0, 50.0, 24.0, 24.0), icons.STAR, theme.GRAPHITE.warn)
         let v: Vec<P> = []
         for i in 0u64..60 { v.push(p(50.0 + i.to_f32() * 5.0, 90.0 - 25.0 * (i.to_f32() * 0.2).sin())) }
         g.stroke(v, 3.0, .Spectrum { from: 50.0, to: 345.0, alpha: 1.0 })
-        g.arc(p(385.0, 75.0), 20.0, -135.0, 135.0, 4.0, .Solid(theme.GOOD))
+        g.arc(p(385.0, 75.0), 20.0, -135.0, 135.0, 4.0, .Solid(theme.GRAPHITE.good))
         g.shadow(r(10.0, 120.0, 120.0, 20.0), 8.0)
-        g.round_in(r(10.0, 120.0, 120.0, 20.0), 8.0, .Fade { color: theme.MIC, from: 120.0, to: 140.0 })
+        g.round_in(r(10.0, 120.0, 120.0, 20.0), 8.0, .Fade { color: theme.GRAPHITE.mic, from: 120.0, to: 140.0 })
         assert(g.program(r(150.0, 118.0, 24.0, 24.0), "C:\\Windows\\explorer.exe"))
         assert(!g.program(r(180.0, 118.0, 24.0, 24.0), "C:\\nothing\\there.exe"))
-        let _ = g.para(r(190.0, 112.0, 220.0, 36.0), "Bir satıra sığmayan uzun bir yazı, iki satıra bölünür.", style(12.0, 400), theme.SOFT)
+        let _ = g.para(r(190.0, 112.0, 220.0, 36.0), "Bir satıra sığmayan uzun bir yazı, iki satıra bölünür.", style(12.0, 400), theme.GRAPHITE.soft)
         g.end()?
         let to = win.variable("TIZBAS_PICTURES")
         if to != "" { g.save_png("$to\\gfx.png")? }

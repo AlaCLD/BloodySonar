@@ -146,7 +146,12 @@ priv fn Shell.frame(mut s: Shell, w: u32, h: u32, scale: f32, dt: f32) -> bool n
     }
     s.ui.io.dt = dt
     s.ui.begin(w.to_f32() / scale, h.to_f32() / scale)
-    s.ui.g.begin(theme.BACK)?
+    let skin = theme.named(s.m.s.theme)
+    if s.ui.g.skin.id != skin.id {
+        s.ui.g.wear(skin)
+        s.window.paint(number(skin.back), number(skin.rail), skin.is_light())
+    }
+    s.ui.g.begin(skin.back)?
     draw_frame(mut s.ui, mut s.m, mut s.v)
     s.ui.io.next()
     s.again = s.ui.again
@@ -748,7 +753,8 @@ pub fn run_window(start: Start, move brain: app.Brain) needs { win.Win, std.sys.
     let _ = win.Win.dpi_aware(0xFFFFFFFF_FFFFFFFC)
     dark_menus()
     let least = [(ROOM.x * 0.62).to_i32(), (ROOM.y * 0.62).to_i32()]
-    let wanted = win.Wanted { class: class_name(), place: place_for(start.settings.window), hidden: start.quiet, back: number(theme.BACK), bar: number(theme.RAIL), least }
+    let skin = theme.named(start.settings.theme)
+    let wanted = win.Wanted { class: class_name(), place: place_for(start.settings.window), hidden: start.quiet, back: number(skin.back), bar: number(skin.rail), light: skin.is_light(), least }
     match try win.Window.new(wanted) {
         .Ok(window) => live(start, move window, move brain)
         .Err(e) => {

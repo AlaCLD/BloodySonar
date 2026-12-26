@@ -8,11 +8,11 @@ fn mixer_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Wi
     let a = page
     let top = a.top(34.0)
     let _ = a.top(12.0)
-    let _ = ui.g.text(top, l.t("Mixer"), TITLE, theme.INK, .Left)
+    let _ = ui.g.text(top, l.t("Mixer"), TITLE, ui.g.skin.ink, .Left)
     if !m.s.channels[app.AUX].shown {
         let text = l.t("Add a spare channel")
         let w = ui.button_width(text, true)
-        ui.accent = theme.CHANNEL[app.AUX]
+        ui.accent = ui.g.skin.channel[app.AUX]
         if ui.button(id("add aux"), top.take_right(w), text, icons.PLUS, .Ghost) { m.s.channels[app.AUX].shown = true }
     }
     let chat = m.s.channels[app.CHAT].shown
@@ -40,9 +40,9 @@ priv fn column_title(mut ui: Ui, mut b: R, icon: str, name: str, me: u64) -> boo
     let _ = b.top(6.0)
     let hit = ui.act(me, line)
     let k = ui.glide(me, if hit.hover { 1.0 } else { 0.0 }, 20.0)
-    ui.g.round(line.grow(3.0), 9.0, theme.RAISED.a(k))
+    ui.g.round(line.grow(3.0), 9.0, ui.g.skin.raised.a(k))
     ui.g.icon(r(line.x + 4.0, line.y, 20.0, line.h), icon, ui.accent)
-    let _ = ui.g.text(r(line.x + 32.0, line.y, line.w - 36.0, line.h), name, HEAD, theme.INK, .Left)
+    let _ = ui.g.text(r(line.x + 32.0, line.y, line.w - 36.0, line.h), name, HEAD, ui.g.skin.ink, .Left)
     hit.clicked
 }
 
@@ -60,7 +60,7 @@ priv fn fader_strip(mut ui: Ui, me: u64, all: R, mut value: f32, mut muted: bool
     if ui.number(sub(me, "level", 0), n, mut value, VOLUME, { v => percent(l, v) }) { changed = true }
     ui.g.fade = 1.0
     let keep = ui.accent
-    if muted { ui.accent = theme.BAD }
+    if muted { ui.accent = ui.g.skin.bad }
     let pressed = ui.icon_button(sub(me, "mute", 0), low.take_right(34.0).mid(34.0, 32.0), if muted { icons.MUTED } else { icons.VOLUME }, muted, if muted { l.t("Unmute") } else { l.t("Mute") })
     ui.accent = keep
     if pressed { muted = !muted }
@@ -70,13 +70,13 @@ priv fn fader_strip(mut ui: Ui, me: u64, all: R, mut value: f32, mut muted: bool
 /// The line above the lower part of a column.
 priv fn foot_line(mut ui: Ui, mut foot: R) needs { win.Win } {
     let _ = foot.top(14.0)
-    ui.g.hair_h(foot.x, foot.y, foot.w, theme.LINE)
+    ui.g.hair_h(foot.x, foot.y, foot.w, ui.g.skin.line)
     let _ = foot.top(10.0)
 }
 
 priv fn master(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32) needs { win.Win } {
     let l = m.lang
-    ui.accent = theme.DEVICE
+    ui.accent = ui.g.skin.device
     ui.card(a)
     let b = a.pad(14.0, 12.0)
     let out = m.s.now_output.clone()
@@ -139,8 +139,8 @@ priv fn master(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32) nee
 
 priv fn small_line(mut ui: Ui, a: R, name: str, value: str) needs { win.Win } {
     let line = a
-    let _ = ui.g.text(line.take_right(54.0), value, SMALL.even(), theme.SOFT, .Right)
-    let _ = ui.g.text(line, name, SMALL, theme.FAINT, .Left)
+    let _ = ui.g.text(line.take_right(54.0), value, SMALL.even(), ui.g.skin.soft, .Right)
+    let _ = ui.g.text(line, name, SMALL, ui.g.skin.faint, .Left)
 }
 
 /// Chooses the main output. The choice is remembered for the next time the device is plugged in.
@@ -172,7 +172,7 @@ priv fn profile_picker(mut ui: Ui, mut m: app.Model, a: R, device: str) needs { 
 
 priv fn column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, i: u64, foot_h: f32) needs { win.Win } {
     let l = m.lang
-    ui.accent = theme.CHANNEL[i]
+    ui.accent = ui.g.skin.channel[i]
     ui.card(a)
     // a program is about to be dropped here
     if ui.drag is .Some(d) && d.from != i && a.has(ui.io.mouse) {
@@ -206,7 +206,7 @@ priv fn column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, i: u64, foot_h: 
     foot_line(mut ui, mut foot)
     // without a silent device of its own, a channel can't tell its programs apart
     if m.status.on && m.status.sinks[i] is .None {
-        let h = ui.g.para(foot, l.t("Needs a silent device. Until then its programs play through Game."), SMALL, theme.WARN)
+        let h = ui.g.para(foot, l.t("Needs a silent device. Until then its programs play through Game."), SMALL, ui.g.skin.warn)
         let _ = foot.top(h + 8.0)
         let w = ui.button_width(l.t("Choose"), false).min(foot.w)
         if foot.h > 28.0 {
@@ -220,7 +220,7 @@ priv fn column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, i: u64, foot_h: 
 
 priv fn mic_column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32) needs { win.Win } {
     let l = m.lang
-    ui.accent = theme.MIC
+    ui.accent = ui.g.skin.mic
     ui.card(a)
     let b = a.pad(14.0, 12.0)
     if column_title(mut ui, mut b, icons.MIC, if b.w < 124.0 { l.t("Mic") } else { l.t("Microphone") }, id("go mic")) { v.go(mut ui, .Mic) }
@@ -232,7 +232,7 @@ priv fn mic_column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32)
     let peak = if m.status.mic_open { m.hub({ h => h.mic.output.take() }) } else { 0.0 }
     let _ = fader_strip(mut ui, id("mic strip"), b, mut m.s.mic.volume, mut m.s.mic.muted, [peak, peak])
     foot_line(mut ui, mut foot)
-    let (text, c) = mic_state(m)
+    let (text, c) = mic_state(m, ui.g.skin)
     let _ = ui.g.para(foot, text, SMALL, c)
 }
 
@@ -242,7 +242,7 @@ priv fn chatmix(mut ui: Ui, mut m: app.Model, a: R) needs { win.Win } {
     let b = a.pad(18.0, 0.0)
     let w = ui.g.width(l.t("ChatMix"), HEAD) + 28.0
     let label = b.left(w)
-    let _ = ui.g.text(label, l.t("ChatMix"), HEAD, theme.INK, .Left)
+    let _ = ui.g.text(label, l.t("ChatMix"), HEAD, ui.g.skin.ink, .Left)
     let over = ui.over(label)
     ui.hint(label.mid(label.w, 24.0), over, l.t("Fades between the game and the voices of your friends. Double-click for the middle."))
     let (game, chat) = (channel_name(l, app.GAME), channel_name(l, app.CHAT))
@@ -251,12 +251,12 @@ priv fn chatmix(mut ui: Ui, mut m: app.Model, a: R) needs { win.Win } {
     let c = b.take_right(cw)
     let mix = m.s.chatmix
     ui.g.fade = if mix > 0.9 { 0.45 } else { 1.0 }
-    ui.g.icon(r(g.x, g.y, 19.0, g.h), icons.GAME, theme.CHANNEL[app.GAME])
-    let _ = ui.g.text(r(g.x + 26.0, g.y, g.w - 26.0, g.h), game, BODY, theme.INK, .Left)
+    ui.g.icon(r(g.x, g.y, 19.0, g.h), icons.GAME, ui.g.skin.channel[app.GAME])
+    let _ = ui.g.text(r(g.x + 26.0, g.y, g.w - 26.0, g.h), game, BODY, ui.g.skin.ink, .Left)
     ui.g.fade = if mix < -0.9 { 0.45 } else { 1.0 }
-    ui.g.icon(r(c.right() - 19.0, c.y, 19.0, c.h), icons.CHAT, theme.CHANNEL[app.CHAT])
-    let _ = ui.g.text(r(c.x, c.y, c.w - 26.0, c.h), chat, BODY, theme.INK, .Right)
+    ui.g.icon(r(c.right() - 19.0, c.y, 19.0, c.h), icons.CHAT, ui.g.skin.channel[app.CHAT])
+    let _ = ui.g.text(r(c.x, c.y, c.w - 26.0, c.h), chat, BODY, ui.g.skin.ink, .Right)
     ui.g.fade = 1.0
-    ui.accent = theme.CHANNEL[app.GAME].mix(theme.CHANNEL[app.CHAT], mix * 0.5 + 0.5)
+    ui.accent = ui.g.skin.channel[app.GAME].mix(ui.g.skin.channel[app.CHAT], mix * 0.5 + 0.5)
     let _ = ui.slider(id("chatmix"), b.pad(12.0, 12.0), mut m.s.chatmix, range(-1.0, 1.0, 0.02, 0.0))
 }

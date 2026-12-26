@@ -40,12 +40,15 @@ pub struct Seen {
 }
 
 pub struct Gfx {
+    /// The colours everything is drawn in.
+    pub skin: theme.Skin = theme.GRAPHITE
     d3d: u64 = 0
     dc: u64 = 0
     factory: u64 = 0
     dw: u64 = 0
     brush: u64 = 0
     round: u64 = 0
+    dotted: u64 = 0
     family: Vec<u16> = []
     tabular: u64 = 0
     formats: std.Map<u64, u64> = Map.new()
@@ -127,13 +130,10 @@ pub fn Gfx.new() -> Gfx needs { win.Win } fails { win.Fault } {
     win.sure(win.Win.m_p(win.slot(g.tabular, 3), g.tabular, pair_of(1836412532, 1)))?
     // everything round, no dashes
     win.sure(win.Win.m_dashes(win.slot(g.factory, 11), g.factory, [2, 2, 2, 2, (10.0f32).to_bits(), 0, 0], 0, 0, mut g.round))?
+    // round dots, as far apart as they are wide
+    win.sure(win.Win.m_dashes(win.slot(g.factory, 11), g.factory, [2, 2, 2, 2, (10.0f32).to_bits(), 2, 0], 0, 0, mut g.dotted))?
     win.sure(win.Win.m_solid(win.slot(g.dc, 8), g.dc, [1.0, 1.0, 1.0, 1.0], 0, mut g.brush))?
-    let stops: Vec<f32> = []
-    for i in 0u64..6 {
-        let c = theme.SPECTRUM[i]
-        for v in [theme.STOPS[i], c.r, c.g, c.b, 1.0] { stops.push(v) }
-    }
-    g.spectrum = g.gradient(stops)?
+    g.spectrum = g.rainbow()?
     g
 }
 
@@ -143,6 +143,28 @@ priv fn Gfx.has_font(g: Gfx, name: str) -> bool needs { win.Win } {
     defer win.release(fonts)
     let (at, there) = (0u32, 0i32)
     win.Win.m_find(win.slot(fonts, 5), fonts, win.wide(name), mut at, mut there) >= 0 && there != 0
+}
+
+/// Draws in other colours from now on.
+pub fn Gfx.wear(mut g: Gfx, skin: theme.Skin) needs { win.Win } {
+    if g.skin == skin { return }
+    g.skin = skin
+    if g.dc == 0 { return }
+    if (try g.rainbow()) is .Ok(new) {
+        win.release(g.spectrum)
+        g.spectrum = new
+    }
+    if g.chain != 0 { let _ = win.Win.m_floats(win.slot(g.chain, 25), g.chain, [skin.back.r, skin.back.g, skin.back.b, 1.0]) }
+}
+
+/// The colours of the frequencies side by side.
+priv fn Gfx.rainbow(g: Gfx) -> u64 needs { win.Win } fails { win.Fault } {
+    let stops: Vec<f32> = []
+    for i in 0u64..6 {
+        let c = g.skin.spectrum[i]
+        for v in [theme.STOPS[i], c.r, c.g, c.b, 1.0] { stops.push(v) }
+    }
+    g.gradient(stops)?
 }
 
 /// Position, red, green, blue and opacity of each stop.
@@ -164,7 +186,7 @@ pub fn Gfx.close(move g: Gfx) needs { win.Win } {
     for x in g.icons.values_view() { win.release(x) }
     for x in g.images.values_view() { win.release(x) }
     for x in g.fades.values_view() { win.release(x) }
-    for x in [g.target, g.chain, g.spectrum, g.brush, g.round, g.tabular, g.dw, g.dc, g.factory, g.d3d] { win.release(x) }
+    for x in [g.target, g.chain, g.spectrum, g.brush, g.round, g.dotted, g.tabular, g.dw, g.dc, g.factory, g.d3d] { win.release(x) }
 }
 
 // ---- where the drawing goes ----
@@ -180,7 +202,7 @@ pub fn Gfx.attach(mut g: Gfx, window: u64, scale: f32) needs { win.Win } fails {
     defer win.release(factory)
     // as big as the window, 8 bits per colour, two pictures that are swapped, none of it stretched
     win.sure(win.Win.m_chain(win.slot(factory, 15), factory, g.d3d, window, [0, 0, 87, 0, 1, 0, 32, 2, 1, 4, 3, 0], 0, 0, mut g.chain))?
-    let _ = win.Win.m_floats(win.slot(g.chain, 25), g.chain, [theme.BACK.r, theme.BACK.g, theme.BACK.b, 1.0])
+    let _ = win.Win.m_floats(win.slot(g.chain, 25), g.chain, [g.skin.back.r, g.skin.back.g, g.skin.back.b, 1.0])
     // Alt and Enter are not for full screen here
     let _ = win.Win.m_pi(win.slot(factory, 8), factory, window, 2)
     g.scale = scale
@@ -350,6 +372,11 @@ pub fn Gfx.line(mut g: Gfx, a: P, b: P, width: f32, c: theme.Color) needs { win.
 }
 
 /// One pixel wide, exactly on the grid.
+/// A line of dots, which always starts with one.
+pub fn Gfx.dots(mut g: Gfx, a: P, b: P, width: f32, c: theme.Color) needs { win.Win } {
+    win.Win.d_line(win.slot(g.dc, 15), g.dc, pair(a.x, a.y), pair(b.x, b.y), g.solid(c), width, g.dotted)
+}
+
 pub fn Gfx.hair_h(mut g: Gfx, x: f32, y: f32, w: f32, c: theme.Color) needs { win.Win } { g.rect(r(x, g.snap(y), w, 1.0 / g.scale), c) }
 pub fn Gfx.hair_v(mut g: Gfx, x: f32, y: f32, h: f32, c: theme.Color) needs { win.Win } { g.rect(r(g.snap(x), y, 1.0 / g.scale, h), c) }
 
@@ -420,7 +447,7 @@ pub fn Gfx.arc(mut g: Gfx, q: P, radius: f32, from: f32, to: f32, width: f32, c:
 pub fn Gfx.shadow(mut g: Gfx, a: R, radius: f32) needs { win.Win } {
     for i in 0u64..10 {
         let (d, k) = (i.to_f32() * 1.8, 1.0 - i.to_f32() / 10.0)
-        g.frame(a.grow(d + 2.0).moved(0.0, 3.0), radius + d, 2.4, theme.RAIL.a(0.32 * k * k))
+        g.frame(a.grow(d + 2.0).moved(0.0, 3.0), radius + d, 2.4, g.skin.shade.a(0.32 * k * k))
     }
 }
 
@@ -552,23 +579,36 @@ priv fn Gfx.lay_out(mut g: Gfx, s: str, st: Style, max: f32, wrap: bool) -> Laid
     Laid { layout, w: m[3], h: m[4], seen: 0 }
 }
 
-pub fn Gfx.width(mut g: Gfx, s: str, st: Style) -> f32 needs { win.Win } { g.lay(s, st, 10000.0, false).w }
+pub fn Gfx.width(mut g: Gfx, s: str, st: Style) -> f32 needs { win.Win } {
+    if g.in_dots(s, st) is .Some(w) { return w }
+    g.lay(s, st, 10000.0, false).w
+}
+
+/// How wide this is if it is written in dots.
+priv fn Gfx.in_dots(g: Gfx, s: str, st: Style) -> Option<f32> { if g.skin.dots && st == TITLE { g.dotted_width(s, st) } else { .None } }
 
 /// One line, centred vertically, cut short with dots if it doesn't fit. Returns its width.
 pub fn Gfx.text(mut g: Gfx, a: R, s: str, st: Style, c: theme.Color, align: Align) -> f32 needs { win.Win } {
     if s == "" || a.w <= 0.0 { return 0.0 }
-    // a little slack: the exact width may round to one that is too small
-    let l = g.lay(s, st, a.w + 0.6, false)
     let share: f32 = match align {
         .Left => 0.0
         .Center => 0.5
         .Right => 1.0
     }
+    if g.in_dots(s, st) is .Some(w) && w <= a.w {
+        let h = g.pitch(st) * 11.0
+        let at = p(a.x + (a.w - w) * share, a.y + (a.h - h) * 0.5)
+        g.write_dots(at, s, st, c)
+        if g.watched { g.note(s, r(at.x, at.y, w, h), w, a.w) }
+        return w
+    }
+    // a little slack: the exact width may round to one that is too small
+    let l = g.lay(s, st, a.w + 0.6, false)
     let x = a.x + (a.w - l.w) * share
     let y = g.snap(a.y + (a.h - l.h) * 0.5)
     g.draw_layout(p(x, y), l.layout, c)
     if g.watched {
-        let needs_room = g.width(s, st)
+        let needs_room = g.lay(s, st, 10000.0, false).w
         g.note(s, r(x, y, l.w, l.h), needs_room, a.w + 0.5)
     }
     l.w

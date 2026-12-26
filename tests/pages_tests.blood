@@ -34,7 +34,8 @@ fn Hand.close(move h: Hand) needs { win.Win } {
 fn Hand.frame(mut h: Hand) needs { win.Win } {
     h.ui.begin(1240.0, 820.0)
     h.ui.g.seen.clear()
-    assert((try h.ui.g.begin(theme.BACK)) is .Ok(_))
+    h.ui.g.wear(theme.named(h.m.s.theme))
+    assert((try h.ui.g.begin(h.ui.g.skin.back)) is .Ok(_))
     draw_frame(mut h.ui, mut h.m, mut h.v)
     assert((try h.ui.g.end()) is .Ok(_))
     h.ui.io.next()
@@ -365,6 +366,27 @@ test "the language changes at once" {
 }
 
 /// Drawing the same picture over and over is a waste of power.
+test "a theme is one click away" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Options)?
+        let before = h.m.s.clone()
+        for (key, name) in theme.NAMES {
+            // the small picture is above its name
+            let q = h.at(name)
+            h.to(p(q.x, q.y - 40.0))
+            h.press()
+            h.frames(1)
+            h.let_go()
+            h.frames(3)
+            assert(h.m.s.theme == key && h.ui.g.skin == theme.named(key))
+            assert(h.ui.accent == h.ui.g.skin.accent)
+        }
+        // nothing about the sound has changed
+        assert(app.Settings { theme: before.theme.clone(), ..h.m.s.clone() } == before)
+        h.close()
+    } }
+}
+
 test "everything comes to rest" {
     provide { std.Unsafe } { provide { win.Win } {
         let h = Hand.new(.Mixer, app.demo_settings(), app.Status { on: false, mic_open: false, ..app.demo_status() })?

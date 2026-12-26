@@ -173,8 +173,8 @@ priv fn presets_open(mut ui: Ui, mut m: app.Model, mut s: PresetList) -> bool ne
     let h = (58.0 + foot_h + 34.0 * list.len().to_f32() + 90.0).min(ui.size.y - y - 14.0).min(600.0)
     let a = r(x, y, w, h)
     ui.g.shadow(a, 12.0)
-    ui.g.round(a, 12.0, theme.CARD.mix(theme.RAISED, 0.35))
-    ui.g.frame(a, 12.0, 1.0, theme.LINE)
+    ui.g.round(a, 12.0, ui.g.skin.card.mix(ui.g.skin.raised, 0.35))
+    ui.g.frame(a, 12.0, 1.0, ui.g.skin.line)
     let b = a.pad(10.0, 10.0)
 
     // stepping through the list by keyboard, to hear one after the other
@@ -197,7 +197,7 @@ priv fn presets_open(mut ui: Ui, mut m: app.Model, mut s: PresetList) -> bool ne
         ui.edit = .None
     }
     let _ = ui.text_field(me, r(field.x + 28.0, field.y, field.w - 28.0, field.h), mut s.search, l.t("Search"), .Left)
-    ui.g.icon(r(field.x + 2.0, field.y, 18.0, field.h), icons.SEARCH, theme.FAINT)
+    ui.g.icon(r(field.x + 2.0, field.y, 18.0, field.h), icons.SEARCH, ui.g.skin.faint)
 
     let foot = b.take_bottom(foot_h - 10.0)
     let scroll = id("preset list")
@@ -206,14 +206,14 @@ priv fn presets_open(mut ui: Ui, mut m: app.Model, mut s: PresetList) -> bool ne
     let section: u64 = 9
     let wanted: Option<Wanted> = .None
     if order.is_empty() {
-        let _ = ui.g.text(r(b.x, y, b.w, 40.0), l.t("Nothing found"), SMALL, theme.FAINT, .Center)
+        let _ = ui.g.text(r(b.x, y, b.w, 40.0), l.t("Nothing found"), SMALL, ui.g.skin.faint, .Center)
         y += 40.0
     }
     for (part, i) in order {
         if part != section {
             section = part
             let name = if part == 0 { l.t("Favourites") } else if part == 1 { l.t("My presets") } else { l.t("Built in") }
-            let _ = ui.g.text(r(b.x + 10.0, y, b.w - 20.0, 26.0), name, style(11.5, 600), theme.FAINT, .Left)
+            let _ = ui.g.text(r(b.x + 10.0, y, b.w - 20.0, 26.0), name, style(11.5, 600), ui.g.skin.faint, .Left)
             y += 26.0
         }
         let row = list[i]
@@ -242,9 +242,9 @@ priv fn presets_open(mut ui: Ui, mut m: app.Model, mut s: PresetList) -> bool ne
         }
         if over || fav {
             let keep = ui.accent
-            ui.accent = theme.CHANNEL[app.AUX]
+            ui.accent = ui.g.skin.channel[app.AUX]
             if ui.icon_button(fan, star, icons.STAR, fav, if fav { l.t("No longer a favourite") } else { l.t("Favourite") }) { wanted = .Some(.Star(row.key.clone())) }
-            if fav { ui.g.icon_filled(star.mid(19.0, 19.0), icons.STAR, theme.CHANNEL[app.AUX]) }
+            if fav { ui.g.icon_filled(star.mid(19.0, 19.0), icons.STAR, ui.g.skin.channel[app.AUX]) }
             ui.accent = keep
         }
         let taken = ui.active == .Some(bin) || ui.active == .Some(pen) || ui.active == .Some(fan)
@@ -252,8 +252,8 @@ priv fn presets_open(mut ui: Ui, mut m: app.Model, mut s: PresetList) -> bool ne
         if !taken && ui.act(sub(13, row.key, 0), line).clicked { wanted = .Some(.Load(row.key.clone())) }
         // only as wide as the name needs
         let free = r(line.x, line.y + 1.0, line.w - if tools { 98.0 } else { 34.0 }, line.h - 2.0)
-        if here || over { ui.g.round(free, 8.0, if here { ui.accent.a(0.15) } else { theme.HOVER.a(0.8) }) }
-        let _ = ui.g.text(free.pad(10.0, 0.0), row.name, if here { STRONG } else { BODY }, if here { ui.accent } else { theme.INK }, .Left)
+        if here || over { ui.g.round(free, 8.0, if here { ui.accent.a(0.15) } else { ui.g.skin.hover.a(0.8) }) }
+        let _ = ui.g.text(free.pad(10.0, 0.0), row.name, if here { STRONG } else { BODY }, if here { ui.accent } else { ui.g.skin.ink }, .Left)
     }
     ui.scroll_end(scroll, b, y - start)
     match wanted {
@@ -337,11 +337,11 @@ fn free_name(name: str, taken: [str]) -> str {
 /// A panel in the middle, with everything behind it dimmed. Returns its inside.
 priv fn panel(mut ui: Ui, w: f32, h: f32) -> R needs { win.Win } {
     let all = r(0.0, 0.0, ui.size.x, ui.size.y)
-    ui.g.rect(all, theme.RAIL.a(0.7))
+    ui.g.rect(all, ui.g.skin.shade.a(0.7))
     let a = all.mid(w.min(all.w - 40.0), h.min(all.h - 40.0))
     ui.g.shadow(a, 16.0)
-    ui.g.round(a, 16.0, theme.CARD)
-    ui.g.frame(a, 16.0, 1.0, theme.LINE)
+    ui.g.round(a, 16.0, ui.g.skin.card)
+    ui.g.frame(a, 16.0, 1.0, ui.g.skin.line)
     a.pad(28.0, 24.0)
 }
 
@@ -358,7 +358,7 @@ priv fn sink_words(m: app.Model, i: u64) -> str {
 /// What is about to happen, before it happens for the first time. False when it is done.
 priv fn start_open(mut ui: Ui, mut m: app.Model, can_add: bool, mut wish: Option<Wish>) -> bool needs { win.Win } {
     let l = m.lang
-    ui.accent = theme.GOOD
+    ui.accent = ui.g.skin.accent
     let sonar = m.status.sonar
     let shown = shown_channels(m)
     let words = l.t("Programs will play into silent devices. BloodySonar picks the sound up there, shapes it, and plays it on your headphones or speakers. For that it switches Windows' default devices. Turning it off puts everything back, and so does the next start after a crash.")
@@ -372,37 +372,37 @@ priv fn start_open(mut ui: Ui, mut m: app.Model, can_add: bool, mut wish: Option
     let b = panel(mut ui, 560.0, 48.0 + 52.0 + words_h + 16.0 + 30.0 * (shown.len() + 1).to_f32() + if sonar { warning_h + 12.0 } else { 0.0 } + if offer { 12.0 + 62.0 } else { 0.0 } + 26.0 + 38.0)
     let head = b.top(40.0)
     logo(mut ui, r(head.x, head.y + 6.0, 44.0, 24.0), 2.8)
-    let _ = ui.g.text(r(head.x + 60.0, head.y, head.w - 60.0, head.h), l.t("Before BloodySonar takes over"), TITLE, theme.INK, .Left)
+    let _ = ui.g.text(r(head.x + 60.0, head.y, head.w - 60.0, head.h), l.t("Before BloodySonar takes over"), TITLE, ui.g.skin.ink, .Left)
     let _ = b.top(12.0)
     let foot = b.take_bottom(38.0)
-    let _ = ui.g.para(b.top(words_h), words, BODY, theme.SOFT)
+    let _ = ui.g.para(b.top(words_h), words, BODY, ui.g.skin.soft)
     let _ = b.top(16.0)
 
-    let lines: Vec<(str, theme.Color, str, str)> = [(icons.HEADPHONES, theme.DEVICE, l.t("You listen on"), title_or(m, m.status.output, l.t("Nothing plugged in")))]
-    for i in shown { lines.push((CHANNEL_ICONS[i].clone(), theme.CHANNEL[i], channel_name(l, i), sink_words(m, i))) }
+    let lines: Vec<(str, theme.Color, str, str)> = [(icons.HEADPHONES, ui.g.skin.device, l.t("You listen on"), title_or(m, m.status.output, l.t("Nothing plugged in")))]
+    for i in shown { lines.push((CHANNEL_ICONS[i].clone(), ui.g.skin.channel[i], channel_name(l, i), sink_words(m, i))) }
     for (icon, c, name, what) in lines {
         let line = b.top(30.0)
         let k = line.left(150.0)
         ui.g.icon(r(k.x, k.y, 19.0, k.h), icon, c)
-        let _ = ui.g.text(r(k.x + 30.0, k.y, k.w - 34.0, k.h), name, BODY, theme.INK, .Left)
-        let _ = ui.g.text(line, what, BODY, theme.SOFT, .Left)
+        let _ = ui.g.text(r(k.x + 30.0, k.y, k.w - 34.0, k.h), name, BODY, ui.g.skin.ink, .Left)
+        let _ = ui.g.text(line, what, BODY, ui.g.skin.soft, .Left)
     }
     if sonar {
         let _ = b.top(12.0)
         let w = b.top(warning_h)
-        ui.g.round(w, 10.0, theme.WARN.a(0.13))
-        ui.g.icon(r(w.x + 14.0, w.y, 20.0, w.h), icons.WARNING, theme.WARN)
-        let _ = ui.g.para(r(w.x + 46.0, w.y + 12.0, w.w - 58.0, w.h - 24.0), warning, BODY, theme.INK)
+        ui.g.round(w, 10.0, ui.g.skin.warn.a(0.13))
+        ui.g.icon(r(w.x + 14.0, w.y, 20.0, w.h), icons.WARNING, ui.g.skin.warn)
+        let _ = ui.g.para(r(w.x + 46.0, w.y + 12.0, w.w - 58.0, w.h - 24.0), warning, BODY, ui.g.skin.ink)
     }
     if offer {
         let _ = b.top(12.0)
         let w = b.top(62.0)
-        ui.g.round(w, 10.0, theme.GOOD.a(0.1))
+        ui.g.round(w, 10.0, ui.g.skin.good.a(0.1))
         w = w.pad(14.0, 0.0)
         let bw = ui.button_width(l.t("Add devices"), true)
         let at = w.take_right(bw).mid(bw, 32.0)
         add_devices(mut ui, m, mut wish, at, .Plain)
-        let _ = ui.g.para(r(w.x, w.y + 12.0, w.w - 14.0, w.h - 24.0), offer_text, BODY, theme.INK)
+        let _ = ui.g.para(r(w.x, w.y + 12.0, w.w - 14.0, w.h - 24.0), offer_text, BODY, ui.g.skin.ink)
     }
 
     let label = if sonar { l.t("Turn on anyway") } else { l.t("Turn on") }
@@ -421,12 +421,12 @@ priv fn licences_open(mut ui: Ui) -> bool needs { win.Win } {
     let b = panel(mut ui, 720.0, 620.0)
     let head = b.top(34.0)
     let x = head.take_right(34.0)
-    let _ = ui.g.text(head, ui.lang.t("Licences"), TITLE, theme.INK, .Left)
+    let _ = ui.g.text(head, ui.lang.t("Licences"), TITLE, ui.g.skin.ink, .Left)
     let done = ui.icon_button(id("close licences"), x, icons.CLOSE, false, "")
     let _ = b.top(10.0)
     let me = id("licence text")
     let dy = ui.scroll_begin(me, b)
-    let h = ui.g.para(r(b.x, b.y + dy, b.w - 16.0, 1000000.0), NOTICES, SMALL, theme.SOFT)
+    let h = ui.g.para(r(b.x, b.y + dy, b.w - 16.0, 1000000.0), NOTICES, SMALL, ui.g.skin.soft)
     ui.scroll_end(me, b, h)
     !done
 }

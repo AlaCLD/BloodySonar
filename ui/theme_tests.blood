@@ -1,0 +1,33 @@
+/// Whether every theme can be read.
+namespace theme
+
+priv fn part(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+
+/// How bright a colour looks, from 0 to 1.
+priv fn light(c: Color) -> f32 { 0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b) }
+
+/// How well one stands out from the other: 1 is not at all, 21 is black on white.
+priv fn contrast(a: Color, b: Color) -> f32 {
+    let (x, y) = (light(a), light(b))
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+test "every theme can be read" {
+    for i in 0..COUNT {
+        let s = SKINS[i]
+        assert(s.id == i && named(NAMES[i].0) == s)
+        for back in [s.back, s.card, s.well, s.raised, s.hover] { assert(contrast(s.ink, back) > 9.0) }
+        // the page that is open, in the bar at the side
+        assert(contrast(s.raised, s.rail) > 1.15)
+        for back in [s.back, s.card, s.well] { assert(contrast(s.soft, back) > 6.0 && contrast(s.faint, back) > 3.8) }
+        // what is lit stands out, and so does what is written on it
+        for lit in [s.accent, s.good, s.warn, s.bad, s.mic, s.device, s.channel[0], s.channel[1], s.channel[2], s.channel[3]] {
+            assert(contrast(lit, s.card) > 4.5 && contrast(s.dark, lit) > 4.5)
+        }
+        for lit in s.spectrum { assert(contrast(lit, s.well) > 3.2 && contrast(s.dark, lit) > 3.7) }
+    }
+}
+
+test "a theme from another version is no problem" {
+    assert(named("") == GRAPHITE && named("something new") == GRAPHITE && named("graphite") == GRAPHITE)
+}

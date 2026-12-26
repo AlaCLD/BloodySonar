@@ -5,8 +5,8 @@ const PAD: f32 = 18.0
 
 fn options_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Win } {
     let a = page
-    ui.accent = theme.GOOD
-    let _ = ui.g.text(a.top(34.0), m.lang.t("Settings"), TITLE, theme.INK, .Left)
+    ui.accent = ui.g.skin.accent
+    let _ = ui.g.text(a.top(34.0), m.lang.t("Settings"), TITLE, ui.g.skin.ink, .Left)
     let _ = a.top(12.0)
     let me = id("page")
     let shown = r(a.x - 8.0, a.y, a.w + 16.0, a.h)
@@ -16,6 +16,7 @@ fn options_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.
     let cells: Vec<R> = if two { b.columns([1.0, 1.0], 14.0) } else { [b, b] }
     let (left, right) = (cells[0], cells[1])
     general(mut ui, mut m, mut left)
+    themes_card(mut ui, mut m, mut left)
     delay_card(mut ui, mut m, mut left)
     presets_card(mut ui, mut m, mut v, mut left)
     if !two { right = left }
@@ -46,13 +47,69 @@ priv fn general(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win } {
         m.lang = if at == 0 { .Tr } else { .En }
         m.s.lang = .Some(m.lang)
     }
-    let _ = ui.g.text(line, l.t("Language"), BODY, theme.INK, .Left)
+    let _ = ui.g.text(line, l.t("Language"), BODY, ui.g.skin.ink, .Left)
     let on = m.s.start_with_windows
     if ui.switch_row(id("autostart"), b.top(34.0), l.t("Start with Windows, in the notification area"), mut on) {
         if app.start_with_windows(on) { m.s.start_with_windows = on } else { m.warn(l.t("Windows did not allow that.")) }
     }
     let _ = ui.switch_row(id("awake"), b.top(34.0), l.t("Keep the output awake"), mut m.s.keep_awake)
-    let _ = ui.g.para(r(b.x + 50.0, b.y, b.w - 50.0, 40.0), l.t("Helps with devices that swallow the first moment of a sound or click after a pause. The PC then does not go to sleep by itself."), SMALL, theme.FAINT)
+    let _ = ui.g.para(r(b.x + 50.0, b.y, b.w - 50.0, 40.0), l.t("Helps with devices that swallow the first moment of a sound or click after a pause. The PC then does not go to sleep by itself."), SMALL, ui.g.skin.faint)
+}
+
+/// Small pictures of what the program would look like.
+priv fn themes_card(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win } {
+    let l = m.lang
+    let (across, high, gap): (u64, f32, f32) = (4, 58.0, 12.0)
+    let rows = (theme.COUNT + across - 1) / across
+    let b = stacked(mut ui, mut col, rows.to_f32() * (high + 22.0 + gap) - gap, icons.THEME, l.t("Theme"))
+    for row in 0..rows {
+        let line = b.top(high + 22.0)
+        let _ = b.top(gap)
+        let cells = line.columns([1.0, 1.0, 1.0, 1.0], gap)
+        for n in 0..across {
+            let i = row * across + n
+            if i >= theme.COUNT { break }
+            let skin = theme.SKINS[i]
+            let name = l.t(theme.NAMES[i].1)
+            let t = ui.act(sub(14, "theme", i), cells[n])
+            if t.clicked {
+                m.s.theme = theme.NAMES[i].0
+                ui.again = true
+            }
+            let here = ui.g.skin.id == i
+            let k = ui.glide(sub(15, "theme", i), if here || t.hover { 1.0 } else { 0.0 }, 22.0)
+            let c = cells[n]
+            theme_picture(mut ui, skin, c.top(high))
+            let edge = r(cells[n].x, cells[n].y, cells[n].w, high)
+            ui.g.frame(edge, 9.0, 1.0, ui.g.skin.line)
+            if k > 0.01 { ui.g.frame(edge.grow(1.5 * k), 10.0, 2.0, (if here { ui.g.skin.accent } else { ui.g.skin.faint }).a(k)) }
+            let _ = ui.g.text(r(c.x - 4.0, c.y + 5.0, c.w + 8.0, 17.0), name, style(12.0, if here { 600 } else { 400 }), if here { ui.g.skin.ink } else { ui.g.skin.soft }, .Center)
+        }
+    }
+}
+
+/// The program in small: the bar at the side, a card, and the four channels in it.
+priv fn theme_picture(mut ui: Ui, s: theme.Skin, a: R) needs { win.Win } {
+    ui.g.round(a, 9.0, s.back)
+    let side = r(a.x, a.y, 17.0, a.h)
+    ui.g.push_clip(side)
+    ui.g.round(r(a.x, a.y, 40.0, a.h), 9.0, s.rail)
+    ui.g.pop_clip()
+    for i in 0u64..3 { ui.g.round(r(side.x + 6.0, a.y + 9.0 + i.to_f32() * 8.0, 6.0, 3.0), 1.5, if i == 0 { s.ink } else { s.faint }) }
+    ui.g.disc(p(side.x + 9.0, a.bottom() - 10.0), 4.0, s.accent)
+    let c = r(side.right() + 5.0, a.y + 7.0, a.w - side.w - 12.0, a.h - 14.0)
+    ui.g.round(c, 5.0, s.card)
+    let step = c.w / 4.0
+    for i in 0u64..4 {
+        let (x, foot, long) = (c.x + step * (i.to_f32() + 0.5), c.bottom() - 7.0, [0.8f32, 0.5, 0.95, 0.35][i] * (c.h - 14.0))
+        if s.dots {
+            ui.g.dots(p(x, foot - 1.0), p(x, c.y + 7.0), 3.5, s.raised)
+            ui.g.dots(p(x, foot - 1.0), p(x, foot - long), 3.5, s.channel[i])
+        } else {
+            ui.g.round(r(x - 2.5, c.y + 7.0, 5.0, c.h - 14.0), 2.5, s.well)
+            ui.g.round(r(x - 2.5, foot - long, 5.0, long), 2.5, s.channel[i])
+        }
+    }
 }
 
 priv fn delay_card(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win } {
@@ -64,13 +121,13 @@ priv fn delay_card(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win } {
     let text = if at == 0 {
         l.t("20 to 35 ms on top of what a program already has, depending on the devices. For fast games; may crackle when the processor is very busy.")
     } else if at == 1 { l.t("35 to 45 ms. The right choice for almost everybody.") } else { l.t("45 to 55 ms. For slower PCs, or if you ever hear crackling.") }
-    let _ = ui.g.para(b, text, SMALL, theme.FAINT)
+    let _ = ui.g.para(b, text, SMALL, ui.g.skin.faint)
 }
 
 priv fn presets_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs { win.Win } {
     let l = m.lang
     let b = stacked(mut ui, mut col, 38.0 + 10.0 + 32.0, icons.LEVEL, l.t("Presets"))
-    let _ = ui.g.para(b.top(38.0), l.t("Presets you made in SteelSeries Sonar can be brought over. Nothing is changed in Sonar."), SMALL, theme.FAINT)
+    let _ = ui.g.para(b.top(38.0), l.t("Presets you made in SteelSeries Sonar can be brought over. Nothing is changed in Sonar."), SMALL, ui.g.skin.faint)
     let _ = b.top(10.0)
     let line = b.top(32.0)
     let text = l.t("Bring over from Sonar")
@@ -120,7 +177,7 @@ priv fn own_devices(mut ui: Ui, m: app.Model, mut v: View, mut col: R) needs { w
     let h = ui.g.para_height(text, SMALL, col.w - PAD * 2.0)
     let buttons = channels || can
     let b = stacked(mut ui, mut col, h + if buttons { 10.0 + 32.0 } else { 0.0 }, icons.SPEAKERS, l.t("BloodySonar in every program"))
-    let _ = ui.g.para(b.top(h), text, SMALL, theme.FAINT)
+    let _ = ui.g.para(b.top(h), text, SMALL, ui.g.skin.faint)
     if !buttons { return }
     let _ = b.top(10.0)
     let line = b.top(32.0)
@@ -137,24 +194,24 @@ priv fn own_devices(mut ui: Ui, m: app.Model, mut v: View, mut col: R) needs { w
         ui.g.fade = 1.0
         let _ = line.left(8.0)
     }
-    if busy is .Some(what) { let _ = ui.g.text(line, what, SMALL, theme.WARN, .Left) }
+    if busy is .Some(what) { let _ = ui.g.text(line, what, SMALL, ui.g.skin.warn, .Left) }
 }
 
 priv fn silent_devices(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win } {
     let l = m.lang
     let shown = shown_channels(m)
     let b = stacked(mut ui, mut col, 76.0 + 40.0 * shown.len().to_f32(), icons.CABLE, l.t("Silent devices"))
-    let _ = ui.g.para(b.top(68.0), l.t("Programs play into a silent device, one per channel, and BloodySonar picks the sound up there. Good for that: anything you never plug headphones into. While BloodySonar is off, a device chosen here stays switched off in Windows."), SMALL, theme.FAINT)
+    let _ = ui.g.para(b.top(68.0), l.t("Programs play into a silent device, one per channel, and BloodySonar picks the sound up there. Good for that: anything you never plug headphones into. While BloodySonar is off, a device chosen here stays switched off in Windows."), SMALL, ui.g.skin.faint)
     let _ = b.top(8.0)
     // everything that isn't being listened to
     let list: Vec<audio.Device> = []
     for d in m.status.devices { if m.status.fit(d) > 0 && m.s.now_output != .Some(d.id.clone()) { list.push(d.clone()) } }
     for i in shown {
-        ui.accent = theme.CHANNEL[i]
+        ui.accent = ui.g.skin.channel[i]
         let line = b.top(40.0)
         let name = line.left(112.0)
         ui.g.icon(r(name.x, name.y, 19.0, name.h), CHANNEL_ICONS[i], ui.accent)
-        let _ = ui.g.text(r(name.x + 28.0, name.y, name.w - 28.0, name.h), channel_name(l, i), BODY, theme.INK, .Left)
+        let _ = ui.g.text(r(name.x + 28.0, name.y, name.w - 28.0, name.h), channel_name(l, i), BODY, ui.g.skin.ink, .Left)
         let own = m.s.channels[i].sink.clone()
         let text = if own is .Some(d) { title_of(m, d) } else if m.status.sinks[i] is .Some(d) { l.tf("Automatic · {}", [title_of(m, d)]) } else { l.t("None left, choose one") }
         let me = sub(11, "sink", i)
@@ -171,7 +228,7 @@ priv fn silent_devices(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win
             m.s.channels[i].sink = to
         }
     }
-    ui.accent = theme.GOOD
+    ui.accent = ui.g.skin.accent
 }
 
 /// What there is to say about a silent device: useless, taken by another channel, or just right.
@@ -187,10 +244,10 @@ priv fn cable_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs 
     let cables: Vec<audio.Device> = []
     for d in m.status.devices { if d.output && !(d.kind == .Sonar && m.status.sonar) && audio.other_end(d, m.status.devices) is .Some(_) { cables.push(d.clone()) } }
     let b = stacked(mut ui, mut col, 54.0 + 8.0 + 32.0, icons.MIC, l.t("Microphone for other programs"))
-    let _ = ui.g.para(b.top(54.0), l.t("Discord and games can only record from a device. A virtual cable is one that exists in software: BloodySonar plays the finished voice into it, and the others record it from there."), SMALL, theme.FAINT)
+    let _ = ui.g.para(b.top(54.0), l.t("Discord and games can only record from a device. A virtual cable is one that exists in software: BloodySonar plays the finished voice into it, and the others record it from there."), SMALL, ui.g.skin.faint)
     let _ = b.top(8.0)
     let line = b.top(32.0)
-    ui.accent = theme.MIC
+    ui.accent = ui.g.skin.mic
     if cables.is_empty() {
         // with our own devices comes a microphone
         if !v.can_add {
@@ -198,7 +255,7 @@ priv fn cable_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs 
             let w = ui.button_width(text, false)
             if ui.button(id("vb"), line.take_right(w), text, "", .Plain) { v.wish = .Some(.Web("https://vb-audio.com/Cable/")) }
         }
-        let _ = ui.g.text(line, if m.status.sonar { l.t("None found (Sonar is using its own)") } else { l.t("None found") }, BODY, theme.WARN, .Left)
+        let _ = ui.g.text(line, if m.status.sonar { l.t("None found (Sonar is using its own)") } else { l.t("None found") }, BODY, ui.g.skin.warn, .Left)
     } else {
         let own = m.s.mic.cable.clone()
         let text = if own is .Some(d) { title_of(m, d) } else if m.status.cable is .Some(d) { l.tf("Automatic · {}", [device_title(m, d)]) } else { l.t("Automatic") }
@@ -210,7 +267,7 @@ priv fn cable_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs 
         }
         if ui.picked(me) is .Some(n) { m.s.mic.cable = if n >= 1 && n <= cables.len() { .Some(cables[n - 1].id.clone()) } else { .None } }
     }
-    ui.accent = theme.GOOD
+    ui.accent = ui.g.skin.accent
 }
 
 priv fn about_card(mut ui: Ui, mut v: View, mut col: R) needs { win.Win } {
@@ -221,5 +278,5 @@ priv fn about_card(mut ui: Ui, mut v: View, mut col: R) needs { win.Win } {
     if ui.button(id("licences"), line.take_right(w), l.t("Licences"), "", .Ghost) { v.sheet = .Some(.Licences) }
     let mark = line.left(52.0)
     logo(mut ui, mark.mid(40.0, 22.0).moved(-6.0, 0.0), 2.4)
-    let _ = ui.g.text(line, "BloodySonar ${app.VERSION}", STRONG, theme.INK, .Left)
+    let _ = ui.g.text(line, "BloodySonar ${app.VERSION}", STRONG, ui.g.skin.ink, .Left)
 }

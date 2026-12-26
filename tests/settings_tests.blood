@@ -27,6 +27,7 @@ test "saves and loads everything" {
         s.outputs.v.push(app.OutputCfg { profiles: [app.Profile { name: "IEM", preamp: -5.5, tunes: app.Tunes { v: [app.Tune {}, app.Tune {}, app.Tune {}, app.Tune {}] } }] })
         s.apps.insert("spotify.exe", app.MEDIA)
         s.lang = .Some(.Tr)
+        s.theme = "daylight"
         s.sounds.push(app.SavedSound { name: "More bass \"ğ\"", sound: app.Sound {} })
         s.save(p)?
         assert(app.Settings.load(p) == s)
@@ -163,5 +164,16 @@ test "reads the settings of the first version" {
         // for a closer look from outside
         let copy = win.variable("TIZBAS_COPY")
         if copy.len() > 0 { win.write_file(copy, std.bytes.of_str(std.json.format_pretty(std.json.encode(s))?))? }
+    } }
+}
+
+test "settings from before there were themes" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let s = std.json.decode<app.Settings>("{\"version\":1,\"chatmix\":0.25}")?
+        assert(s.theme == "graphite" && s.chatmix == 0.25)
+        // one that only a newer version has is kept for it
+        let s = std.json.decode<app.Settings>("{\"theme\":\"something new\",\"never heard of\":7}")?
+        s.sane()
+        assert(s.theme == "something new")
     } }
 }

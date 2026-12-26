@@ -16,7 +16,7 @@ fn four_cells(mut b: R, wide: bool, one: [f32], two: [f32], all: [f32]) -> Vec<R
 fn channel_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R, i: u64) needs { win.Win } {
     let l = m.lang
     let a = page
-    ui.accent = theme.CHANNEL[i]
+    ui.accent = ui.g.skin.channel[i]
     let spot = app.Spot.Channel(i)
     let on = title_or(m, m.s.output_of(i), "")
     let own = if m.s.output_at(i) is .Some(n) { !m.s.outputs.v[n].profile().tunes.v.is_empty() } else { false }
@@ -50,7 +50,7 @@ priv fn test_row(mut ui: Ui, m: app.Model, rest: R, i: u64) needs { win.Win } {
     let _ = a.top(6.0)
     let b = a.top(32.0)
     let label = b.left(b.w - 4.0 * 34.0)
-    let _ = ui.g.text(label, l.t("Test"), BODY, theme.SOFT, .Left)
+    let _ = ui.g.text(label, l.t("Test"), BODY, ui.g.skin.soft, .Left)
     let which = id("which test")
     let hints = [l.t("Music with bass, voice and treble"), l.t("Footsteps, moving around you"), l.t("One tone from the lowest to the highest"), l.t("Noise")]
     for n in 0u64..4 {
@@ -97,7 +97,7 @@ priv fn space_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win }
     } else {
         let w = ui.g.width(l.t("Strength"), BODY) + 10.0
         slider_row(mut ui, id("sp widen"), b.top(34.0), l.t("Strength"), w, mut s.widen, HALF, { v => percent(l, v) })
-        let _ = ui.g.para(r(b.x, b.y, b.w, 60.0), l.t("Spreads the sound beyond the edges of your speakers. Bass and voices stay where they are."), SMALL, theme.FAINT)
+        let _ = ui.g.para(r(b.x, b.y, b.w, 60.0), l.t("Spreads the sound beyond the edges of your speakers. Bass and voices stay where they are."), SMALL, ui.g.skin.faint)
     }
     ui.g.fade = 1.0
     if s != was { m.s.edit_tune(i, { mut t => t.sound.spatial = s }) }
@@ -105,10 +105,10 @@ priv fn space_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win }
 
 /// You from above, and where the sound comes from.
 priv fn stage(mut ui: Ui, a: R, s: app.Spatial, headphones: bool) needs { win.Win } {
-    ui.g.round(a, 10.0, theme.WELL)
+    ui.g.round(a, 10.0, ui.g.skin.well)
     let c = p(a.center().x, a.center().y + 6.0)
     let k = ui.glide(id("stage"), if s.on { 1.0 } else { 0.0 }, 12.0)
-    let ink = theme.FAINT.mix(ui.accent, k)
+    let ink = ui.g.skin.faint.mix(ui.accent, k)
     let near = 34.0 + if headphones { s.distance * 14.0 } else { 14.0 }
     if headphones {
         // the walls move out as the room grows
@@ -123,9 +123,9 @@ priv fn stage(mut ui: Ui, a: R, s: app.Spatial, headphones: bool) needs { win.Wi
         ui.g.disc(q, if i < 2 { 4.2 } else { 3.2 }, ink)
     }
     // the head
-    ui.g.disc(c, 13.0, theme.HOVER)
-    ui.g.fill([p(c.x - 4.0, c.y - 11.5), p(c.x, c.y - 18.0), p(c.x + 4.0, c.y - 11.5)], .Solid(theme.HOVER))
-    for x in [-13.5f32, 13.5] { ui.g.round(r(c.x + x - 2.5, c.y - 5.0, 5.0, 10.0), 2.5, if headphones { ink } else { theme.FAINT }) }
+    ui.g.disc(c, 13.0, ui.g.skin.hover)
+    ui.g.fill([p(c.x - 4.0, c.y - 11.5), p(c.x, c.y - 18.0), p(c.x + 4.0, c.y - 11.5)], .Solid(ui.g.skin.hover))
+    for x in [-13.5f32, 13.5] { ui.g.round(r(c.x + x - 2.5, c.y - 5.0, 5.0, 10.0), 2.5, if headphones { ink } else { ui.g.skin.faint }) }
 }
 
 priv fn smart_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win } {
@@ -135,7 +135,7 @@ priv fn smart_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win }
     let s = m.s.tune(i).sound.smart
     let was = s
     card_switch(mut ui, mut b, id("smart"), icons.SQUEEZE, l.t("Smart volume"), mut s.on)
-    let _ = ui.g.para(b.top(58.0), l.t("Lifts quiet sounds and tames loud ones."), SMALL, theme.FAINT)
+    let _ = ui.g.para(b.top(58.0), l.t("Lifts quiet sounds and tames loud ones."), SMALL, ui.g.skin.faint)
     ui.g.fade = if s.on { 1.0 } else { 0.45 }
     let w = ui.g.width(l.t("Strength"), BODY) + 10.0
     slider_row(mut ui, id("smart amount"), b.top(34.0), l.t("Strength"), w, mut s.amount, HALF, { v => percent(l, v) })
@@ -145,14 +145,14 @@ priv fn smart_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win }
     let on = m.status.on
     let gain = m.hub({ h => if s.on && on || h.is_testing(i) { h.chans[i].smart.get() } else { 0.0 } })
     let g = ui.glide(id("smart now"), if s.on { gain } else { 0.0 }, 10.0)
-    ui.g.round(bar, 3.0, theme.WELL)
+    ui.g.round(bar, 3.0, ui.g.skin.well)
     let mid = bar.center().x
     let x = mid + (g / 24.0).clamp(-1.0, 1.0) * bar.w * 0.5
     if (x - mid).abs() > 0.5 { ui.g.round(r(x.min(mid), bar.y, (x - mid).abs(), bar.h), 3.0, ui.accent) }
-    ui.g.rect(r(mid - 0.75, bar.y - 3.0, 1.5, bar.h + 6.0), theme.FAINT)
+    ui.g.rect(r(mid - 0.75, bar.y - 3.0, 1.5, bar.h + 6.0), ui.g.skin.faint)
     let line = b.top(20.0)
-    let _ = ui.g.text(line.left(b.w * 0.5), l.t("quieter"), TINY, theme.FAINT, .Left)
-    let _ = ui.g.text(line, l.t("louder"), TINY, theme.FAINT, .Right)
+    let _ = ui.g.text(line.left(b.w * 0.5), l.t("quieter"), TINY, ui.g.skin.faint, .Left)
+    let _ = ui.g.text(line, l.t("louder"), TINY, ui.g.skin.faint, .Right)
     ui.g.fade = 1.0
     if s != was { m.s.edit_tune(i, { mut t => t.sound.smart = s }) }
 }

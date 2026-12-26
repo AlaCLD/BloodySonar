@@ -7,6 +7,7 @@ A free equalizer, mixer and microphone processor for everything Windows plays, i
 - **Device profiles**. Every output has its own correction equalizer and preamp on top of the channels, and they switch by themselves when the output changes or is plugged in. One device can hold several profiles, for example one for each pair of headphones on the same DAC, and a profile can bring its own set of channel sounds.
 - **Microphone** with DeepFilterNet 3 noise removal, noise gate, compressor, low cut, equalizer and preamp. Every microphone remembers its own settings.
 - **Smart volume** and **spatial sound** for each channel, for headphones and for speakers, with 7.1 input where the silent device offers it.
+- **Themes**: Graphite, Blood, Dot matrix, Arctic, Tube amp, Forest, Neon and Daylight, one click each in the settings. Dot matrix writes its headings and meters in dots. [This is what they look like](docs/themes.png).
 - **BloodySonar in every program**: on request it adds "BloodySonar - Gaming", "Chat", "Media", "Aux" and "Microphone" to Windows, for programs that let you pick a device.
 - **Presets**: built in, your own, or brought over from SteelSeries Sonar. The equalizer text of AutoEq, squig.link and Equalizer APO can be pasted and copied.
 

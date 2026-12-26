@@ -358,6 +358,7 @@ pub struct Settings {
     pub version: u32 = 1
     /// None follows Windows.
     pub lang: Option<Lang> = .None
+    pub theme: str = "graphite"
     /// Was switched on when last used.
     pub power: bool = false
     pub start_with_windows: bool = false

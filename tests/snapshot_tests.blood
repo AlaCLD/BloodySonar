@@ -12,6 +12,7 @@ struct Shot {
     right: bool = false
     /// The mouse rests here from then on.
     rest: Option<P> = .None
+    theme: str = "graphite"
 }
 
 /// With our own devices, or while they are on their way.
@@ -123,8 +124,9 @@ fn take_shots(shots: [Shot]) -> str needs { win.Win } fails { win.Fault } {
             let status = app.demo_status()
             status.meters = ["dac"]
             brain.pretend(status, [])
-            let m = app.Model.new(app.Settings { lang: .Some(lang), ..app.demo_settings() }, brain, "")
+            let m = app.Model.new(app.Settings { lang: .Some(lang), theme: x.theme.clone(), ..app.demo_settings() }, brain, "")
             m.refresh()
+            g.wear(theme.named(x.theme))
             let ui = Ui.new(g)
             let v = View.new(x.page)
             v.visible = true
@@ -160,7 +162,7 @@ fn take_shots(shots: [Shot]) -> str needs { win.Win } fails { win.Fault } {
                 }
                 ui.g.watched = n == 109
                 ui.begin(w, h)
-                good = good && (try ui.g.begin(theme.BACK)) is .Ok(_)
+                good = good && (try ui.g.begin(ui.g.skin.back)) is .Ok(_)
                 draw_frame(mut ui, mut m, mut v)
                 good = good && (try ui.g.end()) is .Ok(_)
                 ui.io.next()
@@ -226,6 +228,33 @@ test "pictures of small windows" {
             Shot { name: "small-mic", page: .Mic, small: true }
             Shot { name: "small-devices", page: .Devices, small: true }
             Shot { name: "small-options", page: .Options, small: true }
+        ])? == "")
+    } }
+}
+
+test "pictures of the colourful themes" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let shots: Vec<Shot> = []
+        for (key, name) in theme.NAMES {
+            if key == "graphite" || key == "dots" { continue }
+            shots.push(Shot { name: "theme-$key-mixer", page: .Mixer, theme: key.clone() })
+            shots.push(Shot { name: "theme-$key-game", page: .Channel(app.GAME), theme: key.clone() })
+        }
+        assert(take_shots(shots)? == "")
+    } }
+}
+
+test "pictures of the theme made of dots" {
+    provide { std.Unsafe } { provide { win.Win } {
+        assert(take_shots([
+            Shot { name: "theme-dots-mixer", page: .Mixer, theme: "dots" }
+            Shot { name: "theme-dots-game", page: .Channel(app.GAME), theme: "dots" }
+            Shot { name: "theme-dots-mic", page: .Mic, theme: "dots" }
+            Shot { name: "theme-dots-devices", page: .Devices, theme: "dots" }
+            Shot { name: "theme-dots-options", page: .Options, theme: "dots" }
+            Shot { name: "theme-daylight-options", page: .Options, theme: "daylight" }
+            Shot { name: "theme-daylight-start", page: .Mixer, click: .Some(p(46.0, 760.0)), theme: "daylight" }
+            Shot { name: "theme-dots-start", page: .Mixer, click: .Some(p(46.0, 760.0)), theme: "dots" }
         ])? == "")
     } }
 }

@@ -1,0 +1,142 @@
+/// Letters made of dots, for the themes that write their headings that way.
+namespace ui
+
+/// Five dots wide and eleven high: two rows above, seven for a capital letter, and two below.
+/// The lowest bit is the dot at the top left. Before it is the letter, as a number.
+const LETTERS: [(u32, u64); 96] = [
+    (0x21, 0x10042108400),
+    (0x22, 0x29400),
+    (0x23, 0xA57D5F52800),
+    (0x25, 0x19C88889CC00),
+    (0x26, 0x164D44549800),
+    (0x27, 0x8400),
+    (0x28, 0x20842108800),
+    (0x29, 0x11084210400),
+    (0x2B, 0x213E420000),
+    (0x2C, 0x221000000000),
+    (0x2D, 0x1E000000),
+    (0x2E, 0x10000000000),
+    (0x2F, 0x10888884000),
+    (0x30, 0xE8CEB98B800),
+    (0x31, 0x71084218800),
+    (0x32, 0x1F089908B800),
+    (0x33, 0xE8C10447C00),
+    (0x34, 0x847D2A62000),
+    (0x35, 0xE8C20F0FC00),
+    (0x36, 0xE8C5E113000),
+    (0x37, 0x21088887C00),
+    (0x38, 0xE8C5D18B800),
+    (0x39, 0x6443D18B800),
+    (0x3A, 0x800100000),
+    (0x3B, 0x221000200000),
+    (0x3F, 0x4011108B800),
+    (0x41, 0x118C7F18B800),
+    (0x42, 0xF8C5F18BC00),
+    (0x43, 0xE884218B800),
+    (0x44, 0xF8C6318BC00),
+    (0x45, 0x1F085E10FC00),
+    (0x46, 0x1085E10FC00),
+    (0x47, 0xE8C7A18B800),
+    (0x48, 0x118C7F18C400),
+    (0x49, 0x71084211C00),
+    (0x4A, 0x64A10847000),
+    (0x4B, 0x11494654C400),
+    (0x4C, 0x1F0842108400),
+    (0x4D, 0x118C6B5DC400),
+    (0x4E, 0x11CE6B39C400),
+    (0x4F, 0xE8C6318B800),
+    (0x50, 0x1085F18BC00),
+    (0x51, 0x164D6318B800),
+    (0x52, 0x11495F18BC00),
+    (0x53, 0xF841C10F800),
+    (0x54, 0x42108427C00),
+    (0x55, 0xE8C6318C400),
+    (0x56, 0x4546318C400),
+    (0x57, 0x11DD6B18C400),
+    (0x58, 0x118A88A8C400),
+    (0x59, 0x42108A8C400),
+    (0x5A, 0x1F0888887C00),
+    (0x5F, 0x1F0000000000),
+    (0x61, 0x1E8FA0E00000),
+    (0x62, 0xF8C66D08400),
+    (0x63, 0xE8862E00000),
+    (0x64, 0x1E8C73684000),
+    (0x65, 0xE0FE2E00000),
+    (0x66, 0x2108E213000),
+    (0x67, 0x3A1E8C63E00000),
+    (0x68, 0x118C66D08400),
+    (0x69, 0x10842100400),
+    (0x6A, 0x8A42108401000),
+    (0x6B, 0x928CA908400),
+    (0x6C, 0x10842108400),
+    (0x6D, 0x15AD6AB00000),
+    (0x6E, 0x118C66D00000),
+    (0x6F, 0xE8C62E00000),
+    (0x70, 0x42F8C62F00000),
+    (0x71, 0x421E8C63E00000),
+    (0x72, 0x10846D00000),
+    (0x73, 0xF8383E00000),
+    (0x74, 0xC1084710800),
+    (0x75, 0x16CC63100000),
+    (0x76, 0x45463100000),
+    (0x77, 0xAAD63100000),
+    (0x78, 0x115115100000),
+    (0x79, 0x3A1E8C63100000),
+    (0x7A, 0x1F1111F00000),
+    (0xB0, 0x228800),
+    (0xB7, 0x2000000),
+    (0xC4, 0x118C7F18B80A),
+    (0xC7, 0x188E884218B800),
+    (0xD6, 0xE8C6318B80A),
+    (0xDC, 0xE8C6318C40A),
+    (0xE4, 0x1E8FA0E02800),
+    (0xE7, 0x188E8862E00000),
+    (0xF6, 0xE8C62E02800),
+    (0xFC, 0x16CC63102800),
+    (0x11E, 0xE8C7A18B80E),
+    (0x11F, 0x3A1E8C63E03A20),
+    (0x130, 0x71084211C02),
+    (0x131, 0x10842100000),
+    (0x15E, 0x188F841C10F800),
+    (0x15F, 0x188F8383E00000),
+    (0x2212, 0x1E000000),
+]
+
+/// The dots of a letter, and how many columns it takes.
+priv fn letter(c: u32) -> Option<(u64, u64)> {
+    // two empty columns between words, and one more on each side
+    if c == 32 { return .Some((0, 2)) }
+    for (at, dots) in LETTERS {
+        if at == c {
+            let n: u64 = 5
+            while n > 1 && dots & (0x4210842108421 << (n - 1)) == 0 { n -= 1 }
+            return .Some((dots, n))
+        }
+    }
+    .None
+}
+
+/// How far apart the dots are: always whole pixels, or they would blur.
+fn Gfx.pitch(g: Gfx, st: Style) -> f32 { (st.size * 0.125 * g.scale).round().max(1.0) / g.scale }
+
+/// How wide this is in dots, or nothing if a letter is missing. Then it is written the usual way.
+fn Gfx.dotted_width(g: Gfx, s: str, st: Style) -> Option<f32> {
+    let n: u64 = 0
+    for c in std.text.chars(s) {
+        let (_, columns) = letter(c)?
+        n += columns + 1
+    }
+    if n == 0 { .None } else { .Some((n - 1).to_f32() * g.pitch(st)) }
+}
+
+fn Gfx.write_dots(mut g: Gfx, at: P, s: str, st: Style, c: theme.Color) needs { win.Win } {
+    let step = g.pitch(st)
+    let (x, y) = (g.snap(at.x), g.snap(at.y))
+    for ch in std.text.chars(s) {
+        let (dots, columns) = letter(ch) ?? (0, 0)
+        for i in 0u64..55 {
+            if (dots >> i) & 1 == 1 { g.disc(p(x + ((i % 5).to_f32() + 0.5) * step, y + ((i / 5).to_f32() + 0.5) * step), step * 0.44, c) }
+        }
+        x += (columns + 1).to_f32() * step
+    }
+}

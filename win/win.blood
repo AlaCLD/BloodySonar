@@ -158,6 +158,7 @@ pub shareable extern service Win {
     fn window_default(h: u64, msg: u32, w: u64, l: u64) -> u64 = "DefWindowProcW";
     fn window_get(h: u64, what: i32) -> u64 = "GetWindowLongPtrW";
     fn window_set(h: u64, what: i32, to: u64) -> u64 = "SetWindowLongPtrW";
+    fn class_set(h: u64, what: i32, to: u64) -> u64 = "SetClassLongPtrW";
     fn window_show(h: u64, how: i32) -> i32 = "ShowWindow";
     fn window_visible(h: u64) -> i32 = "IsWindowVisible";
     fn window_small(h: u64) -> i32 = "IsIconic";

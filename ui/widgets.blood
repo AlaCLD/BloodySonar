@@ -163,7 +163,7 @@ pub struct Ui {
     pub g: Gfx
     pub io: Io = Io {}
     pub size: P = P {}
-    pub accent: theme.Color = theme.GOOD
+    pub accent: theme.Color
     pub cursor: Cursor = .Arrow
     /// Something is still moving, so another frame is needed.
     pub again: bool = false
@@ -202,7 +202,7 @@ pub struct Ui {
     pub lang: app.Lang = .En
 }
 
-pub fn Ui.new(move g: Gfx) -> Ui { Ui { g } }
+pub fn Ui.new(move g: Gfx) -> Ui { Ui { accent: g.skin.accent, g } }
 pub fn Ui.close(move ui: Ui) needs { win.Win } {
     let Ui { g, .. } = ui
     g.close()
@@ -214,6 +214,7 @@ priv fn on(x: bool) -> f32 { if x { 1.0 } else { 0.0 } }
 
 pub fn Ui.begin(mut ui: Ui, w: f32, h: f32) {
     ui.size = p(w, h)
+    ui.accent = ui.g.skin.accent
     ui.cursor = .Arrow
     ui.again = false
     ui.top = if ui.menu is .Some(_) { 2 } else if ui.sheet { 1 } else { 0 }
@@ -343,10 +344,10 @@ pub fn Ui.button(mut ui: Ui, i: u64, a: R, text: str, icon: str, look: Look) -> 
     let t = ui.act(i, a)
     let k = ui.glide(i, if t.held && t.hover { 1.6 } else { on(t.hover) }, 22.0)
     let (back, ink) = match look {
-        .Plain => (theme.RAISED.mix(theme.HOVER, k.min(1.0)), theme.INK)
-        .Main => (ui.accent.mix(theme.INK, 0.16 * k), theme.DARK)
-        .Ghost => (theme.HOVER.a(0.8 * k.min(1.0)), theme.SOFT.mix(theme.INK, k.min(1.0)))
-        .Bad => (theme.RAISED.mix(theme.BAD, 0.22 * k), theme.BAD)
+        .Plain => (ui.g.skin.raised.mix(ui.g.skin.hover, k.min(1.0)), ui.g.skin.ink)
+        .Main => (ui.accent.mix(ui.g.skin.ink, 0.16 * k), ui.g.skin.dark)
+        .Ghost => (ui.g.skin.hover.a(0.8 * k.min(1.0)), ui.g.skin.soft.mix(ui.g.skin.ink, k.min(1.0)))
+        .Bad => (ui.g.skin.raised.mix(ui.g.skin.bad, 0.22 * k), ui.g.skin.bad)
     }
     ui.g.round(a, 8.0, back)
     let st = if look == .Main { STRONG } else { BODY }
@@ -369,8 +370,8 @@ pub fn Ui.button_width(mut ui: Ui, text: str, icon: bool) -> f32 needs { win.Win
 pub fn Ui.icon_button(mut ui: Ui, i: u64, a: R, icon: str, lit: bool, hint: str) -> bool needs { win.Win } {
     let t = ui.act(i, a)
     let k = ui.glide(i, on(t.hover), 22.0)
-    ui.g.round(a, 8.0, if lit { ui.accent.a(0.16 + 0.06 * k) } else { theme.HOVER.a(k) })
-    ui.g.icon(a.mid(19.0, 19.0), icon, if lit { ui.accent } else { theme.SOFT.mix(theme.INK, k) })
+    ui.g.round(a, 8.0, if lit { ui.accent.a(0.16 + 0.06 * k) } else { ui.g.skin.hover.a(k) })
+    ui.g.icon(a.mid(19.0, 19.0), icon, if lit { ui.accent } else { ui.g.skin.soft.mix(ui.g.skin.ink, k) })
     ui.hint(a, t.hover, hint)
     t.clicked
 }
@@ -385,8 +386,8 @@ pub fn Ui.toggle(mut ui: Ui, i: u64, at: P, mut value: bool) -> bool needs { win
 
 priv fn Ui.draw_toggle(mut ui: Ui, i: u64, a: R, hover: bool, value: bool) needs { win.Win } {
     let k = ui.glide(i, on(value), 20.0)
-    ui.g.round(a, 11.0, (if hover { theme.HOVER } else { theme.RAISED }).mix(ui.accent, k))
-    ui.g.disc(p(a.x + 11.0 + 16.0 * k, a.center().y), 7.5, theme.SOFT.mix(theme.DARK, k))
+    ui.g.round(a, 11.0, (if hover { ui.g.skin.hover } else { ui.g.skin.raised }).mix(ui.accent, k))
+    ui.g.disc(p(a.x + 11.0 + 16.0 * k, a.center().y), 7.5, ui.g.skin.soft.mix(ui.g.skin.dark, k))
 }
 
 /// A toggle with its text to the right. The text can be clicked too.
@@ -394,7 +395,7 @@ pub fn Ui.switch_row(mut ui: Ui, i: u64, a: R, text: str, mut value: bool) -> bo
     let hit = ui.act(i, a)
     if hit.clicked { value = !value }
     ui.draw_toggle(i, r(a.x, a.center().y - 11.0, 38.0, 22.0), hit.hover, value)
-    let _ = ui.g.text(r(a.x + 50.0, a.y, a.w - 50.0, a.h), text, BODY, theme.INK, .Left)
+    let _ = ui.g.text(r(a.x + 50.0, a.y, a.w - 50.0, a.h), text, BODY, ui.g.skin.ink, .Left)
     hit.clicked
 }
 
@@ -403,7 +404,7 @@ pub fn Ui.segments(mut ui: Ui, i: u64, a: R, names: [str], mut at: u64) -> bool 
 pub fn Ui.icon_segments(mut ui: Ui, i: u64, a: R, pictures: [str], hints: [str], mut at: u64) -> bool needs { win.Win } { ui.choice(i, a, pictures, true, hints, mut at) }
 
 priv fn Ui.choice(mut ui: Ui, i: u64, a: R, list: [str], pictures: bool, hints: [str], mut at: u64) -> bool needs { win.Win } {
-    ui.g.round(a, 8.0, theme.WELL)
+    ui.g.round(a, 8.0, ui.g.skin.well)
     let w = a.w / list.len().to_f32()
     let x = ui.glide(i, at.to_f32(), 24.0)
     ui.g.round(r(a.x + w * x, a.y, w, a.h).pad(2.0, 2.0), 6.5, ui.accent.a(0.18))
@@ -415,7 +416,7 @@ priv fn Ui.choice(mut ui: Ui, i: u64, a: R, list: [str], pictures: bool, hints: 
             at = n
             changed = true
         }
-        let ink = if at == n { ui.accent } else if t.hover { theme.INK } else { theme.SOFT }
+        let ink = if at == n { ui.accent } else if t.hover { ui.g.skin.ink } else { ui.g.skin.soft }
         if pictures {
             ui.g.icon(c.mid(20.0, 20.0), list[n], ink)
             ui.hint(c, t.hover, hints[n])
@@ -430,16 +431,16 @@ priv fn Ui.choice(mut ui: Ui, i: u64, a: R, list: [str], pictures: bool, hints: 
 pub fn Ui.picker(mut ui: Ui, i: u64, a: R, icon: str, text: str, st: Style) -> bool needs { win.Win } {
     let t = ui.act(i, a)
     let k = ui.glide(i, on(t.hover), 22.0)
-    ui.g.round(a, 8.0, theme.RAISED.mix(theme.HOVER, k))
+    ui.g.round(a, 8.0, ui.g.skin.raised.mix(ui.g.skin.hover, k))
     let b = a.pad(10.0, 0.0)
     // where it is tight, the words matter more
     if icon != "" && a.w >= 150.0 {
         let c = b.left(26.0)
-        ui.g.icon(r(c.x, c.y, 18.0, c.h), icon, theme.SOFT)
+        ui.g.icon(r(c.x, c.y, 18.0, c.h), icon, ui.g.skin.soft)
     }
     let d = b.take_right(18.0)
-    ui.g.icon(d.mid(18.0, 18.0), icons.DOWN, theme.SOFT)
-    let _ = ui.g.text(b, text, st, theme.INK, .Left)
+    ui.g.icon(d.mid(18.0, 18.0), icons.DOWN, ui.g.skin.soft)
+    let _ = ui.g.text(b, text, st, ui.g.skin.ink, .Left)
     t.clicked
 }
 
@@ -481,12 +482,12 @@ pub fn Ui.slider(mut ui: Ui, i: u64, a: R, mut v: f32, g: Range) -> bool needs {
     ui.step_value(i, a, mut v, g)
     let y = a.center().y
     let (zero, x) = (from + len * g.to_unit(g.origin), from + len * g.to_unit(v))
-    ui.g.round(r(from - 2.0, y - 2.5, len + 4.0, 5.0), 2.5, theme.WELL)
+    ui.g.round(r(from - 2.0, y - 2.5, len + 4.0, 5.0), 2.5, ui.g.skin.well)
     ui.g.round(r(zero.min(x) - 2.0, y - 2.5, (zero - x).abs() + 4.0, 5.0), 2.5, ui.accent)
-    if g.origin != g.min { ui.g.round(r(zero - 1.0, y - 6.0, 2.0, 12.0), 1.0, theme.FAINT) }
+    if g.origin != g.min { ui.g.round(r(zero - 1.0, y - 6.0, 2.0, 12.0), 1.0, ui.g.skin.faint) }
     let k = ui.glide(i, on(t.hover || t.held), 20.0)
-    ui.g.disc(p(x, y), 7.5 + k, theme.INK)
-    ui.g.disc(p(x, y), 2.5, ui.accent.mix(theme.DARK, 0.25))
+    ui.g.disc(p(x, y), 7.5 + k, ui.g.skin.ink)
+    ui.g.disc(p(x, y), 2.5, ui.accent.mix(ui.g.skin.dark, 0.25))
     v != old
 }
 
@@ -513,8 +514,8 @@ pub fn Ui.number(mut ui: Ui, i: u64, a: R, mut v: f32, g: Range, show: |f32| -> 
     if ui.moved { ui.drag_value(i, mut v, g, if g.log { 0.0035 } else { 1.0 / 260.0 }, true) }
     ui.step_value(i, a, mut v, g)
     let k = ui.glide(i, on(t.hover || t.held), 20.0)
-    ui.g.round(a, 7.0, theme.WELL.mix(theme.RAISED, k))
-    let _ = ui.g.text(a.pad(4.0, 0.0), show(v), NUMBER, theme.INK, .Center)
+    ui.g.round(a, 7.0, ui.g.skin.well.mix(ui.g.skin.raised, k))
+    let _ = ui.g.text(a.pad(4.0, 0.0), show(v), if ui.g.skin.dots && a.w >= 120.0 { TITLE } else { NUMBER }, ui.g.skin.ink, .Center)
     v != old
 }
 
@@ -536,14 +537,14 @@ pub fn Ui.fader(mut ui: Ui, i: u64, a: R, mut v: f32, g: Range) -> bool needs { 
     ui.step_value(i, a, mut v, g)
     let x = a.center().x
     let (zero, y) = (top + len * (1.0 - g.to_unit(g.origin)), top + len * (1.0 - g.to_unit(v)))
-    ui.g.round(r(x - 2.5, top - 2.0, 5.0, len + 4.0), 2.5, theme.WELL)
+    ui.g.round(r(x - 2.5, top - 2.0, 5.0, len + 4.0), 2.5, ui.g.skin.well)
     ui.g.round(r(x - 2.5, zero.min(y) - 2.0, 5.0, (zero - y).abs() + 4.0), 2.5, ui.accent.a(0.85))
-    if g.origin != g.min { ui.g.round(r(x - 7.0, zero - 1.0, 14.0, 2.0), 1.0, theme.FAINT) }
+    if g.origin != g.min { ui.g.round(r(x - 7.0, zero - 1.0, 14.0, 2.0), 1.0, ui.g.skin.faint) }
     let k = ui.glide(i, on(t.hover || t.held), 20.0)
     let cap = r(x - CAP.x * 0.5, y - CAP.y * 0.5, CAP.x, CAP.y).grow(0.6 * k)
-    ui.g.round(cap.moved(0.0, 1.5), 5.0, theme.RAIL.a(0.6))
-    ui.g.round(cap, 5.0, theme.SOFT.mix(theme.INK, 0.55 + 0.45 * k))
-    ui.g.round(r(cap.x + 6.0, cap.center().y - 1.0, cap.w - 12.0, 2.0), 1.0, ui.accent.mix(theme.DARK, 0.3))
+    ui.g.round(cap.moved(0.0, 1.5), 5.0, ui.g.skin.shade.a(0.6))
+    ui.g.round(cap, 5.0, ui.g.skin.soft.mix(ui.g.skin.ink, 0.55 + 0.45 * k))
+    ui.g.round(r(cap.x + 6.0, cap.center().y - 1.0, cap.w - 12.0, 2.0), 1.0, ui.accent.mix(ui.g.skin.dark, 0.3))
     v != old
 }
 
@@ -567,7 +568,7 @@ pub fn Ui.follow(mut ui: Ui, i: u64, peak: f32) -> (f32, f32) {
 
 /// Where a level is on a meter, from -60 to 0 dB.
 priv fn on_meter(db: f32) -> f32 { ((db + 60.0) / 60.0).clamp(0.0, 1.0) }
-priv fn mark_ink(db: f32) -> theme.Color { if db > -1.2 { theme.BAD } else { theme.INK.a(0.8) } }
+priv fn mark_ink(db: f32, skin: theme.Skin) -> theme.Color { if db > -1.2 { skin.bad } else { skin.ink.a(0.8) } }
 
 /// Two thin bars, left and right.
 pub fn Ui.meter_up(mut ui: Ui, i: u64, a: R, peaks: [f32; 2]) needs { win.Win } {
@@ -575,22 +576,39 @@ pub fn Ui.meter_up(mut ui: Ui, i: u64, a: R, peaks: [f32; 2]) needs { win.Win } 
     for n in 0u64..2 {
         let (level, mark) = ui.follow(sub(i, "", n), peaks[n])
         let b = r(a.x + n.to_f32() * (w + 2.0), a.y, w, a.h)
-        ui.g.round(b, w * 0.5, theme.WELL)
+        if ui.g.skin.dots {
+            let (x, foot) = (b.center().x, b.bottom() - w * 0.5)
+            ui.g.dots(p(x, foot), p(x, b.y + w * 0.5), w, ui.g.skin.raised)
+            let h = on_meter(level) * (b.h - w)
+            if h > 1.0 { ui.g.dots(p(x, foot), p(x, foot - h), w, if mark > -1.2 { ui.g.skin.bad } else { ui.accent }) }
+            continue
+        }
+        ui.g.round(b, w * 0.5, ui.g.skin.well)
         let h = on_meter(level) * a.h
         if h > 1.0 { ui.g.round(r(b.x, b.bottom() - h, w, h), w * 0.5, ui.accent.a(0.9)) }
         let m = on_meter(mark) * a.h
-        if m > 2.0 { ui.g.rect(r(b.x, b.bottom() - m, w, 1.6), mark_ink(mark)) }
+        if m > 2.0 { ui.g.rect(r(b.x, b.bottom() - m, w, 1.6), mark_ink(mark, ui.g.skin)) }
     }
 }
 
 /// One bar lying down.
 pub fn Ui.meter_flat(mut ui: Ui, i: u64, a: R, peak: f32, c: theme.Color) needs { win.Win } {
     let (level, mark) = ui.follow(i, peak)
-    ui.g.round(a, a.h * 0.5, theme.WELL)
+    if ui.g.skin.dots {
+        let (d, y) = (a.h * 0.5, a.center().y)
+        for (row, share) in [(y - d * 0.5, 1.0f32), (y + d * 0.5, 1.0f32)] {
+            let (from, to) = (a.x + d * 0.5, a.right() - d * 0.5)
+            ui.g.dots(p(from, row), p(to, row), d * 0.8, ui.g.skin.raised)
+            let long = on_meter(level) * (to - from) * share
+            if long > 1.0 { ui.g.dots(p(from, row), p(from + long, row), d * 0.8, if mark > -1.2 { ui.g.skin.bad } else { c }) }
+        }
+        return
+    }
+    ui.g.round(a, a.h * 0.5, ui.g.skin.well)
     let w = on_meter(level) * a.w
     if w > 1.0 { ui.g.round(r(a.x, a.y, w, a.h), a.h * 0.5, c) }
     let m = on_meter(mark) * a.w
-    if m > 2.0 { ui.g.rect(r(a.x + m - 1.6, a.y, 1.6, a.h), mark_ink(mark)) }
+    if m > 2.0 { ui.g.rect(r(a.x + m - 1.6, a.y, 1.6, a.h), mark_ink(mark, ui.g.skin)) }
 }
 
 // ---- typing ----
@@ -605,7 +623,7 @@ pub fn Ui.text_field(mut ui: Ui, i: u64, a: R, mut text: str, hint: str, align: 
         mine = true
     }
     if mine && !t.focused { out.left = true }
-    ui.g.round(a, 8.0, theme.WELL)
+    ui.g.round(a, 8.0, ui.g.skin.well)
     if mine { ui.g.frame(a, 8.0, 1.3, ui.accent.a(0.8)) }
     let b = a.pad(10.0, 0.0)
     let st = if align == .Center { NUMBER } else { BODY }
@@ -651,18 +669,18 @@ pub fn Ui.text_field(mut ui: Ui, i: u64, a: R, mut text: str, hint: str, align: 
             let (x1, x2) = (ui.g.width(text[0..lo], st), ui.g.width(text[0..hi], st))
             ui.g.rect(r(x0 + x1, a.center().y - 9.0, x2 - x1, 18.0), ui.accent.a(0.35))
         }
-        let _ = ui.g.text(r(x0, a.y, 4000.0, a.h), text, st, theme.INK, .Left)
+        let _ = ui.g.text(r(x0, a.y, 4000.0, a.h), text, st, ui.g.skin.ink, .Left)
         if e.blink < 0.6 {
             let x = x0 + ui.g.width(text[0..e.caret], st)
-            ui.g.rect(r(ui.g.snap(x), a.center().y - 8.5, 1.4, 17.0), theme.INK)
+            ui.g.rect(r(ui.g.snap(x), a.center().y - 8.5, 1.4, 17.0), ui.g.skin.ink)
         }
         ui.g.pop_clip()
         e.text = text.clone()
         ui.edit = .Some(e)
     } else {
-        let _ = ui.g.text(b, text, st, theme.INK, align)
+        let _ = ui.g.text(b, text, st, ui.g.skin.ink, align)
     }
-    if text == "" && hint != "" { let _ = ui.g.text(b, hint, st, theme.FAINT, align) }
+    if text == "" && hint != "" { let _ = ui.g.text(b, hint, st, ui.g.skin.faint, align) }
     out
 }
 
@@ -823,8 +841,8 @@ priv fn Ui.draw_menu(mut ui: Ui) needs { win.Win } {
     let below = m.anchor.bottom() + 5.0
     let a = r(m.anchor.x.min(ui.size.x - w - 8.0).max(8.0), if below + h <= ui.size.y - 8.0 { below } else { (m.anchor.y - h - 5.0).max(8.0) }, w, h)
     ui.g.shadow(a, 10.0)
-    ui.g.round(a, 10.0, theme.CARD.mix(theme.RAISED, 0.5))
-    ui.g.frame(a, 10.0, 1.0, theme.LINE.mix(theme.FAINT, 0.25))
+    ui.g.round(a, 10.0, ui.g.skin.card.mix(ui.g.skin.raised, 0.5))
+    ui.g.frame(a, 10.0, 1.0, ui.g.skin.line.mix(ui.g.skin.faint, 0.25))
     let over = a.has(ui.io.mouse) && ui.io.inside
     if over && ui.io.wheel != 0.0 { m.scroll = (m.scroll - ui.io.wheel * 48.0).clamp(0.0, full - h) }
     ui.io.wheel = 0.0
@@ -842,24 +860,24 @@ priv fn Ui.draw_menu(mut ui: Ui) needs { win.Win } {
         let line = r(a.x + 6.0, y, a.w - 12.0, i.height())
         y += i.height()
         if i.head {
-            let _ = ui.g.text(line.pad(10.0, 0.0), i.text, style(11.5, 600), theme.FAINT, .Left)
+            let _ = ui.g.text(line.pad(10.0, 0.0), i.text, style(11.5, 600), ui.g.skin.faint, .Left)
             continue
         }
         let hover = over && line.has(ui.io.mouse) && i.usable()
         if hover && (ui.io.mouse != ui.grab || ui.io.pressed || ui.io.released) { m.at = .Some(k) }
         if hover && ui.io.released && (!m.fresh || ui.moved) { done = .Some(k) }
-        if m.at == .Some(k) && i.usable() { ui.g.round(line, 7.0, theme.HOVER) }
+        if m.at == .Some(k) && i.usable() { ui.g.round(line, 7.0, ui.g.skin.hover) }
         if hover { ui.cursor = .Hand }
-        let ink = if i.off { theme.FAINT } else if i.bad { theme.BAD } else { theme.INK }
+        let ink = if i.off { ui.g.skin.faint } else if i.bad { ui.g.skin.bad } else { ui.g.skin.ink }
         let b = line.pad(10.0, 0.0)
         let c = b.left(26.0)
         if i.mark {
             ui.g.icon(r(c.x, c.y, 17.0, c.h), icons.CHECK, ui.accent)
-        } else if i.icon != "" { ui.g.icon(r(c.x, c.y, 18.0, c.h), i.icon, if i.bad { theme.BAD } else { theme.SOFT }) }
+        } else if i.icon != "" { ui.g.icon(r(c.x, c.y, 18.0, c.h), i.icon, if i.bad { ui.g.skin.bad } else { ui.g.skin.soft }) }
         if i.note != "" {
             let nw = ui.g.width(i.note, SMALL)
             let c = b.take_right((nw + 1.0).min(b.w * 0.5))
-            let _ = ui.g.text(c, i.note, SMALL, theme.FAINT, .Right)
+            let _ = ui.g.text(c, i.note, SMALL, ui.g.skin.faint, .Right)
             b.w -= 10.0
         }
         let _ = ui.g.text(b, i.text, if i.mark { STRONG } else { BODY }, ink, .Left)
@@ -919,7 +937,7 @@ pub fn Ui.scroll_end(mut ui: Ui, i: u64, a: R, content: f32) needs { win.Win } {
         }
         if t.hover || t.held { ui.cursor = .Arrow }
         let k = ui.glide(b, on(t.hover || t.held), 18.0)
-        ui.g.round(r(bar.right() - 6.0 - 1.5 * k, bar.y + 3.0, 4.0 + 2.0 * k, bar.h - 6.0), 3.0, theme.FAINT.a(0.55 + 0.35 * k))
+        ui.g.round(r(bar.right() - 6.0 - 1.5 * k, bar.y + 3.0, 4.0 + 2.0 * k, bar.h - 6.0), 3.0, ui.g.skin.faint.a(0.55 + 0.35 * k))
     }
     ui.scrolls.insert(i, to.clamp(0.0, far))
     if to != to.clamp(0.0, far) { ui.again = true }
@@ -939,9 +957,9 @@ priv fn Ui.draw_drag(mut ui: Ui) needs { win.Win } {
     let w = (ui.g.width(d.label, SMALL) + 42.0).min(220.0)
     let a = r(ui.io.mouse.x + 10.0, ui.io.mouse.y + 6.0, w, 28.0)
     ui.g.shadow(a, 8.0)
-    ui.g.round(a, 8.0, theme.HOVER)
+    ui.g.round(a, 8.0, ui.g.skin.hover)
     let _ = ui.g.program(r(a.x + 7.0, a.y + 6.0, 16.0, 16.0), d.exe)
-    let _ = ui.g.text(r(a.x + 30.0, a.y, a.w - 36.0, a.h), d.label, SMALL, theme.INK, .Left)
+    let _ = ui.g.text(r(a.x + 30.0, a.y, a.w - 36.0, a.h), d.label, SMALL, ui.g.skin.ink, .Left)
 }
 
 priv fn Ui.draw_hint(mut ui: Ui) needs { win.Win } {
@@ -970,14 +988,14 @@ priv fn Ui.draw_hint(mut ui: Ui) needs { win.Win } {
     let b = r(ui.g.snap(x), ui.g.snap(y), bw, bh)
     ui.g.fade = k
     ui.g.shadow(b, 7.0)
-    ui.g.round(b, 7.0, theme.HOVER)
-    let _ = ui.g.para(r(b.x + 11.0, b.y + 6.0, w + 1.0, h), text, SMALL, theme.INK)
+    ui.g.round(b, 7.0, ui.g.skin.hover)
+    let _ = ui.g.para(r(b.x + 11.0, b.y + 6.0, w + 1.0, h), text, SMALL, ui.g.skin.ink)
     ui.g.fade = 1.0
 }
 
 // ---- small things to show ----
 
-pub fn Ui.card(mut ui: Ui, a: R) needs { win.Win } { ui.g.round(a, 12.0, theme.CARD) }
+pub fn Ui.card(mut ui: Ui, a: R) needs { win.Win } { ui.g.round(a, 12.0, ui.g.skin.card) }
 
 /// A rounded label with a colour of its own.
 pub fn Ui.badge(mut ui: Ui, at: P, text: str, c: theme.Color) -> f32 needs { win.Win } {

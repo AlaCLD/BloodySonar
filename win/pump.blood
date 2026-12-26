@@ -78,6 +78,8 @@ pub struct Wanted {
     pub hidden: bool = false
     pub back: u32 = 0
     pub bar: u32 = 0
+    /// Dark words on a bright title.
+    pub light: bool = false
     pub least: [i32; 2] = [0; 2]
 }
 
@@ -103,7 +105,7 @@ pub fn Window.new(w: Wanted) -> Window needs { Win, std.sys.Threads } fails { Fa
     put_long(at + CLASS, lasting(w.class))
     for i in 0u64..4 { put_long(at + PLACE + i * 8, w.place[i].to_u32().to_u64()) }
     put_long(at + STYLE, if w.hidden { 0x80 } else { 0 })
-    put_long(at + BACK, w.back.to_u64() | (w.bar.to_u64() << 32))
+    put_long(at + BACK, w.back.to_u64() | (w.bar.to_u64() << 32) | (if w.light { 1u64 << 63 } else { 0 }))
     put_long(at + LEAST, w.least[0].to_u32().to_u64() | (w.least[1].to_u32().to_u64() << 32))
     match std.sys.Thread.spawn(at, std.sys.Thread.Options {}, { move at => pump(at) }) {
         .Ok(thread) => {
@@ -148,11 +150,16 @@ priv fn make(at: u64) -> u64 needs { Win } fails { Fault } {
     for i in 0u64..4 { place[i] = long_at(at + PLACE + i * 8).to_u32().to_i32() }
     let h = Win.window_new(long_at(at + STYLE).to_u32(), long_at(at + CLASS), wide("BloodySonar"), 0x00CF0000, place[0], place[1], place[2], place[3], 0, 0, me, 0)
     if h == 0 { fail last() }
-    let _ = Win.window_look(h, 20, [1], 4)
-    let _ = Win.window_look(h, 35, [(colors >> 32).to_u32()], 4)
+    look(h, (colors >> 32).to_u32() & 0xFFFFFF, colors >> 63 == 1)
     Win.drop_accept(h, 1)
     let _ = Win.window_set(h, -21, at)
     h
+}
+
+/// The bar with the title: its colour, and whether what is on it is dark.
+priv fn look(h: u64, bar: u32, light: bool) needs { Win } {
+    let _ = Win.window_look(h, 20, [if light { 0 } else { 1 }], 4)
+    let _ = Win.window_look(h, 35, [bar], 4)
 }
 
 priv fn fn_icon(me: u64, metric: i32) -> u64 needs { Win } {
@@ -330,6 +337,13 @@ priv fn receive(at: u64, h: u64, msg: u32, w: u64, l: u64) -> Option<u64> needs 
 // ---- for the thread that draws ----
 
 pub fn Window.drawn(w: Window) needs { Win } { let _ = Win.event_set(long_at(w.at + DRAWN)) }
+/// Other colours for the frame, and for what isn't drawn yet.
+pub fn Window.paint(w: Window, back: u32, bar: u32, light: bool) needs { Win } {
+    look(w.h, bar, light)
+    let old = Win.class_set(w.h, -10, Win.brush_new(back))
+    if old != 0 { let _ = Win.drawn_end(old) }
+}
+
 pub fn Window.done(w: Window) needs { Win } { let _ = Win.event_set(long_at(w.at + DONE)) }
 
 /// The mouse gets another shape, at once if it is over the window.

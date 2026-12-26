@@ -167,7 +167,7 @@ fn page_number(page: Page) -> u64 {
 
 priv fn rail(mut ui: Ui, mut m: app.Model, mut v: View, side: R) needs { win.Win } {
     let l = m.lang
-    ui.g.rect(side, theme.RAIL)
+    ui.g.rect(side, ui.g.skin.rail)
     let a = side
     let top = a.top(64.0)
     logo(mut ui, top.mid(44.0, 26.0).moved(0.0, 2.0), 2.6)
@@ -176,11 +176,11 @@ priv fn rail(mut ui: Ui, mut m: app.Model, mut v: View, side: R) needs { win.Win
     let step = (a.h / all.len().to_f32()).min(64.0)
     for page in all {
         let (icon, name, c) = match page {
-            .Mixer => (icons.MIXER, l.t("Mixer"), theme.INK)
-            .Channel(i) => (CHANNEL_ICONS[i], channel_name(l, i), theme.CHANNEL[i])
-            .Mic => (icons.MIC, l.t("Mic"), theme.MIC)
-            .Devices => (icons.HEADPHONES, l.t("Devices"), theme.DEVICE)
-            .Options => (icons.GEAR, l.t("Settings"), theme.INK)
+            .Mixer => (icons.MIXER, l.t("Mixer"), ui.g.skin.ink)
+            .Channel(i) => (CHANNEL_ICONS[i], channel_name(l, i), ui.g.skin.channel[i])
+            .Mic => (icons.MIC, l.t("Mic"), ui.g.skin.mic)
+            .Devices => (icons.HEADPHONES, l.t("Devices"), ui.g.skin.device)
+            .Options => (icons.GEAR, l.t("Settings"), ui.g.skin.ink)
         }
         let cell = a.top(step).pad(8.0, 2.0)
         let here = v.page == page
@@ -189,11 +189,11 @@ priv fn rail(mut ui: Ui, mut m: app.Model, mut v: View, side: R) needs { win.Win
         let hit = ui.act(me, cell)
         if hit.clicked { v.go(mut ui, page) }
         let k = ui.glide(me, if here { 1.0 } else if hit.hover { 0.5 } else { 0.0 }, 20.0)
-        ui.g.round(cell, 11.0, theme.RAISED.a(k))
-        let ink = if here { c } else { theme.SOFT.mix(theme.INK, k) }
+        ui.g.round(cell, 11.0, ui.g.skin.raised.a(k))
+        let ink = if here { c } else { ui.g.skin.soft.mix(ui.g.skin.ink, k) }
         let y = cell.center().y - 11.0
         ui.g.icon(r(cell.center().x - 11.0, y - 11.0, 22.0, 22.0), icon, ink)
-        let _ = ui.g.text(r(cell.x, y + 12.0, cell.w, 16.0), name, style(11.0, if here { 600 } else { 400 }), if here { theme.INK } else { ink }, .Center)
+        let _ = ui.g.text(r(cell.x, y + 12.0, cell.w, 16.0), name, style(11.0, if here { 600 } else { 400 }), if here { ui.g.skin.ink } else { ink }, .Center)
         // a hint of what is going on in there
         if page is .Channel(i) {
             let (level, _) = ui.follow(sub(1, "rail level", i), v.peaks[i][0].max(v.peaks[i][1]))
@@ -208,16 +208,16 @@ priv fn rail(mut ui: Ui, mut m: app.Model, mut v: View, side: R) needs { win.Win
     // the switch
     let on = m.is_on()
     let c = foot.top(62.0).mid(46.0, 46.0)
-    ui.accent = theme.GOOD
+    ui.accent = ui.g.skin.accent
     let hit = ui.act(id("power"), c)
     let k = ui.glide(id("power"), if on { 1.0 } else { 0.0 }, 9.0)
     if hit.clicked { press_power(mut m, mut v) }
-    if k > 0.0 { for i in 1u64..6 { ui.g.disc(c.center(), 23.0 + i.to_f32() * 2.6, theme.GOOD.a(0.045 * k)) } }
-    let back = theme.RAISED.mix(theme.GOOD, k)
-    ui.g.disc(c.center(), 23.0, if hit.hover { back.mix(theme.INK, 0.12) } else { back })
-    ui.g.icon(c.mid(24.0, 24.0), icons.POWER, theme.SOFT.mix(theme.DARK, k))
+    if k > 0.0 { for i in 1u64..6 { ui.g.disc(c.center(), 23.0 + i.to_f32() * 2.6, ui.g.skin.accent.a(0.045 * k)) } }
+    let back = ui.g.skin.raised.mix(ui.g.skin.accent, k)
+    ui.g.disc(c.center(), 23.0, if hit.hover { back.mix(ui.g.skin.ink, 0.12) } else { back })
+    ui.g.icon(c.mid(24.0, 24.0), icons.POWER, ui.g.skin.soft.mix(ui.g.skin.dark, k))
     let word = if m.is_switching() { l.t("One moment…") } else if on { l.t("On") } else { l.t("Off") }
-    let _ = ui.g.text(r(side.x, foot.y, side.w, 16.0), word, TINY, if on { theme.GOOD } else { theme.FAINT }, .Center)
+    let _ = ui.g.text(r(side.x, foot.y, side.w, 16.0), word, TINY, if on { ui.g.skin.accent } else { ui.g.skin.faint }, .Center)
     ui.hint(c, hit.hover, if on { l.t("Turn off and put Windows back the way it was") } else { l.t("Turn on") })
 }
 
@@ -250,28 +250,28 @@ priv fn broken(m: app.Model) -> Option<str> {
 
 priv fn banner(mut ui: Ui, mut m: app.Model, mut v: View, mut a: R) needs { win.Win } {
     let l = m.lang
-    let (text, c) = if m.status.problem is .Some(p) { (explain(l, p), theme.BAD) } else if !m.is_on() {
-        (l.t("BloodySonar is off and programs play as usual. The test sounds work anyway."), theme.FAINT)
+    let (text, c) = if m.status.problem is .Some(p) { (explain(l, p), ui.g.skin.bad) } else if !m.is_on() {
+        (l.t("BloodySonar is off and programs play as usual. The test sounds work anyway."), ui.g.skin.faint)
     } else if broken(m) is .Some(why) {
-        (l.tf("A device does not answer. Trying again… ({})", [why]), theme.WARN)
+        (l.tf("A device does not answer. Trying again… ({})", [why]), ui.g.skin.warn)
     } else if m.status.sonar {
-        (l.t("SteelSeries Sonar is running too. Turn it off in SteelSeries GG, or it will take programs away from BloodySonar."), theme.WARN)
+        (l.t("SteelSeries Sonar is running too. Turn it off in SteelSeries GG, or it will take programs away from BloodySonar."), ui.g.skin.warn)
     } else { return }
     let b = a.top(42.0)
     let _ = a.top(14.0)
     ui.g.round(b, 10.0, c.a(0.13))
     b = b.pad(14.0, 0.0)
     if !m.is_on() {
-        ui.accent = theme.GOOD
+        ui.accent = ui.g.skin.accent
         let w = ui.button_width(l.t("Turn on"), false)
         let at = b.take_right(w).mid(w, 28.0).moved(6.0, 0.0)
         if ui.button(id("banner on"), at, l.t("Turn on"), "", .Main) { press_power(mut m, mut v) }
         b.w -= 12.0
     }
     let icon = b.left(30.0)
-    let faint = c == theme.FAINT
-    ui.g.icon(r(icon.x, icon.y, 19.0, icon.h), if faint { icons.INFO } else { icons.WARNING }, if faint { theme.SOFT } else { c })
-    let _ = ui.g.text(b, text, BODY, theme.INK, .Left)
+    let faint = c == ui.g.skin.faint
+    ui.g.icon(r(icon.x, icon.y, 19.0, icon.h), if faint { icons.INFO } else { icons.WARNING }, if faint { ui.g.skin.soft } else { c })
+    let _ = ui.g.text(b, text, BODY, ui.g.skin.ink, .Left)
 }
 
 pub fn explain(l: app.Lang, p: app.Problem) -> str {
@@ -300,11 +300,11 @@ priv fn toast(mut ui: Ui, mut m: app.Model, w: f32, h: f32) needs { win.Win } {
     let layer = ui.float_begin(b)
     ui.g.fade = k
     ui.g.shadow(b, 12.0)
-    ui.g.round(b, 12.0, theme.HOVER)
-    ui.g.icon(r(b.x + 14.0, b.y, 19.0, b.h), if x.bad { icons.WARNING } else { icons.CHECK }, if x.bad { theme.WARN } else { theme.GOOD })
-    let _ = ui.g.text(r(b.x + 42.0, b.y, tw, b.h), x.text, BODY, theme.INK, .Left)
+    ui.g.round(b, 12.0, ui.g.skin.hover)
+    ui.g.icon(r(b.x + 14.0, b.y, 19.0, b.h), if x.bad { icons.WARNING } else { icons.CHECK }, if x.bad { ui.g.skin.warn } else { ui.g.skin.good })
+    let _ = ui.g.text(r(b.x + 42.0, b.y, tw, b.h), x.text, BODY, ui.g.skin.ink, .Left)
     if back {
-        ui.accent = theme.GOOD
+        ui.accent = ui.g.skin.accent
         gone = ui.button(id("toast undo"), r(b.right() - bw - 8.0, b.y + 8.0, bw, 28.0), label, "", .Plain)
     }
     ui.g.fade = 1.0
@@ -319,7 +319,7 @@ pub fn card_title(mut ui: Ui, mut b: R, icon: str, text: str) -> R needs { win.W
     let _ = b.top(10.0)
     let i = row.left(27.0)
     ui.g.icon(r(i.x, i.y, 19.0, i.h), icon, ui.accent)
-    let _ = ui.g.text(row, text, HEAD, theme.INK, .Left)
+    let _ = ui.g.text(row, text, HEAD, ui.g.skin.ink, .Left)
     row
 }
 
@@ -338,7 +338,7 @@ pub fn card_switch(mut ui: Ui, mut b: R, me: u64, icon: str, text: str, mut on: 
 pub fn slider_row(mut ui: Ui, me: u64, line: R, label: str, label_w: f32, mut value: f32, g: Range, show: |f32| -> str) needs { win.Win } {
     let a = line
     let l = a.left(label_w)
-    let _ = ui.g.text(l, label, BODY, theme.SOFT, .Left)
+    let _ = ui.g.text(l, label, BODY, ui.g.skin.soft, .Left)
     let n = a.take_right(48.0)
     a.w -= 6.0
     let _ = ui.slider(me, a, mut value, g)
@@ -496,7 +496,7 @@ fn eq_card(mut ui: Ui, mut m: app.Model, mut v: View, spot: app.Spot, a: R) need
     let w = ui.g.width(l.t("Equalizer"), HEAD) + 56.0
     let sw = head.left(w)
     let _ = ui.toggle(sub(me, "on", 0), p(sw.x, sw.center().y), mut e.on)
-    let _ = ui.g.text(r(sw.x + 48.0, sw.y, sw.w - 48.0, sw.h), l.t("Equalizer"), HEAD, theme.INK, .Left)
+    let _ = ui.g.text(r(sw.x + 48.0, sw.y, sw.w - 48.0, sw.h), l.t("Equalizer"), HEAD, ui.g.skin.ink, .Left)
     if e.headroom is .Some(now) {
         let on = now
         let text = l.t("Prevent clipping")
@@ -521,7 +521,7 @@ fn eq_card(mut ui: Ui, mut m: app.Model, mut v: View, spot: app.Spot, a: R) need
     v.graph.editor(mut ui, sub(me, "row", 0), editor, of, mut e.bands)
 
     // --- the preamp ---
-    let _ = ui.g.text(side.top(16.0), l.t("Preamp"), SMALL, theme.SOFT, .Center)
+    let _ = ui.g.text(side.top(16.0), l.t("Preamp"), SMALL, ui.g.skin.soft, .Center)
     let number = side.take_bottom(34.0)
     let _ = side.top(8.0)
     side.h -= 10.0
@@ -530,17 +530,17 @@ fn eq_card(mut ui: Ui, mut m: app.Model, mut v: View, spot: app.Spot, a: R) need
     let (top, len) = (f.y + 7.5, f.h - 15.0)
     for db in [30.0f32, 20.0, 10.0, 0.0, -10.0, -20.0, -30.0] {
         let y = top + len * (0.5 - db / 60.0)
-        ui.g.hair_h(x + 8.0, y, if db == 0.0 { 11.0 } else { 7.0 }, theme.FAINT.a(0.7))
-        let _ = ui.g.text(r(x + 22.0, y - 8.0, 28.0, 16.0), signed(db, 0), TINY_NUMBER, theme.FAINT, .Right)
+        ui.g.hair_h(x + 8.0, y, if db == 0.0 { 11.0 } else { 7.0 }, ui.g.skin.faint.a(0.7))
+        let _ = ui.g.text(r(x + 22.0, y - 8.0, 28.0, 16.0), signed(db, 0), TINY_NUMBER, ui.g.skin.faint, .Right)
     }
     let _ = ui.fader(sub(me, "preamp", 0), f, mut e.preamp, PREAMP)
     let _ = ui.number(sub(me, "preamp number", 0), number.mid(92.0, 30.0), mut e.preamp, PREAMP, { v => "${signed(v, 1)} dB" })
     // the limiter at work, from the top down, and in front of it the boosts there is no room for
     let bar = r(x - 35.0, top, 5.0, len)
-    ui.g.round(bar, 2.5, theme.WELL)
+    ui.g.round(bar, 2.5, ui.g.skin.well)
     let cut = ui.glide(sub(me, "limited", 0), if now.live { now.limited } else { 0.0 }, 14.0)
     let held = ui.glide(sub(me, "held", 0), if now.live { now.held } else { 0.0 }, 14.0)
-    if cut + held > 0.1 { ui.g.round(r(bar.x, bar.y, bar.w, ((cut + held) / 18.0).clamp(0.02, 1.0) * bar.h), 2.5, theme.WARN) }
+    if cut + held > 0.1 { ui.g.round(r(bar.x, bar.y, bar.w, ((cut + held) / 18.0).clamp(0.02, 1.0) * bar.h), 2.5, ui.g.skin.warn) }
     let over = ui.over(bar.grow(8.0))
     ui.hint(bar, over, if held > 0.1 {
         l.tf("No more room: the boosts are held back by {} dB, everything together by {} dB", [fixed(held, 1), fixed(cut, 1)])
@@ -665,8 +665,8 @@ fn page_head(mut ui: Ui, mut m: app.Model, mut v: View, spot: app.Spot, mut a: R
         preset_picker(mut ui, m, mut v, spot, at)
         let _ = b.take_right(12.0)
     }
-    let _ = ui.g.text(r(b.x, b.y - 1.0, b.w, 27.0), title, TITLE, theme.INK, .Left)
-    let _ = ui.g.text(r(b.x, b.y + 26.0, b.w, 18.0), about, SMALL, theme.FAINT, .Left)
+    let _ = ui.g.text(r(b.x, b.y - 1.0, b.w, 27.0), title, TITLE, ui.g.skin.ink, .Left)
+    let _ = ui.g.text(r(b.x, b.y + 26.0, b.w, 18.0), about, SMALL, ui.g.skin.faint, .Left)
     b
 }
 
@@ -736,7 +736,7 @@ fn programs(mut ui: Ui, mut m: app.Model, a: R, channel: u64) needs { win.Win } 
     let mine: Vec<app.App> = []
     for x in m.status.apps { if place_of(m, x) == channel { mine.push(x.clone()) } }
     if mine.is_empty() {
-        let _ = ui.g.text(a.pad(8.0, 0.0), l.t("No programs"), SMALL, theme.FAINT, .Center)
+        let _ = ui.g.text(a.pad(8.0, 0.0), l.t("No programs"), SMALL, ui.g.skin.faint, .Center)
         return
     }
     let (x, y) = (a.x, a.y)
@@ -750,7 +750,7 @@ fn programs(mut ui: Ui, mut m: app.Model, a: R, channel: u64) needs { win.Win } 
         // the last line says how many more there are
         if y + 28.0 > a.bottom() + 0.5 { break }
         if y + 60.0 > a.bottom() + 0.5 && left > 1 && x + w + 44.0 > a.right() {
-            let _ = ui.g.text(r(x, y, a.right() - x, 28.0), l.tf("+{} more", ["$left"]), SMALL, theme.FAINT, .Left)
+            let _ = ui.g.text(r(x, y, a.right() - x, 28.0), l.tf("+{} more", ["$left"]), SMALL, ui.g.skin.faint, .Left)
             break
         }
         chip(mut ui, mut m, r(x, y, w, 28.0), one, channel)
@@ -782,12 +782,12 @@ priv fn chip(mut ui: Ui, mut m: app.Model, c: R, one: app.App, channel: u64) nee
     if ui.picked(me) is .Some(n) && n >= 1 && n <= all.len() { m.s.apps.insert(one.key.clone(), all[n - 1]) }
     let k = ui.glide(me, if hit.hover { 1.0 } else { 0.0 }, 22.0)
     ui.g.fade = if dragged { 0.3 } else if one.active { 1.0 } else { 0.6 }
-    ui.g.round(c, 8.0, theme.RAISED.mix(theme.HOVER, k))
+    ui.g.round(c, 8.0, ui.g.skin.raised.mix(ui.g.skin.hover, k))
     let picture = r(c.x + 7.0, c.y + 6.0, 16.0, 16.0)
-    if !ui.g.program(picture, one.exe) { ui.g.icon(picture, icons.VOLUME, theme.SOFT) }
+    if !ui.g.program(picture, one.exe) { ui.g.icon(picture, icons.VOLUME, ui.g.skin.soft) }
     let b = r(c.x + 29.0, c.y, c.w - 36.0, c.h)
-    if one.past is .Some(_) || one.stays { ui.g.icon(b.take_right(16.0).mid(15.0, 15.0), icons.WARNING, theme.WARN) }
-    let _ = ui.g.text(b, app_title(l, one), SMALL, theme.INK, .Left)
+    if one.past is .Some(_) || one.stays { ui.g.icon(b.take_right(16.0).mid(15.0, 15.0), icons.WARNING, ui.g.skin.warn) }
+    let _ = ui.g.text(b, app_title(l, one), SMALL, ui.g.skin.ink, .Left)
     ui.g.fade = 1.0
     if hit.hover {
         ui.hint(c, true, if one.past is .Some(dev) {

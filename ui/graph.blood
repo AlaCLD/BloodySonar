@@ -140,7 +140,7 @@ priv fn Graph.near(g: Graph, plot: R, bands: [dsp.Band], q: P) -> Option<u64> {
 pub fn Graph.draw(mut g: Graph, mut ui: Ui, me: u64, a: R, s: Scene, mut bands: Vec<dsp.Band>) needs { win.Win } {
     g.sort_out(s.of, bands.len())
     let hit = ui.touch(me, a, false)
-    ui.g.round(a, 10.0, theme.WELL)
+    ui.g.round(a, 10.0, ui.g.skin.well)
     let plot = r(a.x + 14.0, a.y + 26.0, a.w - 28.0, a.h - 50.0)
     let mouse = ui.io.mouse
     let y0 = plot.center().y
@@ -261,7 +261,7 @@ pub fn Graph.draw(mut g: Graph, mut ui: Ui, me: u64, a: R, s: Scene, mut bands: 
     let alone = if over is .Some(_) { over } else { g.selected }
     if alone is .Some(i) && i < bands.len() && bands[i].does_something() {
         dsp.response_db([bands[i]], rate, g.freqs, mut g.one)
-        let c = theme.spectrum(unit_of(bands[i].freq))
+        let c = ui.g.skin.tint(unit_of(bands[i].freq))
         let points = curve_points(plot, g.one, g.range)
         ui.g.stroke(points, 1.2, .Solid(c.a(0.5)))
         points.push(p(plot.right(), y0))
@@ -269,11 +269,11 @@ pub fn Graph.draw(mut g: Graph, mut ui: Ui, me: u64, a: R, s: Scene, mut bands: 
         ui.g.fill(points, .Solid(c.a(0.16)))
     }
     let points = curve_points(plot, g.sum, g.range)
-    ui.g.stroke(points, 7.0, curve_paint(plot, s.on, 0.10))
-    ui.g.stroke(points, 2.4, curve_paint(plot, s.on, 1.0))
+    ui.g.stroke(points, 7.0, curve_paint(ui.g.skin, plot, s.on, 0.10))
+    ui.g.stroke(points, 2.4, curve_paint(ui.g.skin, plot, s.on, 1.0))
     points.push(p(plot.right(), y0))
     points.push(p(plot.x, y0))
-    ui.g.fill(points, curve_paint(plot, s.on, 0.10))
+    ui.g.fill(points, curve_paint(ui.g.skin, plot, s.on, 0.10))
     ui.g.pop_clip()
 
     // --- the points, the one that matters most on top ---
@@ -284,17 +284,17 @@ pub fn Graph.draw(mut g: Graph, mut ui: Ui, me: u64, a: R, s: Scene, mut bands: 
             let b = bands[i]
             let q = place(plot, b.freq, height(b), g.range)
             let k = ui.glide(sub(me, "dot", i), if chosen { 1.0 } else if near { 0.6 } else { 0.0 }, 24.0)
-            let c = if b.on && s.on { theme.spectrum(unit_of(b.freq)) } else { theme.FAINT }
+            let c = if b.on && s.on { ui.g.skin.tint(unit_of(b.freq)) } else { ui.g.skin.faint }
             if k > 0.0 { ui.g.disc(q, 9.0 + 7.0 * k, c.a(0.22 * k)) }
-            ui.g.disc(q, 9.5 + k, theme.WELL)
+            ui.g.disc(q, 9.5 + k, ui.g.skin.well)
             if b.on { ui.g.disc(q, 7.5 + k, c) } else { ui.g.ring(q, 7.0 + k, 1.6, c) }
-            let _ = ui.g.text(r(q.x - 12.0, q.y - 8.0, 24.0, 16.0), "${i + 1}", style(10.0, 700).even(), if b.on { theme.DARK } else { c }, .Center)
+            let _ = ui.g.text(r(q.x - 12.0, q.y - 8.0, 24.0, 16.0), "${i + 1}", style(10.0, 700).even(), if b.on { ui.g.skin.dark } else { c }, .Center)
         }
     }
 
     g.readout(mut ui, plot, bands, over, hit.hover, here_f)
     if bands.is_empty() && !hit.hover && s.tone == [0.0, 0.0, 0.0] {
-        let _ = ui.g.text(r(plot.x, y0 + 14.0, plot.w, 20.0), ui.lang.t("Double-click to add a band"), SMALL, theme.FAINT, .Center)
+        let _ = ui.g.text(r(plot.x, y0 + 14.0, plot.w, 20.0), ui.lang.t("Double-click to add a band"), SMALL, ui.g.skin.faint, .Center)
     }
 }
 
@@ -306,7 +306,7 @@ priv fn curve_points(plot: R, db: [f32], range: f32) -> Vec<P> {
     v
 }
 
-priv fn curve_paint(plot: R, on: bool, alpha: f32) -> Paint { if on { .Spectrum { from: plot.x, to: plot.right(), alpha } } else { .Solid(theme.FAINT.a(alpha * 0.8)) } }
+priv fn curve_paint(skin: theme.Skin, plot: R, on: bool, alpha: f32) -> Paint { if on { .Spectrum { from: plot.x, to: plot.right(), alpha } } else { .Solid(skin.faint.a(alpha * 0.8)) } }
 
 /// Lines, frequencies and the names of the regions.
 priv fn Graph.scale(g: Graph, mut ui: Ui, a: R, plot: R, y0: f32) needs { win.Win } {
@@ -315,21 +315,21 @@ priv fn Graph.scale(g: Graph, mut ui: Ui, a: R, plot: R, y0: f32) needs { win.Wi
     while n.to_f32() * step <= g.range + 0.1 {
         for side in [n.to_f32() * step, -n.to_f32() * step] {
             let y = y0 - side / g.range * plot.h * 0.5
-            ui.g.hair_h(plot.x, y, plot.w, theme.LINE.a(0.6))
+            ui.g.hair_h(plot.x, y, plot.w, ui.g.skin.line.a(0.6))
             if n % 2 == 0 || g.range > 13.0 {
                 // the topmost one has no room above its line
                 let up: f32 = if side > g.range - 1.0 { -1.0 } else { 14.0 }
-                let _ = ui.g.text(r(plot.x + 2.0, y - up, 40.0, 14.0), signed(side, 0), TINY_NUMBER, theme.FAINT.a(0.85), .Left)
+                let _ = ui.g.text(r(plot.x + 2.0, y - up, 40.0, 14.0), signed(side, 0), TINY_NUMBER, ui.g.skin.faint.a(0.85), .Left)
             }
         }
         n += 1
     }
-    ui.g.hair_h(plot.x, y0, plot.w, theme.FAINT.a(0.55))
+    ui.g.hair_h(plot.x, y0, plot.w, ui.g.skin.faint.a(0.55))
     for f in [20u64, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000] {
         let x = plot.x + plot.w * unit_of(f.to_f32())
-        ui.g.hair_v(x, plot.y, plot.h, theme.LINE.a(0.6))
+        ui.g.hair_v(x, plot.y, plot.h, ui.g.skin.line.a(0.6))
         let (left, side) = if f == 20 { (x, Align.Left) } else if f == 20000 { (x - 40.0, Align.Right) } else { (x - 20.0, Align.Center) }
-        let _ = ui.g.text(r(left, a.bottom() - 21.0, 40.0, 16.0), if f < 1000 { "$f" } else { "${f / 1000}k" }, TINY_NUMBER, theme.FAINT, side)
+        let _ = ui.g.text(r(left, a.bottom() - 21.0, 40.0, 16.0), if f < 1000 { "$f" } else { "${f / 1000}k" }, TINY_NUMBER, ui.g.skin.faint, side)
     }
     let ends: [f32; 7] = [20.0, 60.0, 250.0, 500.0, 2000.0, 6000.0, 20000.0]
     let l = ui.lang
@@ -337,8 +337,8 @@ priv fn Graph.scale(g: Graph, mut ui: Ui, a: R, plot: R, y0: f32) needs { win.Wi
     for i in 0u64..6 {
         let (u1, u2) = (unit_of(ends[i]), unit_of(ends[i + 1]))
         let (x1, x2) = (plot.x + plot.w * u1, plot.x + plot.w * u2)
-        ui.g.rect(r(x1 + 2.0, a.y + 21.0, x2 - x1 - 4.0, 2.0), theme.spectrum((u1 + u2) * 0.5).a(0.45))
-        if ui.g.width(names[i], TINY) <= x2 - x1 { let _ = ui.g.text(r(x1, a.y + 4.0, x2 - x1, 16.0), names[i], TINY, theme.FAINT, .Center) }
+        ui.g.rect(r(x1 + 2.0, a.y + 21.0, x2 - x1 - 4.0, 2.0), ui.g.skin.tint((u1 + u2) * 0.5).a(0.45))
+        if ui.g.width(names[i], TINY) <= x2 - x1 { let _ = ui.g.text(r(x1, a.y + 4.0, x2 - x1, 16.0), names[i], TINY, ui.g.skin.faint, .Center) }
     }
 }
 
@@ -362,10 +362,10 @@ priv fn Graph.sound(mut g: Graph, mut ui: Ui, plot: R, s: Scene) needs { win.Win
             let d = if first { g.before.db[i] } else { g.after.db[i] }
             points.push(p(plot.x + plot.w * i.to_f32() / (dsp.POINTS - 1).to_f32(), plot.bottom() - ((d + 84.0) / 84.0).clamp(-0.01, 1.0) * plot.h))
         }
-        if !first { ui.g.stroke(points, 1.2, curve_paint(plot, true, 0.38)) }
+        if !first { ui.g.stroke(points, 1.2, curve_paint(ui.g.skin, plot, true, 0.38)) }
         points.push(p(plot.right(), plot.bottom() + 1.0))
         points.push(p(plot.x, plot.bottom() + 1.0))
-        ui.g.fill(points, if first { .Solid(theme.INK.a(0.055)) } else { curve_paint(plot, true, 0.085) })
+        ui.g.fill(points, if first { .Solid(ui.g.skin.ink.a(0.055)) } else { curve_paint(ui.g.skin, plot, true, 0.085) })
     }
     ui.g.pop_clip()
 }
@@ -376,7 +376,7 @@ priv fn Graph.readout(g: Graph, mut ui: Ui, plot: R, bands: [dsp.Band], over: Op
     if at >= bands.len() {
         if !hover { return }
         let i = std.num.min((unit_of(here) * (g.sum.len() - 1).to_f32()).round().max(0.0).to_u64(), g.sum.len() - 1)
-        let _ = ui.g.text(r(plot.right() - 200.0, plot.y + 3.0, 194.0, 18.0), "${hertz(here)}   ${signed(g.sum[i], 1)} dB", TINY_NUMBER, theme.SOFT, .Right)
+        let _ = ui.g.text(r(plot.right() - 200.0, plot.y + 3.0, 194.0, 18.0), "${hertz(here)}   ${signed(g.sum[i], 1)} dB", TINY_NUMBER, ui.g.skin.soft, .Right)
         return
     }
     let b = bands[at]
@@ -387,8 +387,8 @@ priv fn Graph.readout(g: Graph, mut ui: Ui, plot: R, bands: [dsp.Band], over: Op
     let q = place(plot, b.freq, height(b), g.range)
     let c = r((q.x - w * 0.5).clamp(plot.x, plot.right() - w), if q.y - 46.0 < plot.y { q.y + 20.0 } else { q.y - 46.0 }, w, 26.0)
     ui.g.shadow(c, 7.0)
-    ui.g.round(c, 7.0, theme.HOVER)
-    let _ = ui.g.text(c, text, st, theme.INK, .Center)
+    ui.g.round(c, 7.0, ui.g.skin.hover)
+    let _ = ui.g.text(c, text, st, ui.g.skin.ink, .Center)
 }
 
 /// The row under the picture: all bands, and everything about the chosen one.
@@ -408,10 +408,10 @@ pub fn Graph.editor(mut g: Graph, mut ui: Ui, me: u64, a: R, of: str, mut bands:
         let hit = ui.act(sub(me, "band", i), cell)
         let lit = chosen == .Some(i)
         if hit.clicked { g.selected = if lit { .None } else { .Some(i) } }
-        let c = if bands[i].on { theme.spectrum(unit_of(bands[i].freq)) } else { theme.FAINT }
+        let c = if bands[i].on { ui.g.skin.tint(unit_of(bands[i].freq)) } else { ui.g.skin.faint }
         let d = cell.mid(step.min(28.0) - 2.0, step.min(28.0) - 2.0)
         ui.g.round(d, 8.0, if lit { c } else { c.a(if hit.hover { 0.3 } else { 0.16 }) })
-        let _ = ui.g.text(d, "${i + 1}", style(12.0, 600).even(), if lit { theme.DARK } else { c }, .Center)
+        let _ = ui.g.text(d, "${i + 1}", style(12.0, 600).even(), if lit { ui.g.skin.dark } else { c }, .Center)
         ui.hint(cell, hit.hover, l.tf("{} at {}", [kind_name(l, bands[i].kind), hertz(bands[i].freq)]))
     }
     more.x = left.x + n.to_f32() * step + 2.0
@@ -422,7 +422,7 @@ pub fn Graph.editor(mut g: Graph, mut ui: Ui, me: u64, a: R, of: str, mut bands:
 
     // --- the chosen one ---
     let .Some(i) = chosen else {
-        let _ = ui.g.text(b, l.t("Drag a point to shape the sound"), SMALL, theme.FAINT, .Right)
+        let _ = ui.g.text(b, l.t("Drag a point to shape the sound"), SMALL, ui.g.skin.faint, .Right)
         return
     }
     if ui.icon_button(sub(me, "delete", 0), b.take_right(32.0).mid(30.0, 30.0), icons.TRASH, false, l.t("Delete this band")) {

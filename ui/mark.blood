@@ -26,7 +26,7 @@ pub fn mark(size: u64, lit: bool, tile: bool) -> Vec<u8> {
             let d: f32 = 1e9
             for i in 1..curve.len() { d = d.min(away(q, curve[i - 1], curve[i])) }
             let ink = (width * 0.5 + 0.5 - d).clamp(0.0, 1.0)
-            let line = if lit { theme.spectrum((q.x / s - side) / (1.0 - 2.0 * side)) } else { theme.SOFT }
+            let line = if lit { theme.GRAPHITE.tint((q.x / s - side) / (1.0 - 2.0 * side)) } else { theme.GRAPHITE.soft }
             let plate: f32 = 0.0
             if tile {
                 // how far outside of the rounded corners
@@ -34,7 +34,7 @@ pub fn mark(size: u64, lit: bool, tile: bool) -> Vec<u8> {
                 let cy = ((q.y - s * 0.5).abs() - (s * 0.5 - radius)).max(0.0)
                 plate = (radius + 0.5 - p(cx, cy).dist(p(0.0, 0.0))).clamp(0.0, 1.0)
             }
-            let back = theme.RAISED.mix(theme.RAIL, q.y / s)
+            let back = theme.GRAPHITE.raised.mix(theme.GRAPHITE.rail, q.y / s)
             let a = plate + ink * (1.0 - plate)
             let c = if a > 0.0 { back.mix(line, ink / a) } else { line }
             for v in [c.b, c.g, c.r, a] { out.push((v * 255.0).round().clamp(0.0, 255.0).to_u8()) }
