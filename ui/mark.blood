@@ -8,9 +8,32 @@ priv fn away(q: P, a: P, b: P) -> f32 {
     q.dist(p(a.x + dx * u, a.y + dy * u))
 }
 
+/// Places for round dots of this width along a line, with a little room in between.
+fn beads(curve: [P], width: f32) -> Vec<P> {
+    let long: f32 = 0.0
+    for i in 1..curve.len() { long += curve[i].dist(curve[i - 1]) }
+    let n = (long / (width * 1.35)).round().max(2.0)
+    let out: Vec<P> = [curve[0]]
+    let (walked, next): (f32, f32) = (0.0, long / n)
+    for i in 1..curve.len() {
+        let (a, b) = (curve[i - 1], curve[i])
+        let step = b.dist(a)
+        while next <= walked + step && out.len() < n.to_u64() {
+            let u = (next - walked) / step.max(1e-9)
+            out.push(p(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u))
+            next += long / n
+        }
+        walked += step
+    }
+    out.push(curve[curve.len() - 1])
+    out
+}
+
 /// The pixels from the top left: blue, green, red, opacity. `lit` is in colour, otherwise grey.
-/// `tile` puts the curve on a dark tile, without it the background stays clear.
-pub fn mark(size: u64, lit: bool, tile: bool) -> Vec<u8> {
+/// `tile` puts the curve on a tile, without it the background stays clear.
+pub fn mark(size: u64, lit: bool, tile: bool, skin: theme.Skin) -> Vec<u8> {
+    // without a tile it lies on the taskbar, which stays dark for most people, whatever the theme
+    let look = if skin.is_light() && !tile { theme.GRAPHITE } else { skin }
     let s = size.to_f32()
     let (side, high, width) = if tile { (0.17f32, 0.44f32, (s * 0.09).max(1.7)) } else { (0.06f32, 0.7f32, (s * 0.135).max(1.9)) }
     let curve: Vec<P> = []
@@ -18,6 +41,7 @@ pub fn mark(size: u64, lit: bool, tile: bool) -> Vec<u8> {
         let x = i.to_f32() / 48.0
         curve.push(p(s * (side + (1.0 - 2.0 * side) * x), s * (0.5 + high * 0.56 - high * logo_curve(x))))
     }
+    let dots: Vec<P> = if skin.dots { beads(curve, width) } else { [] }
     let radius = s * 0.23
     let out: Vec<u8> = Vec.with_capacity(size * size * 4)
     for y in 0..size {
@@ -25,8 +49,12 @@ pub fn mark(size: u64, lit: bool, tile: bool) -> Vec<u8> {
             let q = p(x.to_f32() + 0.5, y.to_f32() + 0.5)
             let d: f32 = 1e9
             for i in 1..curve.len() { d = d.min(away(q, curve[i - 1], curve[i])) }
+            if skin.dots {
+                d = 1e9
+                for o in dots { d = d.min(q.dist(o)) }
+            }
             let ink = (width * 0.5 + 0.5 - d).clamp(0.0, 1.0)
-            let line = if lit { theme.GRAPHITE.tint((q.x / s - side) / (1.0 - 2.0 * side)) } else { theme.GRAPHITE.soft }
+            let line = if lit { look.tint((q.x / s - side) / (1.0 - 2.0 * side)) } else { theme.GRAPHITE.soft }
             let plate: f32 = 0.0
             if tile {
                 // how far outside of the rounded corners
@@ -34,7 +62,7 @@ pub fn mark(size: u64, lit: bool, tile: bool) -> Vec<u8> {
                 let cy = ((q.y - s * 0.5).abs() - (s * 0.5 - radius)).max(0.0)
                 plate = (radius + 0.5 - p(cx, cy).dist(p(0.0, 0.0))).clamp(0.0, 1.0)
             }
-            let back = theme.GRAPHITE.raised.mix(theme.GRAPHITE.rail, q.y / s)
+            let back = look.raised.mix(look.rail, q.y / s)
             let a = plate + ink * (1.0 - plate)
             let c = if a > 0.0 { back.mix(line, ink / a) } else { line }
             for v in [c.b, c.g, c.r, a] { out.push((v * 255.0).round().clamp(0.0, 255.0).to_u8()) }

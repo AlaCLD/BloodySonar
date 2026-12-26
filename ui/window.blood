@@ -43,6 +43,9 @@ struct Shell {
     h: u32 = 0
     scale: f32 = 1.0
     tray: Option<Tray> = .None
+    /// The theme that the frame and the icons have, and the icons of the window: small and large, now and before.
+    worn: u64 = 0
+    icons: [[u64; 2]; 2] = [[0; 2]; 2]
     /// The last frame, and the last time the user did something.
     drawn: u64 = 0
     touched: u64 = 0
@@ -147,10 +150,8 @@ priv fn Shell.frame(mut s: Shell, w: u32, h: u32, scale: f32, dt: f32) -> bool n
     s.ui.io.dt = dt
     s.ui.begin(w.to_f32() / scale, h.to_f32() / scale)
     let skin = theme.named(s.m.s.theme)
-    if s.ui.g.skin.id != skin.id {
-        s.ui.g.wear(skin)
-        s.window.paint(number(skin.back), number(skin.rail), skin.is_light())
-    }
+    s.ui.g.wear(skin)
+    s.dress(skin)
     s.ui.g.begin(skin.back)?
     draw_frame(mut s.ui, mut s.m, mut s.v)
     s.ui.io.next()
@@ -161,6 +162,24 @@ priv fn Shell.frame(mut s: Shell, w: u32, h: u32, scale: f32, dt: f32) -> bool n
     }
     s.ui.g.end()?
     s.ui.g.present(true)?
+}
+
+/// The frame of the window and the icons go along with the theme.
+priv fn Shell.dress(mut s: Shell, skin: theme.Skin) needs { win.Win } {
+    if s.worn == skin.id { return }
+    s.worn = skin.id
+    s.window.paint(number(skin.back), number(skin.rail), skin.is_light())
+    let new = [picture(icon_size(49), true, true, skin), picture(icon_size(11), true, true, skin)]
+    s.window.set_icons(new)
+    // the window may still draw the last ones for a moment, but not the ones before
+    for i in s.icons[1] { let _ = win.Win.icon_end(i) }
+    s.icons = [new, s.icons[0]]
+    let tray = std.mem.replace(mut s.tray, .None)
+    if tray is .Some(x) {
+        let t = x
+        t.wear(skin)
+        s.tray = .Some(t)
+    }
 }
 
 priv fn cursor_number(c: Cursor) -> u64 {
@@ -770,11 +789,12 @@ priv fn live(start: Start, move window: win.Window, move brain: app.Brain) needs
     let cursors: Vec<u64> = []
     for n in [32512u64, 32649, 32513, 32644, 32645, 32646] { cursors.push(win.Win.cursor(0, n)) }
     let told = brain.told
-    let tray: Option<Tray> = if start.quiet { Option.None } else { Option.Some(Tray.new(window.h)) }
+    let tray: Option<Tray> = if start.quiet { Option.None } else { Option.Some(Tray.new(window.h, theme.named(start.settings.theme))) }
     let resume: Option<u64> = if start.settings.power { Option.Some(win.now() + PATIENCE) } else { Option.None }
     let m = app.Model.new(start.settings.clone(), move brain, start.file)
     let s = Shell { window: move window, me: win.Win.own_thread(), m: move m, v: View.new(.Mixer), ui: Ui.new(Gfx {}), quiet: start.quiet, tray, cursors, resume }
     s.news()
+    s.dress(theme.named(s.m.s.theme))
     if !start.tray { s.show() }
 
     // one that is on time to a fraction of a millisecond

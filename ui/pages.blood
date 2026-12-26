@@ -228,6 +228,11 @@ pub fn logo(mut ui: Ui, a: R, width: f32) needs { win.Win } {
         let x = i.to_f32() / 60.0
         v.push(p(a.x + a.w * x, a.bottom() - a.h * logo_curve(x)))
     }
+    if ui.g.skin.dots {
+        let wide = width * 1.25
+        for q in beads(v, wide) { ui.g.disc(q, wide * 0.5, ui.g.skin.tint((q.x - a.x) / a.w)) }
+        return
+    }
     ui.g.stroke(v, width, .Spectrum { from: a.x, to: a.right(), alpha: 1.0 })
 }
 

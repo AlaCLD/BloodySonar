@@ -2,7 +2,7 @@
 namespace ui
 
 test "icons have a curve in colour" {
-    let px = mark(32, true, false)
+    let px = mark(32, true, false, theme.GRAPHITE)
     assert(px[31 * 4 + 3] == 0)
     // warm on the left, cold on the right
     let left: [u32; 3] = [0; 3]
@@ -14,8 +14,33 @@ test "icons have a curve in colour" {
         }
     }
     assert(left[2] > left[0] * 2 && right[0] > right[2] * 2)
-    let tile = mark(64, false, true)
+    let tile = mark(64, false, true, theme.GRAPHITE)
     assert(tile[3] == 0 && tile[(32 * 64 + 32) * 4 + 3] == 255)
+}
+
+test "icons go along with the theme" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let to = win.variable("TIZBAS_PICTURES")
+        for skin in theme.SKINS {
+            for size in [16u64, 20, 24, 32, 48, 128] {
+                for tile in [false, true] {
+                    let (on, off) = (mark(size, true, tile, skin), mark(size, false, tile, skin))
+                    // the same shape in other colours, and enough of it to be seen
+                    let seen: f32 = 0.0
+                    for i in 0..size * size {
+                        assert(on[i * 4 + 3] == off[i * 4 + 3])
+                        seen += on[i * 4 + 3].to_f32() / 255.0
+                    }
+                    let part = seen / (size * size).to_f32()
+                    assert(if tile { part > 0.85 && part < 0.99 } else { part > 0.12 && part < 0.4 })
+                    if to != "" { win.write_file("$to\\icon-${skin.id}-$size-${if tile { "tile" } else { "tray" }}.raw", on)? }
+                }
+            }
+            let icon = picture(32, true, true, skin)
+            assert(icon != 0)
+            let _ = win.Win.icon_end(icon)
+        }
+    } }
 }
 
 fn read_menu(menu: u64) -> str needs { win.Win } {
@@ -53,7 +78,7 @@ test "long texts are cut to fit" {
         for i in 2u64..16 { back.push(to[i]) }
         assert(text_from(back) == "Kulaklı")
         assert(to[16] == 0 && to[17] == 0 && to[18] == 7 && to[1] == 7)
-        let icon = picture(16, true)
+        let icon = picture(16, true, false, theme.GRAPHITE)
         assert(icon != 0)
         let _ = win.Win.icon_end(icon)
     } }

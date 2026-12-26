@@ -10,8 +10,8 @@ pub struct Tray {
 }
 
 /// Makes an icon Windows can use from the pixels of the logo.
-fn picture(size: u64, lit: bool) -> u64 needs { win.Win } {
-    let px = mark(size, lit, false)
+fn picture(size: u64, lit: bool, tile: bool, skin: theme.Skin) -> u64 needs { win.Win } {
+    let px = mark(size, lit, tile, skin)
     let n = size.to_i32()
     let bits: u64 = 0
     let color = win.Win.bitmap_new(0, [40, size.to_u32(), (0 - n).to_u32(), 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0], 0, mut bits, 0, 0)
@@ -39,9 +39,22 @@ const ABOUT_TIP: u64 = 40
 const ABOUT_TEXT: u64 = 304
 const ABOUT_TITLE: u64 = 820
 
-pub fn Tray.new(window: u64) -> Tray needs { win.Win } {
-    let size = std.num.max(win.Win.metric_at(49, win.Win.dpi_system()), 16).to_u64()
-    Tray { window, icons: [picture(size, false), picture(size, true)] }
+pub fn Tray.new(window: u64, skin: theme.Skin) -> Tray needs { win.Win } { Tray { window, icons: both(skin) } }
+
+priv fn both(skin: theme.Skin) -> [u64; 2] needs { win.Win } {
+    let size = icon_size(49)
+    [picture(size, false, false, skin), picture(size, true, false, skin)]
+}
+
+/// How many pixels wide Windows wants icons: 49 is for small ones, 11 for large ones.
+fn icon_size(which: i32) -> u64 needs { win.Win } { std.num.max(win.Win.metric_at(which, win.Win.dpi_system()), 16).to_u64() }
+
+/// The same icon in other colours.
+pub fn Tray.wear(mut t: Tray, skin: theme.Skin) needs { win.Win } {
+    let old = t.icons
+    t.icons = both(skin)
+    if std.mem.replace(mut t.state, .None) is .Some(s) { t.show(s.0, s.1) }
+    for i in old { let _ = win.Win.icon_end(i) }
 }
 
 priv fn Tray.about(t: Tray) -> Vec<u8> {

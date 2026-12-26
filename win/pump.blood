@@ -344,6 +344,11 @@ pub fn Window.paint(w: Window, back: u32, bar: u32, light: bool) needs { Win } {
     if old != 0 { let _ = Win.drawn_end(old) }
 }
 
+/// Other icons for the title and the taskbar, small and large. They have to stay alive.
+pub fn Window.set_icons(w: Window, icons: [u64; 2]) needs { Win } {
+    for i in 0u64..2 { let _ = Win.message_post(w.h, 0x80, i, icons[i]) }
+}
+
 pub fn Window.done(w: Window) needs { Win } { let _ = Win.event_set(long_at(w.at + DONE)) }
 
 /// The mouse gets another shape, at once if it is over the window.
