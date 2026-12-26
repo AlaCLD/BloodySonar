@@ -108,18 +108,18 @@ priv fn own_devices(mut ui: Ui, m: app.Model, mut v: View, mut col: R) needs { w
     let (channels, mic) = audio.own_there(m.status.devices)
     let can = v.can_add
     let text = if channels && mic {
-        l.t("Any program can pick “Tizbas - Gaming”, “Chat”, “Media” and “Microphone” in its own sound settings, as long as Tizbas is on.")
+        l.t("Any program can pick “BloodySonar - Gaming”, “Chat”, “Media” and “Microphone” in its own sound settings, as long as BloodySonar is on.")
     } else if channels {
-        l.t("Any program can pick “Tizbas - Gaming”, “Chat” and “Media” in its own sound settings, as long as Tizbas is on. The microphone is missing.")
+        l.t("Any program can pick “BloodySonar - Gaming”, “Chat” and “Media” in its own sound settings, as long as BloodySonar is on. The microphone is missing.")
     } else if can {
-        l.t("Adds “Tizbas - Gaming”, “Chat”, “Media” and “Microphone” to Windows, so that you can pick them in the sound settings of any program. They run on the signed sound driver that came with Steam, and Windows asks for your permission.")
+        l.t("Adds “BloodySonar - Gaming”, “Chat”, “Media” and “Microphone” to Windows, so that you can pick them in the sound settings of any program. They run on the signed sound driver that came with Steam, and Windows asks for your permission.")
     } else {
-        l.t("“Tizbas - Gaming”, “Chat”, “Media” and “Microphone” could be real devices in Windows. That needs the sound driver Steam installs when it streams a game for the first time, and it isn't on this PC.")
+        l.t("“BloodySonar - Gaming”, “Chat”, “Media” and “Microphone” could be real devices in Windows. That needs the sound driver Steam installs when it streams a game for the first time, and it isn't on this PC.")
     }
     let busy = job_text(m)
     let h = ui.g.para_height(text, SMALL, col.w - PAD * 2.0)
     let buttons = channels || can
-    let b = stacked(mut ui, mut col, h + if buttons { 10.0 + 32.0 } else { 0.0 }, icons.SPEAKERS, l.t("Tizbas in every program"))
+    let b = stacked(mut ui, mut col, h + if buttons { 10.0 + 32.0 } else { 0.0 }, icons.SPEAKERS, l.t("BloodySonar in every program"))
     let _ = ui.g.para(b.top(h), text, SMALL, theme.FAINT)
     if !buttons { return }
     let _ = b.top(10.0)
@@ -144,7 +144,7 @@ priv fn silent_devices(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win
     let l = m.lang
     let shown = shown_channels(m)
     let b = stacked(mut ui, mut col, 76.0 + 40.0 * shown.len().to_f32(), icons.CABLE, l.t("Silent devices"))
-    let _ = ui.g.para(b.top(68.0), l.t("Programs play into a silent device, one per channel, and Tizbas picks the sound up there. Good for that: anything you never plug headphones into. While Tizbas is off, a device chosen here stays switched off in Windows."), SMALL, theme.FAINT)
+    let _ = ui.g.para(b.top(68.0), l.t("Programs play into a silent device, one per channel, and BloodySonar picks the sound up there. Good for that: anything you never plug headphones into. While BloodySonar is off, a device chosen here stays switched off in Windows."), SMALL, theme.FAINT)
     let _ = b.top(8.0)
     // everything that isn't being listened to
     let list: Vec<audio.Device> = []
@@ -187,7 +187,7 @@ priv fn cable_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs 
     let cables: Vec<audio.Device> = []
     for d in m.status.devices { if d.output && !(d.kind == .Sonar && m.status.sonar) && audio.other_end(d, m.status.devices) is .Some(_) { cables.push(d.clone()) } }
     let b = stacked(mut ui, mut col, 54.0 + 8.0 + 32.0, icons.MIC, l.t("Microphone for other programs"))
-    let _ = ui.g.para(b.top(54.0), l.t("Discord and games can only record from a device. A virtual cable is one that exists in software: Tizbas plays the finished voice into it, and the others record it from there."), SMALL, theme.FAINT)
+    let _ = ui.g.para(b.top(54.0), l.t("Discord and games can only record from a device. A virtual cable is one that exists in software: BloodySonar plays the finished voice into it, and the others record it from there."), SMALL, theme.FAINT)
     let _ = b.top(8.0)
     let line = b.top(32.0)
     ui.accent = theme.MIC
@@ -221,5 +221,5 @@ priv fn about_card(mut ui: Ui, mut v: View, mut col: R) needs { win.Win } {
     if ui.button(id("licences"), line.take_right(w), l.t("Licences"), "", .Ghost) { v.sheet = .Some(.Licences) }
     let mark = line.left(52.0)
     logo(mut ui, mark.mid(40.0, 22.0).moved(-6.0, 0.0), 2.4)
-    let _ = ui.g.text(line, "Tizbas ${app.VERSION}", STRONG, theme.INK, .Left)
+    let _ = ui.g.text(line, "BloodySonar ${app.VERSION}", STRONG, theme.INK, .Left)
 }

@@ -361,18 +361,18 @@ priv fn start_open(mut ui: Ui, mut m: app.Model, can_add: bool, mut wish: Option
     ui.accent = theme.GOOD
     let sonar = m.status.sonar
     let shown = shown_channels(m)
-    let words = l.t("Programs will play into silent devices. Tizbas picks the sound up there, shapes it, and plays it on your headphones or speakers. For that it switches Windows' default devices. Turning it off puts everything back, and so does the next start after a crash.")
-    let warning = l.t("SteelSeries Sonar is running. Turn Sonar off in SteelSeries GG first: two mixers would fight over the default device, and the sound would go through both. Once it is off, Tizbas uses its devices as the silent ones.")
+    let words = l.t("Programs will play into silent devices. BloodySonar picks the sound up there, shapes it, and plays it on your headphones or speakers. For that it switches Windows' default devices. Turning it off puts everything back, and so does the next start after a crash.")
+    let warning = l.t("SteelSeries Sonar is running. Turn Sonar off in SteelSeries GG first: two mixers would fight over the default device, and the sound would go through both. Once it is off, BloodySonar uses its devices as the silent ones.")
     // the friendlier way: names of our own in every program
     let (channels, _) = audio.own_there(m.status.devices)
     let offer = can_add && !channels
-    let offer_text = job_text(m) ?? l.t("Tizbas can add devices of its own, so that you can pick a channel right in Discord or a game.")
+    let offer_text = job_text(m) ?? l.t("BloodySonar can add devices of its own, so that you can pick a channel right in Discord or a game.")
     let words_h = ui.g.para_height(words, BODY, 504.0)
     let warning_h = if sonar { ui.g.para_height(warning, BODY, 446.0) + 24.0 } else { 0.0 }
     let b = panel(mut ui, 560.0, 48.0 + 52.0 + words_h + 16.0 + 30.0 * (shown.len() + 1).to_f32() + if sonar { warning_h + 12.0 } else { 0.0 } + if offer { 12.0 + 62.0 } else { 0.0 } + 26.0 + 38.0)
     let head = b.top(40.0)
     logo(mut ui, r(head.x, head.y + 6.0, 44.0, 24.0), 2.8)
-    let _ = ui.g.text(r(head.x + 60.0, head.y, head.w - 60.0, head.h), l.t("Before Tizbas takes over"), TITLE, theme.INK, .Left)
+    let _ = ui.g.text(r(head.x + 60.0, head.y, head.w - 60.0, head.h), l.t("Before BloodySonar takes over"), TITLE, theme.INK, .Left)
     let _ = b.top(12.0)
     let foot = b.take_bottom(38.0)
     let _ = ui.g.para(b.top(words_h), words, BODY, theme.SOFT)

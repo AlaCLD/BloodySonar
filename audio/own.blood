@@ -1,9 +1,10 @@
-/// Sound devices of our own, "Tizbas - Gaming" and so on, which programs can choose in their settings.
+/// Sound devices of our own, "BloodySonar - Gaming" and so on, which programs can choose in their settings.
 namespace audio
 
 /// The number of the microphone among them; the ones before are the channels.
 pub const MIC: u64 = 4
-/// Where Windows lists our devices, and nobody else's. Nothing outside of it is ever touched.
+/// Where Windows lists our devices, and nobody else's. It is an old name, and the devices would be lost
+/// with a new one. Nothing outside of it is ever touched.
 const NODE: str = "ROOT\\TIZBAS\\"
 /// Where Windows keeps the place in that list for each end of a device.
 const ABOUT: win.Guid = win.guid(0xB3F8FA53, 0x0004, 0x438E, 0x900351A46E139BFC)
@@ -42,7 +43,7 @@ pub fn part_of(place: str) -> Option<u64> {
 /// One for each channel, in their order, and the microphone.
 const NAMES: [str; 5] = ["Gaming", "Chat", "Media", "Aux", "Microphone"]
 /// What Windows shows in brackets behind the name.
-const BRACKETS_TEXT: str = "Tizbas Virtual Audio"
+const BRACKETS_TEXT: str = "BloodySonar Virtual Audio"
 const BRACKETS: [u32; 5] = win.key(ABOUT, 6)
 const HARDWARE: str = "ROOT\\SteamStreamingSpeakers"
 const DRIVERS: str = "System32\\DriverStore\\FileRepository\\steamstreamingspeakers.inf_*"
@@ -55,7 +56,7 @@ fn place(part: u64) -> str { "${NODE}000$part" }
 fn label(part: u64, output: bool) -> str {
     // what the others see is where the channels play into and where the microphone comes out
     let seen = output != (part == MIC)
-    "Tizbas - ${NAMES[part]}${if seen { "" } else { " (internal)" }}"
+    "BloodySonar - ${NAMES[part]}${if seen { "" } else { " (internal)" }}"
 }
 
 /// Whether Windows has the driver, so that it only needs to be told to use it.
@@ -255,7 +256,7 @@ priv fn create(part: u64) -> bool needs { win.Win } fails { win.Fault } {
     }
     let s = new_set()?
     defer s.end()
-    let name = "Tizbas ${NAMES[part]}"
+    let name = "BloodySonar ${NAMES[part]}"
     let ids = hardware()
     let called = win.wide(name)
     if win.Win.setup_create(s.list, win.wide(place(part)), MEDIA_CLASS, called, 0, 0, mut s.info) == 0
@@ -329,6 +330,13 @@ priv fn list_names(all: [Device]) -> str {
     let s = ""
     for d in all { s = "$s ${d.name}," }
     s
+}
+
+/// Devices from before the program was called what it is called now get the new name.
+pub fn keep_names(devices: Devices) needs { win.Win } {
+    for d in own_ones(devices) {
+        if d.kind is .Own(part) && d.label != label(part, d.output) { rename(devices, d, label(part, d.output)) }
+    }
 }
 
 /// The microphone gets 16 bits. The driver goes back to the start of its buffer in steps that fit 4 bytes

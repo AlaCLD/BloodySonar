@@ -184,7 +184,7 @@ pub fn sonar_devices(database: str) -> (Option<str>, Option<str>) needs { win.Wi
 
 /// Works on a copy, so Sonar's own file is never touched.
 priv fn ask_sonar(database: str, query: str) -> Option<Vec<(str, str, str)>> needs { win.Win } {
-    let dir = "${win.variable("TEMP")}\\tizbas-import-${win.Win.own_pid()}"
+    let dir = "${win.variable("TEMP")}\\bloodysonar-import-${win.Win.own_pid()}"
     win.make_folder(dir)
     let copy = "$dir\\sonar.db"
     let found: Option<Vec<(str, str, str)>> = .None

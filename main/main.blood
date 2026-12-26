@@ -1,10 +1,10 @@
-/// Tizbas: equalizer, mixer and microphone for everything Windows plays.
+/// BloodySonar: equalizer, mixer and microphone for everything Windows plays.
 ///
 /// Without arguments the window opens. `--tray` starts with only the icon in the notification area.
 /// `--guard <process>` and `--recover` are for the helpers described in `app/rescue.blood`,
 /// `--devices add` and `--devices remove` for the one described in `audio/own.blood`. `--quiet` is for
 /// checks: everything works as usual, but nobody gets to see the window.
-namespace tizbas
+namespace bloodysonar
 
 pub fn main() -> u8 {
     provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
@@ -47,7 +47,7 @@ pub fn main() -> u8 {
             let tray = args.contains("--tray")
             let quiet = args.contains("--quiet")
             if wait_for_turn(tray) is .Some(only) {
-                win.note("Tizbas ${app.VERSION} starts, $args")
+                win.note("BloodySonar ${app.VERSION} starts, $args")
                 stay_awake()
                 let com = win.com_begin()
                 let trouble = ""
@@ -81,7 +81,7 @@ pub fn main() -> u8 {
                 }
                 if trouble != "" {
                     win.note(trouble)
-                    if !quiet { let _ = win.Win.message_box(0, win.wide("Tizbas\n\n$trouble"), 0, 0x10) }
+                    if !quiet { let _ = win.Win.message_box(0, win.wide("BloodySonar\n\n$trouble"), 0, 0x10) }
                 }
                 if com { win.Win.com_end() }
                 win.note("ends")
@@ -115,7 +115,7 @@ priv fn first_settings(quiet: bool) -> app.Settings needs { win.Win } {
     s
 }
 
-/// Only one Tizbas runs at a time. A second start brings the first one to the front.
+/// Only one BloodySonar runs at a time. A second start brings the first one to the front.
 priv fn wait_for_turn(tray: bool) -> Option<app.Only> needs { win.Win } {
     // it may also be a helper that is cleaning up, and that takes only a moment
     for _ in 0u64..80 {

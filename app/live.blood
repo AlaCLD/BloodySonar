@@ -28,6 +28,7 @@ pub struct Real {
 pub fn Real.new(hub: std.sync.Shared<audio.Hub>, bell: audio.News) -> Real needs { win.Win, std.sys.Threads } fails { win.Fault } {
     let devices = audio.Devices.new()?
     audio.keep_whole(devices)
+    audio.keep_names(devices)
     devices.watch(bell, true)
     let routes: Option<audio.Routes> = match try audio.Routes.new() { .Ok(r) => .Some(r), .Err(_) => .None }
     Real { devices, programs: audio.Programs.new(), routes, engine: audio.Engine.new(hub), bell }

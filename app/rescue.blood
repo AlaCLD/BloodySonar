@@ -1,6 +1,6 @@
 /// Puts everything back the way it was, even if the program crashes or the power goes out.
 ///
-/// While Tizbas is on, apps play into silent devices. If it died without cleaning up, the PC would
+/// While BloodySonar is on, apps play into silent devices. If it died without cleaning up, the PC would
 /// stay silent. So before anything is changed, the old state is written to a file, and there are two
 /// helpers: a second small process that waits for this one to end, and an entry that Windows runs once
 /// at the next sign-in.
@@ -26,7 +26,7 @@ pub struct Moved {
 /// Whether it is still where it was sent, or on the default device again.
 pub fn Moved.is_ours(m: Moved, at: audio.Route) -> bool { if at.media is .Some(id) { m.to.contains(id) } else { true } }
 
-/// How things were before Tizbas was switched on.
+/// How things were before BloodySonar was switched on.
 @derive(std.Json, std.Eq, Show)
 pub struct Memory {
     /// Something has been changed and has to be put back.
@@ -47,7 +47,7 @@ pub struct Memory {
     /// Programs that were sent to a channel, by path. Those that are closed before everything is put
     /// back stay in here until they show up again.
     pub routes: Shelf<Moved> = Shelf {}
-    /// Devices the user gave us as silent ones that were on before. They are kept off while Tizbas is
+    /// Devices the user gave us as silent ones that were on before. They are kept off while BloodySonar is
     /// off, because a program that was sent there would play into nothing, and are switched on again
     /// when they are not needed any more.
     pub borrowed: Vec<str> = []
@@ -281,6 +281,9 @@ pub fn send_home(mut m: Memory, playing: [audio.Session], way: |str| -> Way) -> 
 const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 const RUN_ONCE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
 
+/// Both entries, the lock of `Only` and the folder with the settings are called "Tizbas", the name of the
+/// version in Rust. That way the two know about each other, and only one of them runs at a time.
+///
 /// Has Windows start this program at sign-in, or stops that.
 priv fn set_entry(key: str, name: str, arg: str, on: bool) -> bool needs { win.Win } {
     // with settings of its own this is a trial
@@ -290,10 +293,10 @@ priv fn set_entry(key: str, name: str, arg: str, on: bool) -> bool needs { win.W
     r == 0 || r == 2
 }
 
-/// Starts Tizbas together with Windows, or stops doing so.
+/// Starts BloodySonar together with Windows, or stops doing so.
 pub fn start_with_windows(on: bool) -> bool needs { win.Win } { set_entry(RUN, "Tizbas", "--tray", on) }
 
-/// Cleans up at the next sign-in in case the PC goes down while Tizbas is on.
+/// Cleans up at the next sign-in in case the PC goes down while BloodySonar is on.
 pub fn clean_up_at_sign_in(on: bool) -> bool needs { win.Win } { set_entry(RUN_ONCE, "TizbasCleanUp", "--recover", on) }
 
 /// Held by the one process that may touch the devices.

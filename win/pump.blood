@@ -146,7 +146,7 @@ priv fn make(at: u64) -> u64 needs { Win } fails { Fault } {
     if Win.class_new(class) == 0 { fail last() }
     let place: [i32; 4] = [0; 4]
     for i in 0u64..4 { place[i] = long_at(at + PLACE + i * 8).to_u32().to_i32() }
-    let h = Win.window_new(long_at(at + STYLE).to_u32(), long_at(at + CLASS), wide("Tizbas"), 0x00CF0000, place[0], place[1], place[2], place[3], 0, 0, me, 0)
+    let h = Win.window_new(long_at(at + STYLE).to_u32(), long_at(at + CLASS), wide("BloodySonar"), 0x00CF0000, place[0], place[1], place[2], place[3], 0, 0, me, 0)
     if h == 0 { fail last() }
     let _ = Win.window_look(h, 20, [1], 4)
     let _ = Win.window_look(h, 35, [(colors >> 32).to_u32()], 4)
@@ -160,7 +160,7 @@ priv fn fn_icon(me: u64, metric: i32) -> u64 needs { Win } {
     Win.image(me, 1, 1, n, n, 0x8000)
 }
 
-@c_fn("tizbas_window")
+@c_fn("bloodysonar_window")
 pub fn on_message(h: u64, msg: u32, w: u64, l: u64) -> u64 {
     provide { std.Unsafe } { provide { Win } {
         let at = Win.window_get(h, -21)

@@ -126,11 +126,11 @@ pub shareable extern service Win {
     fn listen_to(@ptr path: [u16], iid: Guid, @ptr what: [u64], done: u64, mut op: u64) -> i32 = "ActivateAudioInterfaceAsync";
 
     // what Windows calls on our own objects
-    @c_symbol("tizbas_query") fn own_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
-    @c_symbol("tizbas_count") fn own_count() -> std.ffi.CFn<fn(u64) -> u32>;
-    @c_symbol("tizbas_raise") fn own_raise() -> std.ffi.CFn<fn(u64) -> i32>;
-    @c_symbol("tizbas_raise_other") fn own_raise_other() -> std.ffi.CFn<fn(u64) -> i32>;
-    @c_symbol("tizbas_quiet") fn own_quiet() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("bloodysonar_query") fn own_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("bloodysonar_count") fn own_count() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("bloodysonar_raise") fn own_raise() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("bloodysonar_raise_other") fn own_raise_other() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("bloodysonar_quiet") fn own_quiet() -> std.ffi.CFn<fn(u64) -> i32>;
 
     // drawing
     fn d3d(adapter: u64, kind: i32, software: u64, flags: u32, levels: u64, n: u32, sdk: u32, mut out: u64, level: u64, context: u64) -> i32 = "D3D11CreateDevice";
@@ -198,7 +198,7 @@ pub shareable extern service Win {
     fn library_find(module: u64, name: u64) -> u64 = "GetProcAddress";
     @indirect fn f_i(f: u64, a: i32) -> i32;
     @indirect fn f_do(f: u64);
-    @c_symbol("tizbas_window") fn own_window() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+    @c_symbol("bloodysonar_window") fn own_window() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
 
     // the notification area and its menu
     fn icon_notify(what: u32, @ptr about: [u8]) -> i32 = "Shell_NotifyIconW";

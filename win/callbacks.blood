@@ -20,7 +20,7 @@ pub fn listener(id: Guid, methods: [u8], first: u64, second: u64) -> u64 needs {
     at
 }
 
-@c_fn("tizbas_query")
+@c_fn("bloodysonar_query")
 pub fn on_query(this: u64, id: u64, out: u64) -> i32 {
     provide { std.Unsafe } { provide { Win } {
         let (asked, own) = (guid_at(id), guid_at(this + 24))
@@ -37,16 +37,16 @@ priv fn guid_at(from: u64) -> Guid needs { Win } {
     g
 }
 
-@c_fn("tizbas_count")
+@c_fn("bloodysonar_count")
 pub fn on_count(_this: u64) -> u32 { 1 }
 
-@c_fn("tizbas_quiet")
+@c_fn("bloodysonar_quiet")
 pub fn on_quiet(_this: u64) -> i32 { 0 }
 
-@c_fn("tizbas_raise")
+@c_fn("bloodysonar_raise")
 pub fn on_raise(this: u64) -> i32 { provide { std.Unsafe } { provide { Win } { raise_at(this + 8) } } }
 
-@c_fn("tizbas_raise_other")
+@c_fn("bloodysonar_raise_other")
 pub fn on_raise_other(this: u64) -> i32 { provide { std.Unsafe } { provide { Win } { raise_at(this + 16) } } }
 
 priv fn raise_at(at: u64) -> i32 needs { Win } {

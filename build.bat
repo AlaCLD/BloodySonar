@@ -1,5 +1,5 @@
 @echo off
-rem Builds Tizbas.exe into this folder. Needs Blood (https://github.com/anomalyco/blood).
+rem Builds BloodySonar.exe into this folder. Needs Blood (https://github.com/anomalyco/blood).
 setlocal
 cd /d "%~dp0"
 if not exist build mkdir build
@@ -12,18 +12,18 @@ cd tools\finish
 blood build --release -o ..\..\build\finish.exe
 if errorlevel 1 goto failed
 cd ..\..
-build\finish.exe build\compiled.exe build\Tizbas.exe %VERSION%
+build\finish.exe build\compiled.exe build\BloodySonar.exe %VERSION%
 if errorlevel 1 goto failed
 
-copy /y build\Tizbas.exe Tizbas.exe >nul
+copy /y build\BloodySonar.exe BloodySonar.exe >nul
 if errorlevel 1 (
   echo.
-  echo Tizbas.exe is in use. Quit it from its icon in the notification area and try again.
+  echo BloodySonar.exe is in use. Quit it from its icon in the notification area and try again.
   if not defined TIZBAS_NO_PAUSE pause
   exit /b 1
 )
 echo.
-echo Done: %~dp0Tizbas.exe
+echo Done: %~dp0BloodySonar.exe
 exit /b 0
 
 :failed

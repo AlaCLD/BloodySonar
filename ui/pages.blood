@@ -251,11 +251,11 @@ priv fn broken(m: app.Model) -> Option<str> {
 priv fn banner(mut ui: Ui, mut m: app.Model, mut v: View, mut a: R) needs { win.Win } {
     let l = m.lang
     let (text, c) = if m.status.problem is .Some(p) { (explain(l, p), theme.BAD) } else if !m.is_on() {
-        (l.t("Tizbas is off and programs play as usual. The test sounds work anyway."), theme.FAINT)
+        (l.t("BloodySonar is off and programs play as usual. The test sounds work anyway."), theme.FAINT)
     } else if broken(m) is .Some(why) {
         (l.tf("A device does not answer. Trying again… ({})", [why]), theme.WARN)
     } else if m.status.sonar {
-        (l.t("SteelSeries Sonar is running too. Turn it off in SteelSeries GG, or it will take programs away from Tizbas."), theme.WARN)
+        (l.t("SteelSeries Sonar is running too. Turn it off in SteelSeries GG, or it will take programs away from BloodySonar."), theme.WARN)
     } else { return }
     let b = a.top(42.0)
     let _ = a.top(14.0)
@@ -765,7 +765,7 @@ priv fn place_of(m: app.Model, a: app.App) -> u64 { if m.s.apps.lookup(a.key) is
 priv fn app_title(l: app.Lang, a: app.App) -> str { if a.movable { a.name.clone() } else { l.t("System sounds") } }
 
 /// Why the delay is longer than usual.
-fn directly(l: app.Lang, name: str) -> str { l.tf("{} plays in Windows' fast mode, which can't be picked up on a silent device. Tizbas listens to it directly, and that takes about 35 ms longer.", [name.clone()]) }
+fn directly(l: app.Lang, name: str) -> str { l.tf("{} plays in Windows' fast mode, which can't be picked up on a silent device. BloodySonar listens to it directly, and that takes about 35 ms longer.", [name.clone()]) }
 
 priv fn chip(mut ui: Ui, mut m: app.Model, c: R, one: app.App, channel: u64) needs { win.Win } {
     let l = m.lang
@@ -791,7 +791,7 @@ priv fn chip(mut ui: Ui, mut m: app.Model, c: R, one: app.App, channel: u64) nee
     ui.g.fade = 1.0
     if hit.hover {
         ui.hint(c, true, if one.past is .Some(dev) {
-            l.tf("Plays straight on {} because it chose the device itself. Set its output to “Default” in its own settings to hear it through Tizbas.", [title_of(m, dev)])
+            l.tf("Plays straight on {} because it chose the device itself. Set its output to “Default” in its own settings to hear it through BloodySonar.", [title_of(m, dev)])
         } else if one.stays {
             l.t("Stays in this channel because it chose the device itself. Set its output to “Default” in its own settings to move it.")
         } else if one.direct { directly(l, one.name) } else if one.movable { l.t("Click or drag to move it to another channel") } else { l.t("Windows' own sounds always follow the main channel") })

@@ -1,11 +1,11 @@
-/// Decides what plays where, and keeps Windows that way while Tizbas is on.
+/// Decides what plays where, and keeps Windows that way while BloodySonar is on.
 ///
 /// Apps are sent into silent devices, one for each channel. The engine picks the sound up there and
 /// plays it on the real output. This part chooses the devices, sets the defaults, sends single apps
 /// to their channel, keeps the volume keys working, and follows whatever the user changes in Windows.
 namespace app
 
-/// Why Tizbas is not on.
+/// Why BloodySonar is not on.
 @derive(std.Eq, Show)
 pub enum Problem {
     /// Nothing is plugged in to listen on.
@@ -30,7 +30,7 @@ pub struct App {
     pub channel: u64
     /// Has a stream running.
     pub active: bool
-    /// Plays straight on this device, past Tizbas, because it picked the device by itself.
+    /// Plays straight on this device, past BloodySonar, because it picked the device by itself.
     pub past: Option<str>
     /// Stays where it is although it was sent to another channel, for the same reason.
     pub stays: bool

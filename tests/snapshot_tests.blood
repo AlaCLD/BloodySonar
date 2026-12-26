@@ -21,8 +21,8 @@ fn with_own(mut m: app.Model, job: Option<audio.Job>) needs { win.Win } {
         let names = ["Gaming", "Chat", "Media", "Aux", "Microphone"]
         for i in 0u64..5 {
             for output in [true, false] {
-                let label = "Tizbas - ${names[i]}"
-                s.devices.push(audio.Device { id: if output { "t${i}true" } else { "t${i}false" }, name: "$label (Tizbas Virtual Audio)", label, output, active: true, kind: .Own(i) })
+                let label = "BloodySonar - ${names[i]}"
+                s.devices.push(audio.Device { id: if output { "t${i}true" } else { "t${i}false" }, name: "$label (BloodySonar Virtual Audio)", label, output, active: true, kind: .Own(i) })
             }
         }
         s.sinks = [.Some("t0true"), .Some("t1true"), .Some("t2true"), .None]

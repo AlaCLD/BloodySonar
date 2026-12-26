@@ -1,4 +1,4 @@
-Tizbas is published under the MIT licence. It contains or is built with the work of others.
+BloodySonar is published under the MIT licence. It contains or is built with the work of others.
 
 DeepFilterNet 3: the trained network that removes noise from the microphone.
 Copyright (c) 2021 Hendrik Schröter

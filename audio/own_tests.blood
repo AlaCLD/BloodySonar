@@ -8,8 +8,8 @@ test "only our own are ours" {
 }
 
 test "names say what is for others" {
-    assert(label(0, true) == "Tizbas - Gaming" && label(0, false) == "Tizbas - Gaming (internal)")
-    assert(label(4, true) == "Tizbas - Microphone (internal)" && label(4, false) == "Tizbas - Microphone")
+    assert(label(0, true) == "BloodySonar - Gaming" && label(0, false) == "BloodySonar - Gaming (internal)")
+    assert(label(4, true) == "BloodySonar - Microphone (internal)" && label(4, false) == "BloodySonar - Microphone")
 }
 
 test "results survive the exit code" {

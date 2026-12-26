@@ -8,7 +8,7 @@ fn mic_state(m: app.Model) -> (str, theme.Color) {
     if !m.s.mic.on { return (l.t("Other programs hear the microphone as it is."), theme.FAINT) }
     let .Some(cable) = m.status.cable else { return (l.t("Needs a virtual cable that other programs can record from. See the settings."), theme.WARN) }
     if m.status.mic_health is .Broken(why) { return (l.tf("The microphone does not answer. Trying again… ({})", [why.clone()]), theme.WARN) }
-    if !m.status.on { return (l.t("Starts working as soon as Tizbas is on."), theme.FAINT) }
+    if !m.status.on { return (l.t("Starts working as soon as BloodySonar is on."), theme.FAINT) }
     if m.status.callers.is_empty() { return (l.tf("Ready. Programs find it as “{}”.", [device_title(m, cable)]), theme.SOFT) }
     let names = ""
     for c in m.status.callers { names = if names == "" { c.clone() } else { "$names, $c" } }

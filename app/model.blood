@@ -126,7 +126,7 @@ pub fn Model.refresh(mut m: Model) needs { win.Win } {
             .Own { add, trouble } => {
                 if add && trouble is .None | .Some(.NoMic) { m.s.forget_devices() }
                 match trouble {
-                    .None => m.say(if add { l.t("The devices are there. Any program can pick them while Tizbas is on.") } else { l.t("The devices are gone.") })
+                    .None => m.say(if add { l.t("The devices are there. Any program can pick them while BloodySonar is on.") } else { l.t("The devices are gone.") })
                     .Some(.Refused) => m.say(l.t("Windows got a no, so nothing was changed."))
                     .Some(.NoDriver) => m.warn(l.t("Steam's sound driver isn't on this PC."))
                     .Some(.NoMic) => m.warn(l.t("The devices are there, except for the microphone. The log in the settings folder says why."))

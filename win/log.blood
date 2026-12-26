@@ -37,7 +37,7 @@ pub fn no_crash() needs { Win } {
     let h = Win.std_get(0xFFFFFFF4)
     let _ = Win.std_set(0xFFFFFFF4, 0)
     if h != 0 && h != 0xFFFFFFFF_FFFFFFFF { let _ = Win.close(h) }
-    // stays if another Tizbas still has it open
+    // stays if another BloodySonar still has it open
     if size_of_file(path) == 0 { delete_file(path) }
 }
 

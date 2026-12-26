@@ -26,7 +26,7 @@ fn wide(s: str) -> Vec<u16> {
 
 const MANIFEST: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>
 <assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">
-  <assemblyIdentity type=\"win32\" name=\"Tizbas\" version=\"VERSION.0\" processorArchitecture=\"amd64\"/>
+  <assemblyIdentity type=\"win32\" name=\"BloodySonar\" version=\"VERSION.0\" processorArchitecture=\"amd64\"/>
   <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges><requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo>
   <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\"><application><supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/></application></compatibility>
   <application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>
@@ -85,7 +85,7 @@ pub fn version_info(version: str) -> Vec<u8> {
     }
     for x in [0x3Fu32, 0, 0x00040004, 1, 0, 0, 0] { push32(mut fixed, x) }
     let lines: Vec<Vec<u8>> = []
-    for (k, v) in [("FileDescription", "Tizbas"), ("FileVersion", version.clone()), ("InternalName", "Tizbas"), ("OriginalFilename", "Tizbas.exe"), ("ProductName", "Tizbas"), ("ProductVersion", version.clone())] {
+    for (k, v) in [("FileDescription", "BloodySonar"), ("FileVersion", version.clone()), ("InternalName", "BloodySonar"), ("OriginalFilename", "BloodySonar.exe"), ("ProductName", "BloodySonar"), ("ProductVersion", version.clone())] {
         lines.push(block(k, true, wide_bytes(v), []))
     }
     let strings = block("StringFileInfo", true, [], [block("040904B0", true, [], lines)])
@@ -107,7 +107,7 @@ fn finish_file(from: str, to: str, version: str) -> str needs { Res, std.sys.Fs 
     let exe = std.sys.Fs.read(from)?
     if !without_console(mut exe) { return "$from is no program" }
     std.sys.Fs.write(to, exe)?
-    let ico = std.sys.Fs.read("assets/tizbas.ico")?
+    let ico = std.sys.Fs.read("assets/bloodysonar.ico")?
     let weights = std.sys.Fs.read("assets/dfn3.bin")?
     let h = Res.begin(wide(to), 1)
     if h == 0 { return "Windows does not let $to be changed: ${Res.last_error()}" }

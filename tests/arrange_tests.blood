@@ -766,7 +766,7 @@ test "Sonar can come and go" {
         a.set_power(false)
         assert(outputs(f) == "dac dac dac")
         assert(all_at(f, [1, 2]) == "dac dac")
-        // and it still has its place in Sonar, also if Tizbas is gone by the time that comes back
+        // and it still has its place in Sonar, also if BloodySonar is gone by the time that comes back
         assert(route_of(f, 2) == audio.Route { media: .Some("sm") })
         assert(memory(f).routes.ids.is_empty())
         set_sonar(f, true)
@@ -1184,7 +1184,7 @@ test "closed programs get their old device back when they return" {
         assert(route_of(f, 2) == audio.Route {} && route_of(f, 4) == old)
         assert(memory(f).routes.ids.is_empty())
 
-        // it returns while Tizbas is on again, and only later everything is put back
+        // it returns while BloodySonar is on again, and only later everything is put back
         a.set_power(true)
         a.tick(EVERYTHING)
         daw = close(f, 4)
@@ -1626,8 +1626,8 @@ fn own_devices(active: bool) -> Vec<audio.Device> {
     let v: Vec<audio.Device> = []
     let part: u64 = 0
     for n in ["Gaming", "Chat", "Media", "Aux", "Microphone"] {
-        v.push(dev("t$part", "Tizbas - $n", true, active, .Own(part)))
-        v.push(dev("e$part", "Tizbas - $n (internal)", false, active, .Own(part)))
+        v.push(dev("t$part", "BloodySonar - $n", true, active, .Own(part)))
+        v.push(dev("e$part", "BloodySonar - $n (internal)", false, active, .Own(part)))
         part += 1
     }
     v

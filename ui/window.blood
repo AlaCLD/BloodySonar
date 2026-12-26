@@ -386,7 +386,7 @@ fn Shell.news(mut s: Shell) needs { win.Win } {
     if s.resume is .Some(_) && s.m.status.output is .Some(_) && s.m.status.sinks[app.GAME] is .Some(_) { s.carry_on() }
     let l = s.m.lang
     if !s.v.visible && s.m.status.problem != before {
-        if s.m.status.problem is .Some(x) && s.tray is .Some(tray) { tray.say(l.t("Tizbas has switched itself off"), explain(l, x)) }
+        if s.m.status.problem is .Some(x) && s.tray is .Some(tray) { tray.say(l.t("BloodySonar has switched itself off"), explain(l, x)) }
     }
     if !s.v.visible && s.m.is_on() && s.m.status.sonar && !sonar {
         if s.tray is .Some(tray) { tray.say(l.t("Sonar has started"), l.t("SteelSeries Sonar is running, and two mixers would get in each other's way.")) }
@@ -401,7 +401,7 @@ priv fn Shell.carry_on(mut s: Shell) needs { win.Win } {
     if s.m.status.sonar {
         s.m.s.power = false
         s.v.sheet = .Some(.Start)
-        if !s.v.visible && s.tray is .Some(tray) { tray.say(l.t("Tizbas stayed off"), l.t("SteelSeries Sonar is running, and two mixers would get in each other's way.")) }
+        if !s.v.visible && s.tray is .Some(tray) { tray.say(l.t("BloodySonar stayed off"), l.t("SteelSeries Sonar is running, and two mixers would get in each other's way.")) }
     } else { s.m.power(true) }
 }
 
@@ -417,7 +417,7 @@ priv fn Shell.calm(mut s: Shell) needs { win.Win } {
 priv fn Shell.show_icon(mut s: Shell) needs { win.Win } {
     let l = s.m.lang
     let on = s.m.is_on()
-    let tip = "Tizbas: ${if on { l.t("On") } else { l.t("Off") }}"
+    let tip = "BloodySonar: ${if on { l.t("On") } else { l.t("Off") }}"
     if s.m.s.now_output is .Some(id) {
         tip = "$tip\n${title_of(s.m, id)}"
         if s.m.s.outputs.find(s.m.s.now_output) is .Some(at) && s.m.s.outputs.v[at].profiles.len() > 1 { tip = "$tip · ${profile_title(l, s.m.s.outputs.v[at].profile())}" }
@@ -435,7 +435,7 @@ fn Shell.lines(s: Shell) -> Vec<Line> { menu_lines(s.m) }
 /// The menu of the icon.
 fn menu_lines(m: app.Model) -> Vec<Line> {
     let l = m.lang
-    let v: Vec<Line> = [Line { text: l.t("Open Tizbas"), act: .Some(.Open), main: true }, Line {}, Line { text: l.t("On"), act: .Some(.Power), mark: m.is_on() }]
+    let v: Vec<Line> = [Line { text: l.t("Open BloodySonar"), act: .Some(.Open), main: true }, Line {}, Line { text: l.t("On"), act: .Some(.Power), mark: m.is_on() }]
     let outputs = listenable(m)
     if outputs.len() > 1 {
         let sub: Vec<Line> = []
@@ -516,7 +516,7 @@ priv fn Shell.hide(mut s: Shell) needs { win.Win } {
     s.put_away()
     if !s.m.s.knows_tray {
         s.m.s.knows_tray = true
-        if s.tray is .Some(tray) { tray.say(l.t("Tizbas keeps running here"), l.t("Click the icon to open it again. A right click offers more, for example to quit.")) }
+        if s.tray is .Some(tray) { tray.say(l.t("BloodySonar keeps running here"), l.t("Click the icon to open it again. A right click offers more, for example to quit.")) }
     }
     s.calm()
 }
@@ -736,7 +736,7 @@ priv fn number(c: theme.Color) -> u32 {
     out
 }
 
-/// A second Tizbas with settings of its own keeps out of the way of the first.
+/// A second BloodySonar with settings of its own keeps out of the way of the first.
 pub fn class_name() -> str needs { win.Win } { if win.variable("TIZBAS_FOLDER") == "" { "TizbasWindow" } else { "TizbasWindowOther" } }
 
 // ---- from the beginning to the end ----

@@ -144,7 +144,7 @@ priv fn go_fast(client: u64, format: Format, want: [u8], flags: u32) -> u32 need
 priv fn introduce(client: u64) needs { win.Win } fails { win.Fault } {
     let s = service_of(client, IID_CONTROL)?
     defer win.release(s)
-    let _ = win.Win.m_wp(win.slot(s, 5), s, win.wide("Tizbas"), 0)
+    let _ = win.Win.m_wp(win.slot(s, 5), s, win.wide("BloodySonar"), 0)
     // calls make Windows turn everything else down; our channels already carry the call
     let s2 = win.ask(s, IID_CONTROL2)?
     let _ = win.Win.m_u(win.slot(s2, 16), s2, 1)
