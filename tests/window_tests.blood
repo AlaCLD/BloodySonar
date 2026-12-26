@@ -56,6 +56,29 @@ fn read_menu(menu: u64) -> str needs { win.Win } {
     out
 }
 
+/// What a window has told the taskbar about itself.
+priv fn told(store: u64, n: u32) -> str needs { win.Win } {
+    let v: [u64; 3] = [0; 3]
+    let _ = win.Win.m_get(win.slot(store, 5), store, win.key(win.guid(0x9F4C2855, 0x9F79, 0x4B39, 0xA8D0_E1D42DE1D5F3), n), mut v)
+    let s = if v[0] & 0xFFFF == 31 { win.text_at(v[1]) } else { "" }
+    let _ = win.Win.variant_clear(mut v)
+    s
+}
+
+test "the taskbar knows the window by its own name" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let w = win.Window.new(win.Wanted { class: "TizbasWindowTest", place: [0, 0, 300, 200], hidden: true })?
+        let store: u64 = 0
+        assert win.Win.window_store(w.h, win.guid(0x886D8EEB, 0x8CF2, 0x4446, 0x8D02_CDBA1DBDCF99), mut store) >= 0
+        assert told(store, 5) == "TizbasWindowTest"
+        assert told(store, 4) == "BloodySonar"
+        // with an icon of its own for starting it again, the taskbar would not show the one of the theme
+        assert told(store, 3) == ""
+        win.release(store)
+        w.close()
+    } }
+}
+
 test "the menu knows what was chosen" {
     provide { std.Unsafe } { provide { win.Win } {
         let outputs: Vec<Line> = [Line { text: "Headset & co", act: .Some(.Output("a")), mark: true }, Line { text: "Speakers", act: .Some(.Output("b")) }]

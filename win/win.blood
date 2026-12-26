@@ -203,6 +203,7 @@ pub shareable extern service Win {
 
     // the notification area and its menu
     fn icon_notify(what: u32, @ptr about: [u8]) -> i32 = "Shell_NotifyIconW";
+    fn window_store(h: u64, iid: Guid, mut out: u64) -> i32 = "SHGetPropertyStoreForWindow";
     fn icon_make(@ptr about: [u64]) -> u64 = "CreateIconIndirect";
     fn bitmap_new(dc: u64, @ptr about: [u32], how: u32, mut bits: u64, part: u64, at: u32) -> u64 = "CreateDIBSection";
     fn bitmap_mask(w: i32, h: i32, planes: u32, depth: u32, bits: u64) -> u64 = "CreateBitmap";

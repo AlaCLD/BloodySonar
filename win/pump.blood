@@ -151,6 +151,7 @@ priv fn make(at: u64) -> u64 needs { Win } fails { Fault } {
     let h = Win.window_new(long_at(at + STYLE).to_u32(), long_at(at + CLASS), wide("BloodySonar"), 0x00CF0000, place[0], place[1], place[2], place[3], 0, 0, me, 0)
     if h == 0 { fail last() }
     look(h, (colors >> 32).to_u32() & 0xFFFFFF, colors >> 63 == 1)
+    name_itself(h, long_at(at + CLASS))
     Win.drop_accept(h, 1)
     let _ = Win.window_set(h, -21, at)
     h
@@ -160,6 +161,24 @@ priv fn make(at: u64) -> u64 needs { Win } fails { Fault } {
 priv fn look(h: u64, bar: u32, light: bool) needs { Win } {
     let _ = Win.window_look(h, 20, [if light { 0 } else { 1 }], 4)
     let _ = Win.window_look(h, 35, [bar], 4)
+}
+
+const APP_ID: Guid = guid(0x9F4C2855, 0x9F79, 0x4B39, 0xA8D0_E1D42DE1D5F3)
+const IID_STORE: Guid = guid(0x886D8EEB, 0x8CF2, 0x4446, 0x8D02_CDBA1DBDCF99)
+
+/// Tells the taskbar who we are. Otherwise it goes by the shortcut the program was started with, and
+/// shows the name and the icon of that one instead of those the window has.
+priv fn name_itself(h: u64, id: u64) needs { Win } {
+    let store: u64 = 0
+    if Win.window_store(h, IID_STORE, mut store) < 0 { return }
+    defer release(store)
+    let me = own_path()
+    // how to start it again and what it is called then, for those who pin it; the name itself comes last.
+    // No icon among them, because the taskbar would show that one instead of the one of the window
+    for (n, text) in [(2u32, lasting("\"$me\"")), (4u32, lasting("BloodySonar")), (5u32, id)] {
+        let _ = Win.m_set(slot(store, 6), store, key(APP_ID, n), [31, text, 0])
+    }
+    let _ = Win.m0(slot(store, 7), store)
 }
 
 priv fn fn_icon(me: u64, metric: i32) -> u64 needs { Win } {
