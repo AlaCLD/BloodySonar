@@ -23,6 +23,7 @@ fn options_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.
     own_devices(mut ui, m, mut v, mut right)
     silent_devices(mut ui, mut m, mut right)
     cable_card(mut ui, mut m, mut v, mut right)
+    updates_card(mut ui, mut m, mut v, mut right)
     about_card(mut ui, mut v, mut right)
     ui.scroll_end(me, shown, left.y.max(right.y) - b.y)
 }
@@ -268,6 +269,46 @@ priv fn cable_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs 
         if ui.picked(me) is .Some(n) { m.s.mic.cable = if n >= 1 && n <= cables.len() { .Some(cables[n - 1].id.clone()) } else { .None } }
     }
     ui.accent = ui.g.skin.accent
+}
+
+/// What there is to say about new versions, and whether it is good news.
+priv fn update_text(m: app.Model) -> (str, bool) {
+    let l = m.lang
+    let f = m.status.updates.found.clone()
+    if m.status.updates.busy { return (l.t("Asking GitHub…"), true) }
+    if f.ready != "" && f.trouble != "" { return (l.tf("BloodySonar {} could not be installed. The log in the settings folder says why.", [f.ready.clone()]), false) }
+    if f.ready != "" { return (l.tf(if m.s.updates { "BloodySonar {} is ready. It is installed at the next start." } else { "BloodySonar {} is ready." }, [f.ready.clone()]), true) }
+    if app.is_newer(f.bad, app.VERSION) { return (l.tf("BloodySonar {} did not start on this PC, so the old version stayed.", [f.bad.clone()]), false) }
+    if f.trouble != "" { return (l.t("That did not work. The log in the settings folder says why."), false) }
+    (l.t(if f.asked == 0 { "Not looked yet." } else { "This is the newest version." }), true)
+}
+
+priv fn updates_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs { win.Win } {
+    let l = m.lang
+    let text = l.t("Once a day BloodySonar asks GitHub for the latest version, and sends nothing else. A new one is installed when BloodySonar starts the next time, never while you are listening.")
+    let (state, good) = update_text(m)
+    let wide = col.w - PAD * 2.0
+    let high = ui.g.para_height(text, SMALL, wide - 50.0)
+    let line = ui.g.para_height(state, BODY, wide)
+    let b = stacked(mut ui, mut col, 34.0 + high + 12.0 + line + 10.0 + 32.0, icons.IMPORT, l.t("Updates"))
+    let _ = ui.switch_row(id("updates"), b.top(34.0), l.t("Update by itself"), mut m.s.updates)
+    let under = b.top(high)
+    let _ = ui.g.para(r(under.x + 50.0, under.y, under.w - 50.0, under.h), text, SMALL, ui.g.skin.faint)
+    let _ = b.top(12.0)
+    let _ = ui.g.para(b.top(line), state, BODY, if good { ui.g.skin.ink } else { ui.g.skin.warn })
+    let _ = b.top(10.0)
+    let row = b.top(32.0)
+    let ready = m.status.updates.found.ready != ""
+    let label = l.t(if ready { "Restart now" } else { "Look now" })
+    let w = ui.button_width(label, false)
+    let free = !m.status.updates.busy
+    ui.g.fade = if free { 1.0 } else { 0.4 }
+    if ui.button(id("look for updates"), row.left(w), label, "", if ready { .Main } else { .Plain }) && free { v.wish = .Some(if ready { .InstallUpdate } else { .LookForUpdate }) }
+    ui.g.fade = 1.0
+    let _ = row.left(8.0)
+    let news = l.t("What's new")
+    let w = ui.button_width(news, false)
+    if ui.button(id("what is new"), row.left(w), news, "", .Ghost) { v.wish = .Some(.Web("https://github.com/AlaCLD/BloodySonar/releases")) }
 }
 
 priv fn about_card(mut ui: Ui, mut v: View, mut col: R) needs { win.Win } {

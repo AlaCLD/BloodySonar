@@ -68,6 +68,7 @@ fn wiring(s: Settings) -> Settings {
         version: s.version,
         latency: s.latency,
         keep_awake: s.keep_awake,
+        updates: s.updates,
         order: s.order.clone(),
         mic: MicCfg { volume: 1.0, muted: false, ..s.mic.clone() },
         apps: s.apps.clone(),

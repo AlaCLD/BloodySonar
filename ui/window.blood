@@ -35,6 +35,8 @@ struct Shell {
     v: View
     ui: Ui
     quiet: bool
+    /// The user has been told about the last update.
+    greeted: bool = false
     /// The graphics card is on our side. If not, it is asked again at this time.
     ready: bool = false
     retry: u64 = 0
@@ -409,6 +411,11 @@ fn Shell.news(mut s: Shell) needs { win.Win } {
     s.m.refresh()
     if s.resume is .Some(_) && s.m.status.output is .Some(_) && s.m.status.sinks[app.GAME] is .Some(_) { s.carry_on() }
     let l = s.m.lang
+    if !s.greeted && s.m.status.updates.found.before != "" {
+        s.greeted = true
+        let text = l.tf("This is version {} now.", [app.VERSION])
+        if s.v.visible { s.m.say("${l.t("BloodySonar was updated")}. $text") } else if s.tray is .Some(tray) { tray.say(l.t("BloodySonar was updated"), text) }
+    }
     if !s.v.visible && s.m.status.problem != before {
         if s.m.status.problem is .Some(x) && s.tray is .Some(tray) { tray.say(l.t("BloodySonar has switched itself off"), explain(l, x)) }
     }
@@ -597,6 +604,11 @@ fn Shell.fulfil(mut s: Shell, wish: Wish) needs { win.Win, std.sys.Threads } {
             }
         }
         .Web(address) => s.window.open(address)
+        .LookForUpdate => s.m.brain().send(.LookForUpdate)
+        .InstallUpdate => {
+            s.m.brain().send(.InstallUpdate)
+            s.quit()
+        }
     }
 }
 
@@ -812,6 +824,7 @@ priv fn live(start: Start, move window: win.Window, move brain: app.Brain) needs
         let wait = s.step()
         let wish = std.mem.replace(mut s.v.wish, .None)
         if wish is .Some(x) { s.fulfil(x) }
+        if s.over { break }
         if s.resume is .Some(until) {
             let t = win.now()
             if t >= until {

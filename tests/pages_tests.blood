@@ -366,6 +366,13 @@ test "the language changes at once" {
 }
 
 /// Drawing the same picture over and over is a waste of power.
+test "presets from elsewhere get names of their own" {
+    assert(free_name("Mine", []) == "Mine" && free_name("Mine", ["Mine", "Mine 2"]) == "Mine 3")
+    // the key of a built-in one
+    assert(app.find_sound([], "bass") is .Some(_))
+    assert(free_name("bass", []) == "Bass" && free_name("bass", ["Bass"]) == "Bass 2")
+}
+
 test "a theme is one click away" {
     provide { std.Unsafe } { provide { win.Win } {
         let h = Hand.usual(.Options)?
@@ -383,6 +390,44 @@ test "a theme is one click away" {
         }
         // nothing about the sound has changed
         assert(app.Settings { theme: before.theme.clone(), ..h.m.s.clone() } == before)
+        h.close()
+    } }
+}
+
+test "updates can be looked for, installed and switched off" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let status = app.demo_status()
+        status.updates.found.asked = 1
+        let h = Hand.new(.Options, app.demo_settings(), status)?
+        h.to(p(930.0, 410.0))
+        for _ in 0u64..30 {
+            h.ui.io.wheel = -3.0
+            h.frame()
+        }
+        h.rest()
+        assert(h.find("This is the newest version.") is .Some(_) && h.find("Restart now") is .None)
+        h.click("Look now")
+        assert(std.mem.replace(mut h.v.wish, .None) is .Some(.LookForUpdate))
+
+        // one click is enough while it is looking
+        status.updates.busy = true
+        h.m.brain().pretend(status, [])
+        h.m.refresh()
+        h.rest()
+        h.click("Look now")
+        assert(h.v.wish is .None)
+
+        status.updates.busy = false
+        status.updates.found.ready = "9.10.11"
+        h.m.brain().pretend(status, [])
+        h.m.refresh()
+        h.rest()
+        h.click("Restart now")
+        assert(std.mem.replace(mut h.v.wish, .None) is .Some(.InstallUpdate))
+
+        assert(h.m.s.updates)
+        h.click("Update by itself")
+        assert(!h.m.s.updates)
         h.close()
     } }
 }

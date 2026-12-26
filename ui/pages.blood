@@ -34,6 +34,9 @@ pub enum Wish {
     OpenFolder
     /// Add our own devices, or remove them.
     OwnDevices(bool)
+    LookForUpdate
+    /// Ends the program and starts the new version.
+    InstallUpdate
     Web(str)
 }
 

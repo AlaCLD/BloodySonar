@@ -85,6 +85,21 @@ pub fn copy_file(from: str, to: str) needs { Win } fails { Fault } {
     if Win.file_copy(wide(from), wide(to), 0) == 0 { fail last() }
 }
 
+/// The version a program's file says it has, such as "2.3.0". Empty if it says nothing.
+pub fn version_of(path: str) -> str needs { Win } {
+    let file = wide(path)
+    let zero: u32 = 0
+    let size = Win.version_size(file, mut zero)
+    if size == 0 { return "" }
+    let data: Vec<u8> = Vec.zeroed_u8(size.to_u64())
+    let at: u64 = 0
+    let n: u32 = 0
+    if Win.version_read(file, 0, size, mut data) == 0 || Win.version_find(data, wide("\\"), mut at, mut n) == 0 || n < 16 { return "" }
+    let b: Vec<u8> = Vec.zeroed_u8(16)
+    let _ = Win.get_bytes(mut b, at, 16)
+    "${get16(b, 10)}.${get16(b, 8)}.${get16(b, 14)}"
+}
+
 /// The folder a file is in.
 pub fn folder_of(path: str) -> str {
     let at = path.rfind("\\") catch { _ => return "." }

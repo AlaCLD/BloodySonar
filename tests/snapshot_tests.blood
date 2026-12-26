@@ -12,6 +12,8 @@ struct Shot {
     right: bool = false
     /// The mouse rests here from then on.
     rest: Option<P> = .None
+    /// Scrolls to the end of the page.
+    end: bool = false
     theme: str = "graphite"
 }
 
@@ -38,6 +40,27 @@ fn with_own(mut m: app.Model, job: Option<audio.Job>) needs { win.Win } {
 fn prepare(shot: Shot, mut m: app.Model, mut v: View) needs { win.Win } {
     let n = shot.name
     let s = app.demo_status()
+    if std.text.starts_with(n, "options-update") {
+        s.updates.found.asked = 1
+        match n {
+            "options-update-ready" => { s.updates.found.ready = "9.10.11" }
+            "options-update-busy" => { s.updates.busy = true }
+            "options-update-off" => {
+                m.s.updates = false
+                s.updates.found.ready = "9.10.11"
+            }
+            "options-update-stuck" => {
+                s.updates.found.ready = "9.10.11"
+                s.updates.found.trouble = "x"
+            }
+            "options-update-bad" => { s.updates.found.bad = "9.10.11" }
+            "options-update-trouble" => { s.updates.found.trouble = "x" }
+            _ => {}
+        }
+        m.brain().pretend(s, [])
+        m.refresh()
+        return
+    }
     if n == "options-own" || n == "mic-own" { with_own(mut m, .None) } else if n == "options-own-busy" { with_own(mut m, .Some(.Working(true))) } else if n == "game-band" {
         v.graph.selected = .Some(3)
     } else if n == "presets" { v.sheet = .Some(preset_sheet(.Channel(app.GAME), r(760.0, 74.0, 230.0, 34.0))) } else if n == "start" {
@@ -156,6 +179,11 @@ fn take_shots(shots: [Shot]) -> str needs { win.Win } fails { win.Fault } {
                         ui.io.down = false
                     }
                 }
+                if x.end {
+                    ui.io.mouse = p(w * 0.75, h * 0.5)
+                    ui.io.inside = true
+                    if n >= 5 && n < 40 { ui.io.wheel = -3.0 }
+                }
                 if x.rest is .Some(q) {
                     ui.io.mouse = q
                     ui.io.inside = n >= 50
@@ -201,6 +229,14 @@ test "pictures of our own devices" {
             Shot { name: "device-mic", page: .Devices }
             Shot { name: "licences", page: .Options }
         ])? == "")
+    } }
+}
+
+test "pictures of updates" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let shots: Vec<Shot> = []
+        for name in ["newest", "ready", "busy", "off", "stuck", "bad", "trouble"] { shots.push(Shot { name: "options-update-$name", page: .Options, end: true }) }
+        assert(take_shots(shots)? == "")
     } }
 }
 

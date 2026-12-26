@@ -1,0 +1,177 @@
+/// Updates, from a pretend GitHub on this PC, with one of Windows' own programs in the role of the new version.
+namespace app
+
+test "versions are compared as numbers" {
+    for (a, b) in [("2.3.0", "2.2.9"), ("2.10.0", "2.9.9"), ("3.0.0", "2.99.99"), ("2.3.1", "2.3.0")] {
+        assert(is_newer(a, b))
+        assert(!is_newer(b, a))
+    }
+    // whatever isn't a version is never newer
+    for x in ["", "2.3", "2.3.0.1", "2.3.0-beta", "v2.4.0", "2.-1.0", "9999999.0.0", "latest"] {
+        assert(!is_newer(x, "2.3.0"))
+        assert(!is_newer("2.3.0", x))
+    }
+    assert(!is_newer("2.3.0", "2.3.0"))
+    assert(is_newer("0.0.1", "0.0.0") && numbers(VERSION) is .Some(_))
+}
+
+test "sums are written like GitHub does it" {
+    assert(sum_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+/// What the pretend GitHub answers to a path.
+struct Page { path: str, status: u32 = 200, body: Vec<u8>, to: str = "" }
+struct Server { listener: std.os.Fd, pages: Vec<Page> }
+
+fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, pages: _ } = s
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Answers until somebody asks for "/quit".
+fn serve(move s: Server) needs { std.sys.Net } {
+    let Server { listener, pages } = s
+    let over = false
+    while !over {
+        let line = std.sys.Net.accept(listener) catch { _ => break }
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() catch { _ => "" }).contains("\r\n\r\n") {
+            let n = std.sys.Net.recv_upto(line, mut got, 4096) catch { _ => 0u64 }
+            if n == 0 { break }
+        }
+        let words = std.text.split(got.to_str() catch { _ => "" }, " ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        over = path == "/quit"
+        let head = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let body: Vec<u8> = []
+        for p in pages {
+            if p.path != path { continue }
+            let more = if p.to == "" { "" } else { "Location: ${p.to}\r\n" }
+            head = "HTTP/1.1 ${p.status} Yes\r\n${more}Content-Length: ${p.body.len()}\r\nConnection: close\r\n\r\n"
+            body = p.body.clone()
+        }
+        std.sys.Net.send(line, std.bytes.of_str(head)) catch { _ => () }
+        if body.len() > 0 { std.sys.Net.send(line, body) catch { _ => () } }
+        std.sys.Net.close_quiet(move line)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// GitHub's answer, with more in it than anybody needs.
+fn answer(tag: str, name: str, size: u64, sum: str, url: str) -> Vec<u8> {
+    std.bytes.of_str("{\"url\":\"x\",\"id\":7,\"tag_name\":\"$tag\",\"draft\":false,\"author\":{\"login\":\"x\"},\"assets\":[{\"name\":\"notes.txt\",\"size\":3,\"digest\":null,\"browser_download_url\":\"x\"},{\"id\":1,\"name\":\"$name\",\"size\":$size,\"digest\":$sum,\"browser_download_url\":\"$url\",\"label\":null}],\"body\":\"New: \\\"things\\\"\"}")
+}
+
+test "a new version is found, checked and put in place" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let home = win.folder()
+        assert(win.variable("TIZBAS_FOLDER") != "")
+        win.make_folder(home)
+        // ends well or badly, depending on what it is told
+        let other = "${win.variable("WINDIR")}\\System32\\where.exe"
+        let good = win.read_file(other)?
+        let version = win.version_of(other)
+        assert(is_newer(version, VERSION))
+        let sum = "\"sha256:${sum_of(good)}\""
+        let bent = good.clone()
+        bent[good.len() / 2] ^= 1
+        let cut: Vec<u8> = []
+        for i in 0..good.len() - 1 { cut.push(good[i]) }
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
+        let at = "http://127.0.0.1:$port"
+        let n = good.len()
+        let size = "$at/files/v$version/$FILE"
+        let pages: Vec<Page> = [
+            Page { path: "/good", body: answer("v$version", FILE, n, sum, size) },
+            Page { path: "/moved", body: answer("v$version", FILE, n, sum, "$at/files/moved") },
+            Page { path: "/same", body: answer("v$VERSION", FILE, n, sum, size) },
+            Page { path: "/bent", body: answer("v$version", FILE, n, sum, "$at/files/bent") },
+            Page { path: "/cut", body: answer("v$version", FILE, n, sum, "$at/files/cut") },
+            Page { path: "/long", body: answer("v$version", FILE, n - 1, sum, size) },
+            Page { path: "/huge", body: answer("v$version", FILE, 65 * 1024 * 1024, sum, size) },
+            Page { path: "/no-sum", body: answer("v$version", FILE, n, "null", size) },
+            Page { path: "/elsewhere", body: answer("v$version", FILE, n, sum, "https://example.com/$FILE") },
+            Page { path: "/other-name", body: answer("v$version", "Other.exe", n, sum, size) },
+            Page { path: "/other-version", body: answer("v99.0.0", FILE, n, sum, size) },
+            Page { path: "/nonsense", body: std.bytes.of_str("<html>Please sign in</html>") },
+            Page { path: "/busy", status: 403, body: std.bytes.of_str("{}") },
+            Page { path: "/files/v$version/$FILE", body: good.clone() },
+            Page { path: "/files/moved", status: 302, to: size, body: [] },
+            Page { path: "/files/bent", body: move bent },
+            Page { path: "/files/cut", body: move cut },
+        ]
+        let t = match std.sys.Thread.spawn(move Server { listener: move listener, pages: move pages }, std.sys.Thread.Options {}, { move s => serve(move s) }) {
+            .Ok(t) => t
+            .Err(e) => {
+                e.arg.close()
+                fail win.Fault.new("no thread")
+            }
+        }
+        let said = ""
+        // none of these may leave anything behind that would be installed
+        for page in ["same", "bent", "cut", "long", "huge", "no-sum", "elsewhere", "other-name", "other-version", "nonsense", "busy", "missing"] {
+            win.delete_file("$home\\update.json")
+            look_for_update(Source { latest: "$at/$page", files: "$at/files/" }, VERSION)
+            let f = Latest.load()
+            if f.ready != "" || win.file_exists("$home\\update.exe") { said = "$said $page was taken," }
+            if (f.trouble == "") != (page == "same") { said = "$said $page: ${f.trouble}," }
+            if f.asked == 0 || update_waits(VERSION, true) { said = "$said $page is waiting," }
+        }
+        for page in ["good", "moved", "good"] {
+            look_for_update(Source { latest: "$at/$page", files: "$at/files/" }, VERSION)
+            let f = Latest.load()
+            if f.ready != version || f.trouble != "" || !f.is_whole() { said = "$said $page was not taken: ${f.trouble}," }
+        }
+        let _ = win.fetch("$at/quit", 1) catch { _ => [] }
+        t.join()
+        assert(said == "")
+        // only if the settings or the user say so
+        assert(update_waits(VERSION, true) && !update_waits(VERSION, false))
+        assert(!update_waits(version, true))
+        assert(Latest.load().ready == "" && !win.file_exists("$home\\update.exe"))
+
+        // in a folder of its own, with something else as the version before
+        let place = "$home\\installed"
+        win.make_folder(place)
+        let program = "$place\\Bloody Sonar.exe"
+        let before = std.bytes.of_str("the version before")
+        for (args, works) in [(["/Q", "where"], true), (["/Q", "no-such-program-anywhere"], false)] {
+            win.write_file(program, before)?
+            win.write_file("$home\\update.exe", good)?
+            Latest { ready: version.clone(), sum: sum_of(good) }.save()
+            assert(update_waits(VERSION, true))
+            assert(install(program, args, VERSION, 20000) == works)
+            let f = Latest.load()
+            let now = win.read_file(program)?
+            if works {
+                assert(now == good && win.read_file(old_file(program))? == before)
+                assert(f.before == VERSION && f.trouble == "" && f.bad == "")
+            } else {
+                // the old one is back, and the new one is not tried again
+                assert(now == before && !win.file_exists(old_file(program)))
+                assert(f.bad == version && f.ready == "" && f.before == "" && f.trouble != "")
+                assert(!win.file_exists("$home\\update.exe") && !update_waits(VERSION, true))
+            }
+        }
+        // a file that was changed while it was waiting is not installed
+        win.write_file("$home\\update.exe", before)?
+        Latest { ready: version.clone(), sum: sum_of(good) }.save()
+        assert(!install(program, [], VERSION, 1000))
+        assert(win.read_file(program)? == before && Latest.load().ready == "")
+        for x in [program, old_file(program), "$program.new", "$home\\update.json", "$home\\update.exe"] { win.delete_file(x) }
+        win.delete_folder(place)
+        assert(!win.file_exists(place))
+    } }
+}
+
+test "only safe addresses are used" {
+    provide { std.Unsafe } { provide { win.Win } {
+        for url in ["http://github.com/x", "ftp://127.0.0.1/x", "http://127.0.0.1.example.com/x", "file:///C:/x", ""] {
+            assert((try win.fetch(url, 10)) is .Err(_))
+        }
+        let s = Source.github()
+        assert(std.text.starts_with(s.latest, "https://") && std.text.starts_with(s.files, "https://"))
+    } }
+}

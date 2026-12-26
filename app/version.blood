@@ -1,4 +1,4 @@
 namespace app
 
 /// The same number as in `package.blood`.
-pub const VERSION: str = "2.2.5"
+pub const VERSION: str = "2.3.0"

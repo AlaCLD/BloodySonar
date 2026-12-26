@@ -364,6 +364,8 @@ pub struct Settings {
     pub start_with_windows: bool = false
     pub latency: u8 = 1
     pub keep_awake: bool = false
+    /// New versions are downloaded and installed at the next start.
+    pub updates: bool = true
     /// Outputs the user has listened to, latest first. The first one that is plugged in plays.
     pub order: Vec<str> = []
     /// Device profiles, by device id.

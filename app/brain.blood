@@ -11,6 +11,9 @@ pub enum Command {
     Eyes(Eyes)
     /// Our own devices are being added or removed.
     Own(audio.Job)
+    LookForUpdate
+    /// Install the version that is waiting, now. What follows is a `Quit`.
+    InstallUpdate
     Quit
 }
 
@@ -21,6 +24,8 @@ pub struct Mail {
     news: Vec<News> = []
     /// Everything has been put back.
     done: bool = false
+    /// The program is to start again after it has ended.
+    again: bool = false
 }
 
 /// The connection between the window and everything that makes sound.
@@ -81,6 +86,9 @@ pub fn Brain.set_done(b: Brain) needs { win.Win } {
     b.mail.with_mutex({ mut m => m.done = true })
     let _ = win.Win.event_set(b.told)
 }
+
+/// Whether to start again at the very end.
+pub fn Brain.starts_again(b: Brain) -> bool { b.mail.with_mutex({ mut m => m.again }) }
 
 /// Adds or removes our own devices. Windows asks the user for permission first, in front of `window`.
 /// How it went is in the news. This takes as long as the user does, so it needs a thread of its own.
@@ -222,6 +230,8 @@ pub fn Brain.think(b: Brain, settings: Settings, helpers: bool) needs { World, w
     let (looked, listed) = (0u64, 0u64)
     let before = Status {}
     let tally: Option<Tally> = .None
+    let updater = Updater.new()
+    let updates = settings.updates
     let quit = false
     while !quit {
         let pause: u32 = if a.hurries(win.now() / 1000000) { 25 } else if a.is_on() || eyes.window { 250 } else { 1500 }
@@ -235,12 +245,16 @@ pub fn Brain.think(b: Brain, settings: Settings, helpers: bool) needs { World, w
             sounds: first == 5 || rang(b.bell.sounds)
         }
         let t = win.now()
+        let look_now = false
         // some programs never announce themselves, and drivers can forget to
         if t - looked > if eyes.window { 1000000000 } else { 3000000000 } { look.apps = true }
         if t - listed > 15000000000 { look.devices = true }
         for c in b.take_commands() {
             match c {
-                .Settings(s) => a.set_settings(s)
+                .Settings(s) => {
+                    updates = s.updates
+                    a.set_settings(s)
+                }
                 .Power(want) => {
                     if want && !a.is_on() && helpers {
                         if guard is .None { guard = Guard.start() }
@@ -261,6 +275,11 @@ pub fn Brain.think(b: Brain, settings: Settings, helpers: bool) needs { World, w
                     look.devices = true
                     a.set_job(job)
                 }
+                .LookForUpdate => { look_now = true }
+                .InstallUpdate => {
+                    updater.agree()
+                    b.mail.with_mutex({ mut m => m.again = true })
+                }
                 .Quit => { quit = true }
             }
         }
@@ -280,6 +299,8 @@ pub fn Brain.think(b: Brain, settings: Settings, helpers: bool) needs { World, w
             guard = .None
             let _ = clean_up_at_sign_in(false)
         }
+        if helpers && !quit { updater.tick(updates, look_now) }
+        a.status.updates = updater.state.clone()
         write_down(before, a.status)
         let outlet = a.status.meter(a.status.output)
         if a.is_on() {
@@ -297,5 +318,6 @@ pub fn Brain.think(b: Brain, settings: Settings, helpers: bool) needs { World, w
             b.pretend(before, news)
         }
     }
+    updater.close()
     b.set_done()
 }

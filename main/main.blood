@@ -16,6 +16,8 @@ pub fn main() -> u8 {
             let code = audio.work_on_own(second)
             win.no_crash()
             win.Win.exit(code)
+        } else if first == "--update" {
+            app.look_for_update(app.Source.github(), app.VERSION)
         } else if first == "--guard" || first == "--recover" {
             if first == "--guard" { app.wait_for((std.text.parse_u64(second) catch { _ => 0u64 }).to_u32()) }
             // another one may have been started already, and then it is up to that one
@@ -46,11 +48,21 @@ pub fn main() -> u8 {
         } else {
             let tray = args.contains("--tray")
             let quiet = args.contains("--quiet")
-            if wait_for_turn(tray) is .Some(only) {
+            let turn = wait_for_turn(tray)
+            if turn is .Some(o) && !quiet && app.update_waits(app.VERSION, app.Settings.load("${win.folder()}\\settings.json").updates) {
+                o.close()
+                if app.install(win.own_path(), args, app.VERSION, 30000) {
+                    win.no_crash()
+                    return 0
+                }
+                turn = wait_for_turn(tray)
+            }
+            if turn is .Some(only) {
                 win.note("BloodySonar ${app.VERSION} starts, $args")
                 stay_awake()
                 let com = win.com_begin()
                 let trouble = ""
+                let again = false
                 match try app.Brain.new() {
                     .Ok(brain) => match try app.Real.new(brain.hub, brain.bell()) {
                         .Ok(x) => {
@@ -64,6 +76,7 @@ pub fn main() -> u8 {
                                 .Ok(t) => {
                                     provide { app.World.Live(real, brain.hub) } { brain.think(settings, !quiet) }
                                     trouble = t.join()
+                                    again = brain.starts_again()
                                 }
                                 .Err(e) => {
                                     e.arg.brain.close()
@@ -87,6 +100,7 @@ pub fn main() -> u8 {
                 if com { win.Win.com_end() }
                 win.note("ends")
                 only.close()
+                if again { app.start_again() }
             }
         }
         win.no_crash()

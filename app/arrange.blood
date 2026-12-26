@@ -72,6 +72,7 @@ pub struct Status {
     pub meters: Vec<str> = []
     /// Our own devices are being added or removed.
     pub job: Option<audio.Job> = .None
+    pub updates: Updates = Updates {}
 }
 
 /// How well a device works as a silent one right now, as for `Device.sink_fit`.

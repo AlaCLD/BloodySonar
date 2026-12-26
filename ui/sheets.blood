@@ -325,10 +325,12 @@ fn bring_from_sonar(mut m: app.Model) needs { win.Win } {
     if n == 0 { m.say(l.t("Nothing new in Sonar. All of its presets are here already.")) } else { m.say_undo(l.tf("{} presets brought over. You find them in the preset lists.", ["$n"]), shelf) }
 }
 
+/// A name for a preset that comes from elsewhere, which none of one's own and none of the built-in ones has.
 fn free_name(name: str, taken: [str]) -> str {
-    let (out, n) = (name.clone(), 2u64)
+    let first = app.own_name(name)
+    let (out, n) = (first.clone(), 2u64)
     while taken.any({ t => t == out }) {
-        out = "$name $n"
+        out = "$first $n"
         n += 1
     }
     out

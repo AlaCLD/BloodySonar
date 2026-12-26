@@ -31,7 +31,16 @@ It is made for 64-bit Windows 11. A recent Windows 10 should do as well, but has
 
 It was called Tizbas until version 2.0, and began as a program in Rust. The folder with the settings still has that name, so both use the same ones, and only one of them runs at a time. Coming from Tizbas, quit it from the icon in the notification area, start BloodySonar, and delete `Tizbas.exe`. If it was started together with Windows, BloodySonar takes that over.
 
-It is new and has run on very few PCs. If something is wrong on yours, an issue with the log is a great help. It never connects to the internet.
+It is new and has run on very few PCs. If something is wrong on yours, an issue with the log is a great help.
+
+### Updates
+
+Since version 2.3, BloodySonar keeps itself up to date. Once a day it asks GitHub for the latest release of this project. If there is a newer one, it downloads it, and puts it in place the next time BloodySonar starts, never while you are listening. *Restart now* in the settings does it at once, and the sound pauses for a moment. If the new version doesn't start, the old one comes back by itself and stays.
+
+- That is all it ever uses the internet for. Nothing about you or your PC is sent, apart from the internet address that every website sees.
+- A download is only used if it comes from this project's releases, has the SHA-256 checksum that GitHub names for it, and says it is the version it should be.
+- *Update by itself* in the settings turns it off. *Look now* works either way.
+- `BloodySonar.exe` has to be in a folder you can write to without administrator rights. Versions before 2.3 have to be replaced by hand once.
 
 ## How it works
 
@@ -101,6 +110,7 @@ Everything is in `%APPDATA%\Tizbas`:
 | --- | --- |
 | `settings.json` | All settings, with the version before in `settings.backup.json` |
 | `state.json` | What has to be put back |
+| `update.json` | When it last looked for a new version, and what came of it. A downloaded one waits next to it as `update.exe` |
 | `log.txt` | What was switched in Windows, and what Windows said to it. The part before that is in `log.old.txt`. Neither leaves the PC |
 | `crash.txt` | Only there if the program has crashed |
 
@@ -129,11 +139,11 @@ Run `build.bat`. It needs [Blood](https://github.com/anomalyco/blood) 0.0.23 and
 | `ui` | The interface (Direct2D), drawn from scratch |
 | `main` | Puts it all together |
 
-Three threads share the work besides those for the sound. One only takes in what Windows has to say to the window, one draws and does what the user wants, and the main thread does the switching in Windows.
+Three threads share the work besides those for the sound. One only takes in what Windows has to say to the window, one draws and does what the user wants, and the main thread does the switching in Windows. Looking for a new version is left to another short-lived `BloodySonar.exe`, so nothing that waits for the internet runs next to the sound.
 
 ### Checks
 
-`blood test --release --timeout=120` covers the sound processing against reference values, the switching logic including a crash after every single change it makes to Windows, the interface with a pretend user and with random input, and the real window together with the brain on a make-believe PC, without showing it. The tests in `tests/engine_live_tests.blood` use a real output nobody plays on and a real microphone, and can't be heard.
+`blood test --release --timeout=120` covers the sound processing against reference values, the switching logic including a crash after every single change it makes to Windows, the interface with a pretend user and with random input, the real window together with the brain on a make-believe PC, without showing it, and updates from a pretend GitHub with damaged downloads and a version that does not start. The tests in `tests/engine_live_tests.blood` use a real output nobody plays on and a real microphone, and can't be heard.
 
 | Variable | |
 | --- | --- |
