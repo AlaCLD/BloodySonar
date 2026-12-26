@@ -13,3 +13,24 @@ test "the newest sound can be looked at from the first moment on" {
     r.tail(mut out)
     assert(out[0] == 36.0 && out[63] == 99.0)
 }
+
+test "sound that is too big for the room goes less far back" {
+    // room for 0.7 seconds of stereo at 48 kHz
+    let r = Ring.with_room(65536)
+    assert(r.fits(48000.0, 2) && r.fits(44100.0, 1) && !r.fits(48000.0, 8) && !r.fits(192000.0, 2))
+    for (rate, chans, frames) in [(48000.0f64, 2u64, 32768u64), (48000.0f64, 8u64, 8192u64), (192000.0f64, 2u64, 32768u64), (192000.0f64, 8u64, 8192u64), (48000.0f64, 6u64, 8192u64)] {
+        r.reset(rate, chans)
+        assert(r.shape() == Shape { rate, chans, frames })
+        // twice around, in packets that don't divide it
+        let n: u64 = 0
+        while n < frames * 2 {
+            let x: Vec<f32> = []
+            for i in 0u64..480 { for c in 0..chans { x.push(((n + i) * 8 + c).to_f32() * 1e-7) } }
+            let _ = r.push(x, 1000 + n)
+            n += 480
+        }
+        for back in [1u64, 480u64, frames / 2, frames] {
+            for c in 0..chans { assert(r.get(n - back, c) == ((n - back) * 8 + c).to_f32() * 1e-7) }
+        }
+    }
+}

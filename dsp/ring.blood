@@ -51,17 +51,13 @@ priv fn frames_for(rate: f64) -> u64 {
 
 /// The rate has to be a whole number.
 pub fn Ring.new(rate: f64, chans: u64) -> Ring {
-    let r = with_room(frames_for(rate) * chans)
+    let r = Ring.with_room(frames_for(rate) * chans)
     r.reset(rate, chans)
     r
 }
 
-/// Has room for whatever a device may deliver. Memory is only used up as far as something is written.
-pub fn Ring.largest() -> Ring { with_room(frames_for(MAX_RATE) * MAX_CH) }
-
-const MAX_RATE: f64 = 192000.0
-
-priv fn with_room(samples: u64) -> Ring {
+/// Empty, and nothing can go in before `reset`. All of it is in memory from the start.
+pub fn Ring.with_room(samples: u64) -> Ring {
     Ring {
         data: Vec.zeroed_atomic_u32(samples)
         shape: std.sync.Atomic.new(0)
@@ -79,9 +75,15 @@ priv fn with_room(samples: u64) -> Ring {
     }
 }
 
-/// Empties it and prepares it for another kind of sound. Only while nobody else uses it.
+/// Whether this kind of sound has all the time it should have in here.
+pub fn Ring.fits(r: Ring, rate: f64, chans: u64) -> bool { frames_for(rate) * chans <= r.data.len() }
+
+/// Empties it and prepares it for another kind of sound. Only while nobody else uses it. If there is too
+/// little room, it goes less far back.
 pub fn Ring.reset(r: Ring, rate: f64, chans: u64) {
-    r.shape.store((rate.to_u64() << 32) | (chans << 24) | frames_for(rate), .Release)
+    let frames = frames_for(rate)
+    while frames * chans > r.data.len() { frames = frames / 2 }
+    r.shape.store((rate.to_u64() << 32) | (chans << 24) | frames, .Release)
     r.written.store(0, .Relaxed)
     r.awake_at.store(0, .Relaxed)
     r.heard.store(0, .Relaxed)

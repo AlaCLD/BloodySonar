@@ -223,7 +223,8 @@ fn Engine.tend_source(mut e: Engine, hub: std.sync.Shared<Hub>, i: u64, t: u64) 
 }
 
 fn Engine.start_source(mut e: Engine, hub: std.sync.Shared<Hub>, id: str, i: u64) -> Source needs { win.Win, std.sys.Threads } fails { win.Fault } {
-    let ring = ring_for(hub, 48000.0, 2)?
+    // only the thread finds out what the device delivers, so this has to do for 7.1 as well
+    let ring = ring_for(hub, 48000.0, 8)?
     errdefer hub.with { h => h.drop_ring(ring) }
     let post = e.crew.start(hub, ring, .Listen(id.clone(), i))?
     hub.with { h => Source { id: id.clone(), post, ring, format: Format { rate: h.posts[post].rate.get(), chans: h.posts[post].chans.get().to_u64() }, mask: h.posts[post].mask.get() } }

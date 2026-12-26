@@ -4,8 +4,12 @@ namespace audio
 
 /// The channels of the mixer.
 pub const CHANNELS: u64 = 4
-/// Buffers for sound on its way from one thread to another.
+/// Buffers for sound on its way from one thread to another. Most hold 0.7 seconds of stereo at 48 kHz,
+/// which is what nearly everything plays: 256 KB each. The others hold the same in 7.1, or at 192 kHz.
 const RINGS: u64 = 28
+const SMALL_RINGS: u64 = 18
+const SMALL_ROOM: u64 = 65536
+const LARGE_ROOM: u64 = 262144
 /// Real outputs we remember the profile and the meters of.
 const OUTLETS: u64 = 16
 /// Threads that can run at the same time.
@@ -212,7 +216,7 @@ pub fn Hub.new() -> Hub needs { win.Win } fails { win.Fault } {
     let rings: Vec<dsp.Ring> = []
     let users: Vec<Count> = []
     for _ in 0..RINGS {
-        rings.push(dsp.Ring.largest())
+        rings.push(dsp.Ring.with_room(if rings.len() < SMALL_RINGS { SMALL_ROOM } else { LARGE_ROOM }))
         users.push(Count.new())
     }
     let posts: Vec<Post> = []
@@ -259,6 +263,14 @@ fn Hub.give_back(h: Hub, move p: Parcel) { let _ = h.back.try_send(move p) }
 
 /// A buffer nobody uses, prepared for this kind of sound. The one who asked counts as its first user.
 fn Hub.take_ring(h: Hub, rate: f64, chans: u64) -> Option<u64> {
+    // the small ones come first
+    for i in 0..RINGS {
+        if h.rings[i].fits(rate, chans) && h.users[i].claim() {
+            h.rings[i].reset(rate, chans)
+            return .Some(i)
+        }
+    }
+    // better one that goes less far back than no sound
     for i in 0..RINGS {
         if h.users[i].claim() {
             h.rings[i].reset(rate, chans)

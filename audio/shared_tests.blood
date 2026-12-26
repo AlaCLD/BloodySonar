@@ -34,3 +34,25 @@ test "settings arrive the way they were sent" {
     seen = 0
     assert(b.news(mut seen, mut w) && read_mic(w) == mic)
 }
+
+test "every sound gets a buffer that suits it" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hub.new()?
+        // stereo takes the small ones, and 7.1 the large ones
+        let a = h.take_ring(48000.0, 2) ?? 99
+        let b = h.take_ring(48000.0, 8) ?? 99
+        let c = h.take_ring(192000.0, 2) ?? 99
+        assert(a < SMALL_RINGS && b >= SMALL_RINGS && c > b && c < RINGS)
+        assert(h.rings[a].shape().frames == 32768 && h.rings[b].shape().frames == 32768 && h.rings[c].shape().frames == 131072)
+        // when the large ones are gone, there is still sound, and nobody gets one that is in use
+        let got: Vec<u64> = [a, b, c]
+        while h.take_ring(48000.0, 8) is .Some(i) {
+            assert(!got.view_of().any({ x => x == i }))
+            got.push(i)
+        }
+        assert(h.rings[got[got.len() - 1]].shape().frames == 8192)
+        h.drop_ring(b)
+        assert(h.take_ring(48000.0, 8) == .Some(b) && h.take_ring(48000.0, 2) is .None)
+        h.close()
+    } }
+}
