@@ -1,6 +1,6 @@
 Package {
     name: "bloodysonar"
-    version: "2.2.4"
+    version: "2.2.5"
     entry: "bloodysonar.main"
     batches: [
         Batch { name: "win", include: ["win/*.blood"], exclude: ["*_tests.blood"] }

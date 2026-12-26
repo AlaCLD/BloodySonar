@@ -79,3 +79,40 @@ test "footsteps sound the same on every device" {
         assert((l - low).abs() < 1.5 && (h - high).abs() < 1.5)
     }
 }
+
+/// How far a step comes back up after it has faded, in dB, while it can still be heard.
+priv fn comes_back(step: [f32]) -> f32 {
+    let part: u64 = 240
+    let levels: Vec<f32> = []
+    let top: f32 = -200.0
+    for i in 0..step.len() / part {
+        let sum: f32 = 0.0
+        for n in i * part..(i + 1) * part { sum += step[n] * step[n] }
+        let db = 10.0 * (sum + 1e-12).log10()
+        levels.push(db)
+        top = top.max(db)
+    }
+    let low: f32 = 200.0
+    let back: f32 = 0.0
+    let landed = false
+    for db in levels {
+        if db > top - 6.0 { landed = true }
+        if !landed { continue }
+        low = low.min(db)
+        if db > top - 25.0 { back = back.max(db - low) }
+    }
+    back
+}
+
+test "a footstep is one sound and not its own echo" {
+    let rng = Rng.new(0x57E95001)
+    let worst: f32 = 0.0
+    let sum: f32 = 0.0
+    for i in 0u64..24 {
+        let back = comes_back(one_step(mut rng, 48000.0, RUNNING, if i % 2 == 0 { -1.0 } else { 1.0 }))
+        worst = worst.max(back)
+        sum += back
+    }
+    assert(sum / 24.0 < 4.0)
+    assert(worst < 9.0)
+}
