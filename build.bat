@@ -3,6 +3,10 @@ rem Builds BloodySonar.exe into this folder. Needs Blood (https://github.com/ano
 setlocal
 cd /d "%~dp0"
 if not exist build mkdir build
+
+rem Puts the C runtime of Microsoft into the program, so that it runs on a PC without the Visual C++ Redistributable.
+set "CCC_OVERRIDE_OPTIONS=# s/-lmsvcrt/-llibcmt/ s/-lucrt/-llibucrt/ s/-lvcruntime/-llibvcruntime/"
+
 blood build --release -o build\compiled.exe
 if errorlevel 1 goto failed
 
