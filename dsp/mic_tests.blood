@@ -1,0 +1,309 @@
+namespace dsp
+
+priv fn weights() -> Vec<f32> needs { std.sys.Fs } {
+    let file: Vec<u8> = std.sys.Fs.read("assets/dfn3.bin") catch { _ => [] }
+    let w = dfn_weights(file)
+    assert(w.len() == WEIGHTS)
+    w
+}
+
+/// Real recordings of what the original network answers.
+priv struct Reference { n: u64, bytes: Vec<u8> }
+
+priv fn reference() -> Reference needs { std.sys.Fs } {
+    let bytes: Vec<u8> = std.sys.Fs.read("tests/dfn3_reference.bin") catch { _ => [] }
+    assert(bytes.len() > 4)
+    let n = bytes[0].to_u64() | (bytes[1].to_u64() << 8)
+    Reference { n, bytes: move bytes }
+}
+
+priv fn long_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+priv fn sound_of(r: Reference) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..r.n * HOP {
+        let v = r.bytes[4 + 2 * i].to_u32() | (r.bytes[5 + 2 * i].to_u32() << 8)
+        out.push((if v > 32767 { v.to_f32() - 65536.0 } else { v.to_f32() }) / 32767.0)
+    }
+    out
+}
+priv fn float_of(r: Reference, i: u64) -> f32 { std.f32.from_bits(long_at(r.bytes, 4 + 2 * r.n * HOP + 4 * i)) }
+
+test "matches the original network" {
+    provide { std.sys.Host } {
+        let r = reference()
+        let d = DeepFilter.new(weights())
+        let sound = sound_of(r)
+        let x = zeros(HOP)
+        let snr: f32 = 0.0
+        let mask: f32 = 0.0
+        let err: f32 = 0.0
+        let all: f32 = 0.0
+        for t in 0..r.n {
+            for i in 0..HOP { x[i] = sound[t * HOP + i] }
+            snr = snr.max((d.process(mut x, 0.0) - float_of(r, t)).abs())
+            for b in 0..BANDS { mask = mask.max((d.net.mask[b] - float_of(r, r.n + t * BANDS + b)).abs()) }
+            for i in 0..HOP {
+                let want = float_of(r, r.n * (1 + BANDS) + t * HOP + i)
+                err += (x[i] - want) * (x[i] - want)
+                all += want * want
+            }
+        }
+        assert(snr < 0.05)
+        assert(mask < 0.004)
+        assert(10.0 * (err / all).log10() < -50.0)
+    }
+}
+
+test "quick exp is accurate" {
+    for i in 0u64..16000 {
+        let x = (i.to_f32() - 8000.0) * 0.01
+        assert((quick_exp(x).to_f64() / x.to_f64().exp() - 1.0).abs() < 4e-7)
+        assert((quick_tanh(x).to_f64() - x.to_f64().tanh()).abs() < 3e-7)
+    }
+}
+
+test "keeping everything only delays" {
+    provide { std.sys.Host } {
+        let sound = sound_of(reference())
+        let d = DeepFilter.new(weights())
+        let x = zeros(HOP)
+        for t in 0..sound.len() / HOP {
+            for i in 0..HOP { x[i] = sound[t * HOP + i] }
+            let _ = d.process(mut x, 1.0)
+            for i in 0..HOP {
+                let at = t * HOP + i
+                if at >= DFN_DELAY { assert((x[i] - sound[at - DFN_DELAY]).abs() < 2e-6) }
+            }
+        }
+    }
+}
+
+test "silence stays silent" {
+    provide { std.sys.Host } {
+        let d = DeepFilter.new(weights())
+        for n in 0u64..50 {
+            let x = zeros(HOP)
+            let snr = d.process(mut x, 0.3)
+            assert(n < 7 || snr == -15.0)
+            assert(peak_of(x) < 1e-6)
+        }
+    }
+}
+
+priv fn hiss(n: u64, amp: f32) -> Vec<f32> {
+    let r = Rng.new(99)
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(r.next() * 0.5 * amp) }
+    v
+}
+
+/// Runs the sound through in pieces.
+priv fn denoised(mut d: Denoiser, x: [f32], size: u64 -> u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    let turns: u64 = 0
+    while out.len() < x.len() {
+        let part: Vec<f32> = []
+        for i in 0..std.num.min(size(turns), x.len() - out.len()) { part.push(x[out.len() + i]) }
+        d.process(mut part)
+        for v in part { out.push(v) }
+        turns += 1
+    }
+    out
+}
+
+priv fn denoiser(amount: f32) -> Denoiser needs { std.sys.Fs } {
+    let d = Denoiser.new(weights())
+    d.set(true, amount)
+    d
+}
+
+test "hiss disappears" {
+    provide { std.sys.Host } {
+        let x = hiss(48000 * 4, 0.05)
+        for (amount, least, most) in [(1.0f32, 25.0f32, 200.0f32), (0.5, 17.0, 21.0), (0.25, 8.0, 11.0)] {
+            let d = denoiser(amount)
+            let y = denoised(mut d, x) { _ => 480 }
+            let gone = rms_db(x.view_of()[96000..]) - rms_db(y.view_of()[96000..])
+            assert(gone > least && gone < most)
+        }
+    }
+}
+
+test "switched off it does nothing at all" {
+    provide { std.sys.Host } {
+        let d = denoiser(0.0)
+        let x = hiss(48000, 0.3)
+        let y = denoised(mut d, x) { _ => 441 }
+        for i in 0..x.len() { assert(x[i] == y[i]) }
+    }
+}
+
+test "works with any piece size" {
+    provide { std.sys.Host } {
+        let x = hiss(96000, 0.05)
+        let whole = denoiser(1.0)
+        let want = denoised(mut whole, x) { _ => 480 }
+        for size in [128u64, 441, 1000] {
+            let d = denoiser(1.0)
+            let y = denoised(mut d, x) { _ => size }
+            // the same sound, one step later
+            for i in 60000u64..90000 { assert((y[i + HOP] - want[i]).abs() < 1e-4) }
+        }
+    }
+}
+
+test "pieces may turn odd later" {
+    provide { std.sys.Host } {
+        let x = hiss(48000 * 3, 0.05)
+        let whole = denoiser(1.0)
+        let want = denoised(mut whole, x) { _ => 480 }
+        let d = denoiser(1.0)
+        let odd: [u64; 7] = [479, 441, 512, 480, 3, 900, 448]
+        let y = denoised(mut d, x) { n => if n < 100 { 480 } else { odd[n % 7] } }
+        // one step of silence where it turned, and from there on whole again
+        for i in 0u64..47000 { assert((y[i] - want[i]).abs() < 1e-4) }
+        for i in 48000u64..140000 { assert((y[i + HOP] - want[i]).abs() < 1e-4) }
+    }
+}
+
+test "switching does not click" {
+    provide { std.sys.Host } {
+        let x: Vec<f32> = []
+        for i in 0u64..48000 * 3 { x.push(tone(i, 220.0, 48000.0).to_f32() * 0.3) }
+        let d = Denoiser.new(weights())
+        let y: Vec<f32> = []
+        for n in 0u64..300 {
+            d.set(n >= 100 && n < 200, 0.5)
+            let part = x.slice(n * 480, n * 480 + 480)
+            d.process(mut part)
+            for v in part { y.push(v) }
+        }
+        let before: f32 = 0.0
+        let after: f32 = 0.0
+        for i in 1..x.len() {
+            before = before.max((x[i] - x[i - 1]).abs())
+            after = after.max((y[i] - y[i - 1]).abs())
+        }
+        assert(after < before * 1.6)
+        for i in 48000u64 * 2 + 9600..x.len() { assert(x[i] == y[i]) }
+    }
+}
+
+/// Something voice-shaped: a buzzing source through moving formants, with peaks at 0.3.
+priv fn talk(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let phase: f32 = 0.0
+    let z: [[f32; 2]; 3] = [[0.0; 2]; 3]
+    let r: f32 = 1.0 - 90.0 * 3.1415927 / 48000.0
+    for i in 0..n {
+        let t = i.to_f32() / 48000.0
+        phase = (phase + (120.0 + 25.0 * (t * 2.1).sin()) / 48000.0) % 1.0
+        let src = (1.0 - 2.0 * phase) * 0.2
+        let formants: [f32; 3] = [500.0 + 250.0 * (t * 5.0).sin(), 1500.0 + 500.0 * (t * 3.7).cos(), 2500.0]
+        let s: f32 = 0.0
+        for k in 0u64..3 {
+            let y = src * 0.06 + 2.0 * r * (TAU32 * formants[k] / 48000.0).cos() * z[k][0] - r * r * z[k][1]
+            z[k][1] = z[k][0]
+            z[k][0] = y
+            s += y / (1.0 + k.to_f32())
+        }
+        out.push(s * ((t * 3.5 * TAU32).sin() * 0.7 + 0.5).clamp(0.0, 1.0))
+    }
+    let k = 0.3 / peak_of(out)
+    for i in 0..n { out[i] *= k }
+    out
+}
+
+/// How far the difference between two sounds lies below the first one, which comes `lag` samples later in
+/// the second.
+priv fn closeness(pure: [f32], y: [f32], lag: u64, k: f32) -> f32 {
+    let e: Vec<f32> = []
+    for i in 96000..pure.len() - 2000 { e.push(y[i + lag] * k - pure[i]) }
+    rms_db(pure[96000..pure.len() - 2000]) - rms_db(e)
+}
+
+/// A microphone that is turned down has to sound like a loud one, only quieter.
+test "quiet voices are not cut up" {
+    provide { std.sys.Host } {
+        let n: u64 = 48000 * 5
+        let pure = talk(n)
+        let noise = hiss(n, 0.004)
+        let want: f32 = 0.0
+        for quieter in [0.0f32, 20.0, 35.0, 45.0] {
+            let x: Vec<f32> = []
+            for i in 0..n { x.push((pure[i] + noise[i]) * db_to_lin(-quieter)) }
+            let d = denoiser(1.0)
+            let got = closeness(pure, denoised(mut d, x) { _ => 480 }, DFN_DELAY, db_to_lin(quieter))
+            if quieter == 0.0 { want = got }
+            assert(got > 27.0 && got > want - 3.0)
+        }
+    }
+}
+
+test "voice-like sound survives" {
+    provide { std.sys.Host } {
+        let n: u64 = 48000 * 5
+        let pure = talk(n)
+        let noise = hiss(n, 0.12)
+        let x: Vec<f32> = []
+        for i in 0..n { x.push(pure[i] + noise[i]) }
+        let d = denoiser(1.0)
+        let y = denoised(mut d, x) { _ => 480 }
+        assert(closeness(pure, y, DFN_DELAY, 1.0) > closeness(pure, x, 0, 1.0) + 6.0)
+    }
+}
+
+const PLAIN: MicParams = MicParams { rumble: false, clean_on: false }
+
+priv fn through_mic(p: MicParams, x: [f32]) -> (Vec<f32>, MicLevels) needs { std.sys.Fs } {
+    let m = MicStrip.new(weights())
+    let taps = Taps.new(48000.0)
+    m.set(p)
+    let out: Vec<f32> = []
+    for n in 0..x.len() / 480 {
+        let part: Vec<f32> = []
+        for i in 0u64..480 { part.push(x[n * 480 + i]) }
+        m.process(mut part, taps, false, 1)
+        for v in part { out.push(v) }
+    }
+    (out, m.levels)
+}
+
+priv fn tones(hz: f64, amp: f32, n: u64) -> Vec<f32> {
+    let x: Vec<f32> = []
+    for i in 0..n { x.push(tone(i, hz, 48000.0).to_f32() * amp) }
+    x
+}
+
+test "the mic's preamp does what it says" {
+    provide { std.sys.Host } {
+        let x = tones(1000.0, 0.01, 48000)
+        for db in [-30.0f32, -12.0, 0.0, 12.0, 30.0] {
+            let (y, _) = through_mic(MicParams { eq: EqParams { preamp: db }, ..PLAIN }, x)
+            assert((rms_db(y.view_of()[9600..]) - rms_db(x.view_of()[9600..]) - db).abs() < 0.02)
+        }
+    }
+}
+
+test "shouting never clips" {
+    provide { std.sys.Host } {
+        let (y, l) = through_mic(MicParams { eq: EqParams { preamp: 30.0 }, comp_on: true, ..PLAIN }, tones(300.0, 0.9, 48000))
+        assert(peak_of(y) <= 0.8914)
+        assert(l.limited > 5.0)
+    }
+}
+
+test "everything at once keeps running" {
+    provide { std.sys.Host } {
+        let eq = EqParams { preamp: 6.0, tone: [2.0, 3.0, 1.0], count: 2 }
+        eq.bands[0] = Band.new(.Peak, 3000.0, 4.0, 1.0)
+        eq.bands[1] = Band.new(.LowShelf, 150.0, -3.0, 0.7)
+        let x = tones(200.0, 0.1, 96000)
+        for i in 30000u64..60000 { x[i] = 0.0 }
+        let (y, l) = through_mic(MicParams { eq, gate_on: true, comp_on: true }, x)
+        for v in y { assert(v.is_finite() && v.abs() < 0.9) }
+        assert(l.voice >= -15.0)
+    }
+}

@@ -1,0 +1,404 @@
+/// Opening Windows audio streams.
+namespace audio
+
+@derive(Copy, std.Eq)
+pub struct Format { pub rate: u32 = 48000, pub chans: u64 = 2 }
+
+const IID_CLIENT: win.Guid = win.guid(0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB178C2F568A703B2)
+const IID_CLIENT3: win.Guid = win.guid(0x7ED4EE07, 0x8E67, 0x4CD4, 0x8C1A2B7A5987AD42)
+const IID_RENDER: win.Guid = win.guid(0xF294ACFC, 0x3146, 0x4483, 0xA7BFADDCA7C260E2)
+const IID_CAPTURE: win.Guid = win.guid(0xC8ADBD64, 0xE71E, 0x48A0, 0xA4DE185C395CD317)
+const IID_CONTROL: win.Guid = win.guid(0xF4B1A599, 0x7266, 0x4319, 0xA8CAE70ACB11E8CD)
+const IID_CONTROL2: win.Guid = win.guid(0xBFB7FF88, 0x7239, 0x4FC9, 0x8FA207C950BE9C6D)
+/// Our own entry in Windows' volume mixer.
+const SESSION: win.Guid = win.guid(0x7A1B5BA5, 0x71EB, 0x4A5E, 0x9D6E1F0C2F3A9B51)
+
+const ALL: u32 = 23
+const EXTENSIBLE: u32 = 0xFFFE
+
+const LOOPBACK: u32 = 0x00020000
+const BY_EVENT: u32 = 0x00040000
+/// Lets Windows convert if a device mixes in something other than what we ask for.
+const CONVERT: u32 = 0x88000000
+/// Keeps a stream out of recordings that pick up programs instead of a device, which is what sharing a
+/// screen with sound does. Those leave out the program that shares, so that nobody hears themselves. But
+/// what we play has the voices of the call in it, and everything else a second time. Recording the
+/// device still works. Windows' headers don't mention the flag (measured on Windows 11 build 26300).
+const HIDDEN: u32 = 0x01000000
+
+/// A format as Windows wants it. `mask` says which speakers the channels are, `float` whether the samples
+/// are numbers from -1 to 1.
+pub fn wave_format(rate: u32, chans: u64, bits: u64, mask: u32, float: bool) -> [u8; 40] {
+    let b: [u8; 40] = [0; 40]
+    let frame = chans * bits / 8
+    win.put16(mut b, 0, 0xFFFE)
+    win.put16(mut b, 2, chans.to_u16())
+    win.put32(mut b, 4, rate)
+    win.put32(mut b, 8, rate * frame.to_u32())
+    win.put16(mut b, 12, frame.to_u16())
+    win.put16(mut b, 14, bits.to_u16())
+    win.put16(mut b, 16, 22)
+    win.put16(mut b, 18, bits.to_u16())
+    win.put32(mut b, 20, mask)
+    // {00000003-0000-0010-8000-00aa00389b71}, and 1 for whole numbers
+    win.put32(mut b, 24, if float { 3 } else { 1 })
+    win.put32(mut b, 28, 0x00100000)
+    win.put32(mut b, 32, 0xAA000080)
+    win.put32(mut b, 36, 0x719B3800)
+    b
+}
+
+priv fn float_format(f: Format, mask: u32) -> [u8; 40] { wave_format(f.rate, f.chans, 32, mask, true) }
+
+/// Reads a format Windows allocated for us and frees it: the format, and which speakers its channels are.
+priv fn take_format(p: u64) -> (Format, u32) needs { win.Win } {
+    let b: [u8; 40] = [0; 40]
+    let _ = win.Win.get_bytes(mut b, p, 18)
+    let wide = win.get16(b, 0).to_u32() == EXTENSIBLE
+    if wide { let _ = win.Win.get_bytes(mut b, p, 40) }
+    win.Win.com_free(p)
+    (Format { rate: win.get32(b, 4), chans: win.get16(b, 2).to_u64() }, if wide { win.get32(b, 20) } else { 0 })
+}
+
+/// The format a device mixes in.
+priv fn mix_format(client: u64) -> (Format, u32) needs { win.Win } fails { win.Fault } {
+    let p: u64 = 0
+    win.sure(win.Win.m_o64(win.slot(client, 8), client, mut p))?
+    take_format(p)
+}
+
+priv fn service_of(client: u64, id: win.Guid) -> u64 needs { win.Win } fails { win.Fault } {
+    let out: u64 = 0
+    win.sure(win.Win.m_ask(win.slot(client, 14), client, id, mut out))?
+    out
+}
+
+pub struct Player {
+    client: u64
+    render: u64
+    pub format: Format
+    /// Frames the device takes at a time, and how many fit in the buffer.
+    pub period: u32
+    pub buffer: u32
+    pub ready: u64
+}
+
+/// `fast` asks for shorter steps where the driver offers them. What is played that way can't be recorded
+/// on the device, see `Pace`.
+pub fn Player.open(devices: Devices, id: str, fast: bool) -> Player needs { win.Win } fails { win.Fault } {
+    // a Windows that doesn't know the flag may refuse it
+    open_player(devices, id, fast, HIDDEN) catch {
+        e => {
+            if device_gone(e) { fail e }
+            open_player(devices, id, fast, 0)?
+        }
+    }
+}
+
+fn open_player(devices: Devices, id: str, fast: bool, flags: u32) -> Player needs { win.Win } fails { win.Fault } {
+    let dev = devices.get(id)?
+    defer win.release(dev)
+    let client = activate(dev, IID_CLIENT)?
+    errdefer win.release(client)
+    let (format, mask) = mix_format(client)?
+    let want = float_format(format, mask)
+    // shorter steps where the driver offers them
+    let period: u32 = 0
+    if fast { period = go_fast(client, format, want, flags) }
+    if period == 0 {
+        // a failed attempt above can spoil the client, so start with a fresh one
+        win.release(client)
+        client = 0
+        client = activate(dev, IID_CLIENT)?
+        let usual: u64 = 0
+        win.sure(win.Win.m_op(win.slot(client, 9), client, mut usual, 0))?
+        win.sure(win.Win.m_init(win.slot(client, 3), client, 0, BY_EVENT | CONVERT | flags, usual.to_i64() * 4, 0, want, SESSION))?
+        period = (usual.to_f64() * format.rate.to_f64() / 1e7).round().to_u32()
+    }
+    let ready = win.event()?
+    errdefer { let _ = win.Win.close(ready) }
+    win.sure(win.Win.m_p(win.slot(client, 13), client, ready))?
+    introduce(client) catch { _ => () }
+    let buffer: u32 = 0
+    win.sure(win.Win.m_o32(win.slot(client, 4), client, mut buffer))?
+    let render = service_of(client, IID_RENDER)?
+    Player { client, render, format, period, buffer, ready }
+}
+
+/// Starts the stream with steps of about 5 ms, which is quick and still easy on the processor. Returns their
+/// length in frames, or zero if that can't be had.
+priv fn go_fast(client: u64, format: Format, want: [u8], flags: u32) -> u32 needs { win.Win } {
+    let c = win.ask(client, IID_CLIENT3) catch { _ => return 0 }
+    defer win.release(c)
+    let usual: u32 = 0
+    let unit: u32 = 0
+    let least: u32 = 0
+    let most: u32 = 0
+    if win.Win.m_periods_of(win.slot(c, 18), c, want, mut usual, mut unit, mut least, mut most) < 0 || least >= usual { return 0 }
+    unit = std.num.max(unit, 1)
+    let goal = std.num.min(std.num.max((format.rate / 200 + unit - 1) / unit * unit, least), usual)
+    if win.Win.m_quick(win.slot(c, 20), c, BY_EVENT | flags, goal, want, SESSION) < 0 { 0 } else { goal }
+}
+
+/// Gives the stream its name in Windows' volume mixer.
+priv fn introduce(client: u64) needs { win.Win } fails { win.Fault } {
+    let s = service_of(client, IID_CONTROL)?
+    defer win.release(s)
+    let _ = win.Win.m_wp(win.slot(s, 5), s, win.wide("Tizbas"), 0)
+    // calls make Windows turn everything else down; our channels already carry the call
+    let s2 = win.ask(s, IID_CONTROL2)?
+    let _ = win.Win.m_u(win.slot(s2, 16), s2, 1)
+    win.release(s2)
+}
+
+pub fn Player.queued(p: Player) -> u32 needs { win.Win } fails { win.Fault } {
+    let n: u32 = 0
+    win.sure(win.Win.m_o32(win.slot(p.client, 6), p.client, mut n))?
+    n
+}
+
+/// Plays these samples, all channels of a frame next to each other. Nothing stands for silence.
+pub fn Player.write(p: Player, n: u32, x: [f32]) needs { win.Win } fails { win.Fault } {
+    if n == 0 { return () }
+    let to: u64 = 0
+    win.sure(win.Win.m_uo(win.slot(p.render, 3), p.render, n, mut to))?
+    let samples = n.to_u64() * p.format.chans
+    if x.len() >= samples { let _ = win.Win.put_floats(to, x, samples * 4) }
+    win.sure(win.Win.m_uu(win.slot(p.render, 4), p.render, n, if x.len() >= samples { 0 } else { 2 }))?
+}
+
+/// Starts from an empty buffer with `lead` frames of silence in it.
+pub fn Player.start(p: Player, lead: u32) needs { win.Win } fails { win.Fault } {
+    p.stop()
+    win.sure(win.Win.m0(win.slot(p.client, 12), p.client))?
+    p.write(std.num.min(lead, p.buffer), [])?
+    win.sure(win.Win.m0(win.slot(p.client, 10), p.client))?
+}
+
+pub fn Player.stop(p: Player) needs { win.Win } { let _ = win.Win.m0(win.slot(p.client, 11), p.client) }
+
+pub fn Player.close(p: Player) needs { win.Win } {
+    p.stop()
+    win.release(p.render)
+    win.release(p.client)
+    let _ = win.Win.close(p.ready)
+}
+
+pub struct Recorder {
+    client: u64
+    capture: u64
+    pub format: Format
+    /// Which speakers the channels are.
+    pub mask: u32
+    pub ready: u64
+    /// How many packets came after a hole, according to Windows. The first one may say so as well.
+    pub holes: u32
+}
+
+/// Records what other programs play on an output.
+pub fn Recorder.tap(devices: Devices, id: str) -> Recorder needs { win.Win } fails { win.Fault } {
+    let dev = devices.get(id)?
+    defer win.release(dev)
+    let client = activate(dev, IID_CLIENT)?
+    errdefer win.release(client)
+    let (format, mask) = mix_format(client)?
+    // more channels than we can handle: let Windows fold them
+    if format.chans > dsp.MAX_CH {
+        format.chans = 2
+        mask = 3
+    }
+    finish_recorder(client, format, mask, LOOPBACK)?
+}
+
+/// Records from a microphone in the given format.
+pub fn Recorder.microphone(devices: Devices, id: str, format: Format) -> Recorder needs { win.Win } fails { win.Fault } {
+    let dev = devices.get(id)?
+    defer win.release(dev)
+    let client = activate(dev, IID_CLIENT)?
+    errdefer win.release(client)
+    finish_recorder(client, format, if format.chans == 1 { 4 } else { 3 }, 0)?
+}
+
+/// Records one program and those it has started, on whatever devices they play. Their volume in the mixer
+/// of Windows counts, the volume of the device doesn't. Needs Windows 10 2004 or later. `all_but` turns it
+/// around and records everything else.
+pub fn Recorder.program(pid: u32, format: Format, mask: u32, all_but: bool = false) -> Recorder needs { win.Win } fails { win.Fault } {
+    // what to listen to: the kind (one program), its number and the direction
+    let what = win.Win.alloc(win.Win.heap(), 8, 16)
+    defer { let _ = win.Win.free(win.Win.heap(), 0, what) }
+    let _ = win.Win.put_longs(what, [1 | (pid.to_u64() << 32), if all_but { 1 } else { 0 }], 16)
+    // wrapped up as a block of 12 bytes
+    let packed: [u64; 3] = [65, 12, what]
+    let (answer, answered) = waiter()?
+    let op: u64 = 0
+    win.sure(win.Win.listen_to(win.wide("VAD\\Process_Loopback"), IID_CLIENT, packed, answer, mut op))?
+    defer win.release(op)
+    if win.wait([answered], 2000) is .None { fail win.Fault.new("Windows did not answer") }
+    // nobody raises it again
+    let _ = win.Win.close(answered)
+    let hr: i32 = 0
+    let got: u64 = 0
+    win.sure(win.Win.m_verdict(win.slot(op, 3), op, mut hr, mut got))?
+    win.sure(hr)?
+    defer win.release(got)
+    let client = win.ask(got, IID_CLIENT)?
+    errdefer win.release(client)
+    finish_recorder(client, format, mask, LOOPBACK)?
+}
+
+priv fn finish_recorder(client: u64, format: Format, mask: u32, flags: u32) -> Recorder needs { win.Win } fails { win.Fault } {
+    let ready = win.event()?
+    errdefer { let _ = win.Win.close(ready) }
+    win.sure(win.Win.m_init0(win.slot(client, 3), client, 0, flags | BY_EVENT | CONVERT, 1_000_000, 0, float_format(format, mask), 0))?
+    win.sure(win.Win.m_p(win.slot(client, 13), client, ready))?
+    let capture = service_of(client, IID_CAPTURE)?
+    Recorder { client, capture, format, mask, ready, holes: 0 }
+}
+
+pub fn Recorder.start(r: Recorder) needs { win.Win } fails { win.Fault } { win.sure(win.Win.m0(win.slot(r.client, 10), r.client))? }
+
+/// Fails if the device is gone.
+pub fn Recorder.check(r: Recorder) needs { win.Win } fails { win.Fault } {
+    let n: u32 = 0
+    win.sure(win.Win.m_o32(win.slot(r.client, 6), r.client, mut n))?
+}
+
+/// Takes the next packet that has arrived: its samples end up at the start of `buf`. Returns the number of
+/// frames, and whether they are more than silence. None if there is nothing more.
+pub fn Recorder.next(mut r: Recorder, mut buf: Vec<f32>) -> Option<(u64, bool)> needs { win.Win } fails { win.Fault } {
+    let n: u32 = 0
+    win.sure(win.Win.m_o32(win.slot(r.capture, 5), r.capture, mut n))?
+    if n == 0 { return .None }
+    let from: u64 = 0
+    let flags: u32 = 0
+    win.sure(win.Win.m_packet(win.slot(r.capture, 3), r.capture, mut from, mut n, mut flags, 0, 0))?
+    if flags & 1 != 0 { r.holes += 1 }
+    let sound = flags & 2 == 0 && from != 0
+    if sound {
+        let samples = n.to_u64() * r.format.chans
+        while buf.len() < samples { buf.push(0.0) }
+        let _ = win.Win.get_floats(mut buf, from, samples * 4)
+    }
+    win.sure(win.Win.m_u(win.slot(r.capture, 4), r.capture, n))?
+    .Some((n.to_u64(), sound))
+}
+
+pub fn Recorder.close(r: Recorder) needs { win.Win } {
+    let _ = win.Win.m0(win.slot(r.client, 11), r.client)
+    win.release(r.capture)
+    win.release(r.client)
+    let _ = win.Win.close(r.ready)
+}
+
+/// Something to give to Windows, and the event that is raised as soon as it has an answer.
+priv fn waiter() -> (u64, u64) needs { win.Win } fails { win.Fault } {
+    let e = win.event()?
+    (win.listener(win.guid(0x41D949AB, 0x9862, 0x444A, 0x80F6C261334DA5EB), [0], e, e), e)
+}
+
+/// Tells how quick an output has to be for the programs that play there.
+pub struct Pace {
+    client: u64
+    /// The time between two steps as long as nobody asks for less, seconds.
+    usual: f64
+    /// Programs can ask for less.
+    pub can_be_fast: bool
+}
+
+pub fn Pace.of(devices: Devices, id: str) -> Pace needs { win.Win } fails { win.Fault } {
+    let dev = devices.get(id)?
+    defer win.release(dev)
+    let client = activate(dev, IID_CLIENT3)?
+    let usual: u64 = 0
+    let fmt: u64 = 0
+    let hr = win.Win.m_op(win.slot(client, 9), client, mut usual, 0)
+    if hr >= 0 { hr = win.Win.m_o64(win.slot(client, 8), client, mut fmt) }
+    if hr < 0 {
+        win.release(client)
+        fail win.Fault { code: hr }
+    }
+    let most: u32 = 0
+    let unit: u32 = 0
+    let least: u32 = 0
+    let rest: u32 = 0
+    let asked = win.Win.m_periods(win.slot(client, 18), client, fmt, mut most, mut unit, mut least, mut rest)
+    win.Win.com_free(fmt)
+    Pace { client, usual: usual.to_f64() * 1e-7, can_be_fast: asked >= 0 && least < most }
+}
+
+/// Some program has asked for shorter steps than usual. Windows leaves it out of what can be picked up on
+/// the output (measured on Windows 11 build 26300, on SteelSeries Sonar's devices).
+pub fn Pace.is_fast(p: Pace) -> bool needs { win.Win } fails { win.Fault } {
+    let fmt: u64 = 0
+    let frames: u32 = 0
+    win.sure(win.Win.m_period(win.slot(p.client, 19), p.client, mut fmt, mut frames))?
+    let (f, _) = take_format(fmt)
+    frames.to_f64() / std.num.max(f.rate, 1).to_f64() < p.usual * 0.95
+}
+
+pub fn Pace.close(p: Pace) needs { win.Win } { win.release(p.client) }
+
+/// Plays into an output for a moment and tells whether it arrives: at the other end of the cable if there
+/// is one, otherwise where we pick up what programs play. What fails here swallows everything.
+pub fn passes_on(devices: Devices, output: str, end: Option<str>, ms: u64) -> bool needs { win.Win } fails { win.Fault } {
+    if end is .Some(e) {
+        // turned down on purpose, so there is nothing to find out
+        if is_off(devices, e) || is_off(devices, output) { return true }
+    }
+    // silence is enough to set a device in motion, but a cable has to carry something
+    let level: f32 = if end is .Some(_) { 2e-3 } else { 0.0 }
+    // the way most programs play
+    let p = Player.open(devices, output, false)?
+    defer p.close()
+    let r = match end {
+        .Some(id) => Recorder.microphone(devices, id, Format { rate: 48000, chans: 1 })?
+        .None => Recorder.tap(devices, output)?
+    }
+    defer r.close()
+    r.start()?
+    p.start(0)?
+    let arrived = false
+    let i: u64 = 0
+    let late = win.now() + ms * 1_000_000
+    let x: Vec<f32> = []
+    while !arrived && win.now() < late {
+        let n = p.buffer - p.queued()?
+        x.clear()
+        for _ in 0..n {
+            let v = level * (i.to_f32() * dsp.TAU32 / 48.0).sin()
+            for _ in 0..p.format.chans { x.push(v) }
+            i = (i + 1) % 48
+        }
+        p.write(n, x)?
+        let _ = win.wait([p.ready, r.ready], 20)
+        while r.next(mut x)? is .Some((n, sound)) {
+            if end is .None {
+                arrived = arrived || n > 0
+            } else if sound {
+                for v in x.view_of()[0..n] { arrived = arrived || v != 0.0 }
+            }
+        }
+    }
+    arrived
+}
+
+priv fn is_off(devices: Devices, id: str) -> bool needs { win.Win } {
+    let v = devices.volume(id) catch { _ => return false }
+    defer v.close()
+    v.muted() || v.level() < 0.02
+}
+
+/// Asks Windows to run this thread ahead of everything that isn't audio. Zero if it won't.
+pub fn first_in_line() -> u64 needs { win.Win } {
+    let index: u32 = 0
+    let h = win.Win.pro_audio(win.wide("Pro Audio"), mut index)
+    if h != 0 { let _ = win.Win.pro_priority(h, 1) }
+    h
+}
+
+/// True for errors that mean the device itself went away or changed, so opening it again may work.
+pub fn device_gone(e: win.Fault) -> bool {
+    let code = win.bits(e.code)
+    // invalidated, its resources too, or no sound service
+    code == 0x88890004 || code == 0x88890026 || code == 0x88890010
+}

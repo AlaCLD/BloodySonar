@@ -1,0 +1,352 @@
+/// The thread the window belongs to. It does nothing but take in what Windows has to say, answer what
+/// has to be answered on the spot, and pass the rest on to the thread that draws. So the picture goes on
+/// while Windows has a loop of its own, because the window is being moved or a menu is open.
+namespace win
+
+// What the drawing thread gets, as messages of its own.
+pub const PAINT: u32 = 0x8100
+/// 1 if the window is small now, 0 if it is there.
+pub const SIZED: u32 = 0x8101
+pub const MOVED: u32 = 0x8102
+// Whatever the user does comes with the keys held down: Shift 1, Ctrl 2, Alt 4, from bit 32 on.
+pub const MOUSE: u32 = 0x8110
+pub const MOUSE_AWAY: u32 = 0x8111
+/// 1 if it is the second click of two.
+pub const PRESS: u32 = 0x8112
+pub const LET_GO: u32 = 0x8113
+/// Something else has taken the mouse.
+pub const TAKEN: u32 = 0x8114
+pub const RIGHT: u32 = 0x8115
+pub const WHEEL: u32 = 0x8116
+pub const KEY: u32 = 0x8117
+pub const HELD: u32 = 0x8118
+pub const CHAR: u32 = 0x8119
+pub const FOCUS: u32 = 0x811A
+pub const ELSEWHERE: u32 = 0x811B
+pub const ICON: u32 = 0x8120
+/// The number of the line that was chosen in the menu, 0 for none.
+pub const CHOSEN: u32 = 0x8121
+pub const TASKBAR: u32 = 0x8122
+pub const COME: u32 = 0x8123
+pub const DROPPED: u32 = 0x8124
+pub const CLOSE: u32 = 0x8125
+/// The user signs out or the PC shuts down.
+pub const THE_END: u32 = 0x8126
+/// A file dialog has been answered.
+pub const FILE: u32 = 0x8127
+
+// What the window itself is asked for.
+/// Something happened to the icon in the notification area.
+pub const FROM_ICON: u32 = 0x8002
+/// Another start of the program asks this one to come forward.
+pub const SHOW: u32 = 0x8003
+const MENU: u32 = 0x8004
+const CURSOR: u32 = 0x8005
+const OPEN: u32 = 0x8006
+const END: u32 = 0x8007
+
+// The place both threads know. Every entry has 8 bytes and one of the two that writes it.
+const DRAWER: u64 = 0
+const THE_CURSOR: u64 = 8
+/// Raised when a picture is done.
+const DRAWN: u64 = 16
+const INSIDE: u64 = 24
+const NEW_TASKBAR: u64 = 32
+/// Raised when everything in Windows has been put back.
+const DONE: u64 = 40
+const NESTED: u64 = 48
+const WINDOW: u64 = 56
+/// Raised when the window is there, or can't be made.
+const THERE: u64 = 64
+const TROUBLE: u64 = 72
+const CLASS: u64 = 80
+const PLACE: u64 = 88
+const STYLE: u64 = 120
+const BACK: u64 = 128
+/// The smallest size at the usual scale.
+const LEAST: u64 = 136
+const SIZE: u64 = 160
+
+/// The window as the drawing thread sees it.
+pub struct Window { at: u64, pub h: u64, thread: std.sys.Thread<()> }
+
+/// How a window is to be made: its place, colours as Windows writes them, and the smallest size.
+pub struct Wanted {
+    pub class: str
+    pub place: [i32; 4]
+    /// Not in the taskbar.
+    pub hidden: bool = false
+    pub back: u32 = 0
+    pub bar: u32 = 0
+    pub least: [i32; 2] = [0; 2]
+}
+
+fn long_at(p: u64) -> u64 needs { Win } {
+    let x: u64 = 0
+    let _ = Win.word(mut x, p, 8)
+    x
+}
+fn put_long(p: u64, x: u64) needs { Win } { let _ = Win.put_longs(p, [x], 8) }
+
+/// Makes the window with a thread of its own. Call this from the thread that is going to draw.
+pub fn Window.new(w: Wanted) -> Window needs { Win, std.sys.Threads } fails { Fault } {
+    // a thread has messages of its own only after it has asked for some
+    let msg: [u64; 6] = [0; 6]
+    let _ = Win.message_peek(mut msg, 0, 0, 0, 0)
+    let at = Win.alloc(Win.heap(), 8, SIZE)
+    put_long(at + DRAWER, Win.own_thread().to_u64())
+    put_long(at + THE_CURSOR, Win.cursor(0, 32512))
+    put_long(at + DRAWN, event()?)
+    put_long(at + DONE, Win.event_new(0, 1, 0, 0))
+    let there = event()?
+    put_long(at + THERE, there)
+    put_long(at + CLASS, lasting(w.class))
+    for i in 0u64..4 { put_long(at + PLACE + i * 8, w.place[i].to_u32().to_u64()) }
+    put_long(at + STYLE, if w.hidden { 0x80 } else { 0 })
+    put_long(at + BACK, w.back.to_u64() | (w.bar.to_u64() << 32))
+    put_long(at + LEAST, w.least[0].to_u32().to_u64() | (w.least[1].to_u32().to_u64() << 32))
+    match std.sys.Thread.spawn(at, std.sys.Thread.Options {}, { move at => pump(at) }) {
+        .Ok(thread) => {
+            let _ = Win.wait(there, FOREVER)
+            let h = long_at(at + WINDOW)
+            if h != 0 { return Window { at, h, thread } }
+            thread.join()
+            fail Fault { code: long_at(at + TROUBLE).to_u32().to_i32() }
+        }
+        .Err(_) => fail Fault.new("no more threads")
+    }
+}
+
+/// The thread the window belongs to. What it knows stays where it is, because Windows may still look.
+priv fn pump(at: u64) needs { Win } {
+    // file dialogs and the shell want it this way
+    let com = Win.com_start(0, 6) >= 0
+    let h = make(at) catch { e => {
+        put_long(at + TROUBLE, bits(e.code).to_u64())
+        0u64
+    } }
+    put_long(at + WINDOW, h)
+    let _ = Win.event_set(long_at(at + THERE))
+    let msg: [u64; 6] = [0; 6]
+    while h != 0 && Win.message_get(mut msg, 0, 0, 0) > 0 {
+        let _ = Win.message_translate(msg)
+        let _ = Win.message_send_on(msg)
+    }
+    if com { Win.com_end() }
+}
+
+priv fn make(at: u64) -> u64 needs { Win } fails { Fault } {
+    put_long(at + NEW_TASKBAR, Win.message_number(wide("TaskbarCreated")).to_u64())
+    let me = Win.module(0)
+    let icon = fn_icon(me, 11)
+    let small = fn_icon(me, 49)
+    let colors = long_at(at + BACK)
+    // clicks twice in a row are told apart from others
+    let class: [u64; 10] = [80 | (8 << 32), std.ffi.CFn.raw(Win.own_window()), 0, me, icon, 0, Win.brush_new(colors.to_u32()), 0, long_at(at + CLASS), small]
+    if Win.class_new(class) == 0 { fail last() }
+    let place: [i32; 4] = [0; 4]
+    for i in 0u64..4 { place[i] = long_at(at + PLACE + i * 8).to_u32().to_i32() }
+    let h = Win.window_new(long_at(at + STYLE).to_u32(), long_at(at + CLASS), wide("Tizbas"), 0x00CF0000, place[0], place[1], place[2], place[3], 0, 0, me, 0)
+    if h == 0 { fail last() }
+    let _ = Win.window_look(h, 20, [1], 4)
+    let _ = Win.window_look(h, 35, [(colors >> 32).to_u32()], 4)
+    Win.drop_accept(h, 1)
+    let _ = Win.window_set(h, -21, at)
+    h
+}
+
+priv fn fn_icon(me: u64, metric: i32) -> u64 needs { Win } {
+    let n = Win.metric(metric)
+    Win.image(me, 1, 1, n, n, 0x8000)
+}
+
+@c_fn("tizbas_window")
+pub fn on_message(h: u64, msg: u32, w: u64, l: u64) -> u64 {
+    provide { std.Unsafe } { provide { Win } {
+        let at = Win.window_get(h, -21)
+        let answer: Option<u64> = if at == 0 { .None } else { receive(at, h, msg, w, l) }
+        if answer is .Some(x) { x } else { Win.window_default(h, msg, w, l) }
+    } }
+}
+
+/// Passes something on to the thread that draws.
+priv fn tell(at: u64, what: u32, w: u64, l: u64) needs { Win } { let _ = Win.thread_post(long_at(at + DRAWER).to_u32(), what, w, l) }
+
+priv fn held() -> u64 needs { Win } {
+    let v: u64 = 0
+    if Win.key_state(0x10) < 0 { v = v | 1 }
+    if Win.key_state(0x11) < 0 { v = v | 2 }
+    if Win.key_state(0x12) < 0 { v = v | 4 }
+    v << 32
+}
+
+/// The answer, or none for what Windows usually does.
+priv fn receive(at: u64, h: u64, msg: u32, w: u64, l: u64) -> Option<u64> needs { Win } {
+    match msg {
+        // WM_PAINT
+        0x000F => {
+            let _ = Win.window_valid(h, 0)
+            tell(at, PAINT, 0, 0)
+        }
+        // WM_SIZE
+        0x0005 => {
+            let small: u64 = if w == 1 { 1 } else { 0 }
+            if small == 0 && Win.window_visible(h) == 0 { return .Some(0) }
+            let nested = long_at(at + NESTED) != 0
+            let drawn = long_at(at + DRAWN)
+            if nested { let _ = Win.wait(drawn, 0) }
+            tell(at, SIZED, small, 0)
+            // so that the picture keeps up with the frame around it
+            if nested { let _ = Win.wait(drawn, 50) }
+        }
+        // WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE
+        0x0231 => {
+            put_long(at + NESTED, 1)
+            return .None
+        }
+        0x0232 => {
+            put_long(at + NESTED, 0)
+            tell(at, MOVED, 0, 0)
+            return .None
+        }
+        // WM_GETMINMAXINFO
+        0x0024 => {
+            let dpi = std.num.max(Win.window_dpi(h), 96)
+            let least = long_at(at + LEAST)
+            let (x, y) = (least.to_u32() * dpi / 96, (least >> 32).to_u32() * dpi / 96)
+            put_long(l + 24, x.to_u64() | (y.to_u64() << 32))
+        }
+        // WM_DPICHANGED
+        0x02E0 => {
+            let (a, b) = (long_at(l), long_at(l + 8))
+            let (x, y) = (a.to_u32().to_i32(), (a >> 32).to_u32().to_i32())
+            let _ = Win.window_place(h, 0, x, y, b.to_u32().to_i32() - x, (b >> 32).to_u32().to_i32() - y, 0x14)
+            tell(at, PAINT, 0, 0)
+        }
+        // WM_DISPLAYCHANGE
+        0x007E => {
+            tell(at, PAINT, 0, 0)
+            return .None
+        }
+
+        // WM_MOUSEMOVE, WM_MOUSELEAVE
+        0x0200 => {
+            if long_at(at + INSIDE) == 0 {
+                put_long(at + INSIDE, 1)
+                let _ = Win.mouse_track([24 | (2 << 32), h, 0])
+            }
+            tell(at, MOUSE, held(), l)
+        }
+        0x02A3 => {
+            put_long(at + INSIDE, 0)
+            tell(at, MOUSE_AWAY, 0, 0)
+        }
+        // WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_CAPTURECHANGED, WM_RBUTTONUP, WM_MOUSEWHEEL
+        0x0201 | 0x0203 => {
+            let _ = Win.mouse_hold(h)
+            tell(at, PRESS, held() | (if msg == 0x0203 { 1 } else { 0 }), l)
+        }
+        0x0202 => {
+            tell(at, LET_GO, held(), l)
+            let _ = Win.mouse_let_go()
+        }
+        0x0215 => tell(at, TAKEN, 0, 0)
+        0x0205 => tell(at, RIGHT, held(), l)
+        0x020A => tell(at, WHEEL, held() | ((w >> 16) & 0xFFFF), l)
+        // WM_SETCURSOR
+        0x0020 => {
+            if l & 0xFFFF != 1 { return .None }
+            let _ = Win.cursor_set(long_at(at + THE_CURSOR))
+            return .Some(1)
+        }
+        // WM_NCLBUTTONDOWN
+        0x00A1 => {
+            tell(at, ELSEWHERE, 0, 0)
+            return .None
+        }
+
+        // WM_KEYDOWN, WM_KEYUP, WM_CHAR
+        0x0100 => tell(at, KEY, held() | (w & 0xFFFF), 0)
+        0x0101 => tell(at, HELD, held(), 0)
+        0x0102 => tell(at, CHAR, w & 0xFFFF, 0)
+        // WM_SYSKEYDOWN, WM_SYSKEYUP
+        0x0104 | 0x0105 => {
+            tell(at, HELD, held(), 0)
+            return .None
+        }
+        // WM_SYSCOMMAND: the Alt key alone would stop everything and wait for a menu that isn't there
+        0x0112 => { if w & 0xFFF0 != 0xF100 { return .None } }
+        // WM_SETFOCUS, WM_KILLFOCUS
+        0x0007 => tell(at, FOCUS, 1, 0)
+        0x0008 => tell(at, FOCUS, 0, 0)
+
+        FROM_ICON => tell(at, ICON, l & 0xFFFF, 0)
+        SHOW => tell(at, COME, 0, 0)
+        MENU => {
+            let place: [i32; 2] = [0; 2]
+            let _ = Win.mouse_at(mut place)
+            // without this the menu stays open when the user clicks elsewhere
+            let _ = Win.window_front(h)
+            // gives the choice back, takes the right button too, and opens upwards
+            let n = Win.menu_ask(w, 0x0122, place[0], place[1], h, 0)
+            let _ = Win.message_post(h, 0, 0, 0)
+            let _ = Win.menu_end(w)
+            tell(at, CHOSEN, bits(n).to_u64(), 0)
+        }
+        CURSOR => { let _ = Win.cursor_set(long_at(at + THE_CURSOR)) }
+        OPEN => {
+            let verb = lasting("open")
+            let _ = Win.shell_open(h, verb, w, 0, 0, 1)
+            forget(verb)
+            forget(w)
+        }
+        END => { let _ = Win.window_end(h) }
+        // WM_DROPFILES
+        0x0233 => tell(at, DROPPED, w, 0)
+        // WM_CLOSE
+        0x0010 => tell(at, CLOSE, 0, 0)
+        // WM_QUERYENDSESSION, WM_ENDSESSION
+        0x0011 => return .Some(1)
+        0x0016 => {
+            if w != 0 {
+                // Windows ends the program as soon as this returns
+                tell(at, THE_END, 0, 0)
+                let _ = Win.wait(long_at(at + DONE), 4500)
+            }
+        }
+        // WM_DESTROY
+        0x0002 => {
+            let _ = Win.window_set(h, -21, 0)
+            Win.message_quit(0)
+        }
+        _ => {
+            if msg.to_u64() != long_at(at + NEW_TASKBAR) { return .None }
+            tell(at, TASKBAR, 0, 0)
+        }
+    }
+    .Some(0)
+}
+
+// ---- for the thread that draws ----
+
+pub fn Window.drawn(w: Window) needs { Win } { let _ = Win.event_set(long_at(w.at + DRAWN)) }
+pub fn Window.done(w: Window) needs { Win } { let _ = Win.event_set(long_at(w.at + DONE)) }
+
+/// The mouse gets another shape, at once if it is over the window.
+pub fn Window.set_cursor(w: Window, cursor: u64, now: bool) needs { Win } {
+    put_long(w.at + THE_CURSOR, cursor)
+    if now { let _ = Win.message_post(w.h, CURSOR, 0, 0) }
+}
+
+/// Shows a menu at the mouse. The answer comes as `CHOSEN`, and the menu is gone then.
+pub fn Window.ask_menu(w: Window, menu: u64) needs { Win } { let _ = Win.message_post(w.h, MENU, menu, 0) }
+
+/// Opens a folder or a web page the way a double click would.
+pub fn Window.open(w: Window, what: str) needs { Win } { let _ = Win.message_post(w.h, OPEN, lasting(what), 0) }
+
+/// Takes the window away for good.
+pub fn Window.close(move w: Window) needs { Win } {
+    let Window { at: _, h, thread } = w
+    let _ = Win.message_post(h, END, 0, 0)
+    thread.join()
+}

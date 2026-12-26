@@ -1,0 +1,165 @@
+/// Points and rectangles.
+namespace ui
+
+@derive(Copy, std.Eq, Show)
+pub struct P { pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub fn p(x: f32, y: f32) -> P { P { x, y } }
+
+pub fn P.dist(a: P, b: P) -> f32 {
+    let (dx, dy) = (a.x - b.x, a.y - b.y)
+    (dx * dx + dy * dy).sqrt()
+}
+
+@derive(Copy, std.Eq, Show)
+pub struct R { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn r(x: f32, y: f32, w: f32, h: f32) -> R { R { x, y, w, h } }
+
+pub fn R.right(a: R) -> f32 { a.x + a.w }
+pub fn R.bottom(a: R) -> f32 { a.y + a.h }
+pub fn R.center(a: R) -> P { p(a.x + a.w * 0.5, a.y + a.h * 0.5) }
+pub fn R.has(a: R, q: P) -> bool { q.x >= a.x && q.x < a.right() && q.y >= a.y && q.y < a.bottom() }
+pub fn R.pad(a: R, x: f32, y: f32) -> R { r(a.x + x, a.y + y, (a.w - 2.0 * x).max(0.0), (a.h - 2.0 * y).max(0.0)) }
+pub fn R.grow(a: R, d: f32) -> R { r(a.x - d, a.y - d, a.w + 2.0 * d, a.h + 2.0 * d) }
+pub fn R.moved(a: R, dx: f32, dy: f32) -> R { r(a.x + dx, a.y + dy, a.w, a.h) }
+/// A rectangle of this size in the middle.
+pub fn R.mid(a: R, w: f32, h: f32) -> R { r(a.x + (a.w - w) * 0.5, a.y + (a.h - h) * 0.5, w, h) }
+pub fn R.clip(a: R, o: R) -> R {
+    let (x, y) = (a.x.max(o.x), a.y.max(o.y))
+    r(x, y, (a.right().min(o.right()) - x).max(0.0), (a.bottom().min(o.bottom()) - y).max(0.0))
+}
+
+/// These cut a piece off one side and return it.
+pub fn R.left(mut a: R, width: f32) -> R {
+    let w = width.min(a.w)
+    let c = r(a.x, a.y, w, a.h)
+    a.x += w
+    a.w -= w
+    c
+}
+pub fn R.take_right(mut a: R, width: f32) -> R {
+    let w = width.min(a.w)
+    a.w -= w
+    r(a.x + a.w, a.y, w, a.h)
+}
+pub fn R.top(mut a: R, height: f32) -> R {
+    let h = height.min(a.h)
+    let c = r(a.x, a.y, a.w, h)
+    a.y += h
+    a.h -= h
+    c
+}
+pub fn R.take_bottom(mut a: R, height: f32) -> R {
+    let h = height.min(a.h)
+    a.h -= h
+    r(a.x, a.y + a.h, a.w, h)
+}
+
+/// Splits into columns with the given shares of the width.
+pub fn R.columns(a: R, shares: [f32], gap: f32) -> Vec<R> {
+    let total: f32 = 0.0
+    for s in shares { total += s }
+    let room = a.w - gap * (shares.len().to_f32() - 1.0)
+    let x = a.x
+    let v: Vec<R> = []
+    for s in shares {
+        let w = room * s / total
+        v.push(r(x, a.y, w, a.h))
+        x += w + gap
+    }
+    v
+}
+
+// ---- outlines ----
+
+/// One step of an icon's outline.
+@derive(Copy, std.Eq, Show)
+pub enum Step {
+    Move(P)
+    Line(P)
+    Curve(P, P, P)
+    /// Radii, large, clockwise, end.
+    Arc(P, bool, bool, P)
+    Close
+}
+
+/// Reads numbers and letters one after the other.
+priv struct Pen { b: Vec<u8>, at: u64 = 0 }
+
+fn Pen.skip(mut s: Pen) { while s.at < s.b.len() && (s.b[s.at] == ' ' || s.b[s.at] == ',') { s.at += 1 } }
+
+fn Pen.number(mut s: Pen) -> Option<f32> {
+    s.skip()
+    let from = s.at
+    while s.at < s.b.len() {
+        let c = s.b[s.at]
+        if !((c >= '0' && c <= '9') || c == '.' || (c == '-' && s.at == from)) { break }
+        s.at += 1
+    }
+    let v = std.num.parse_f32_bytes(s.b.view_of()[from..s.at]) catch { _ => return .None }
+    .Some(v)
+}
+
+fn Pen.point(mut s: Pen) -> Option<P> {
+    let x = s.number()?
+    let y = s.number()?
+    .Some(p(x, y))
+}
+
+/// Reads the SVG path notation: M, L, H, V, C, S, A and Z with absolute coordinates.
+pub fn parse_path(text: str) -> Option<Vec<Step>> {
+    let s = Pen { b: std.bytes.of_str(text).clone() }
+    let out: Vec<Step> = []
+    let (at, bend) = (P {}, P {})
+    let cmd: u8 = ' '
+    loop {
+        s.skip()
+        if s.at >= s.b.len() { return .Some(out) }
+        let c = s.b[s.at]
+        if c >= 'A' && c <= 'Z' {
+            cmd = c
+            s.at += 1
+            if cmd == 'Z' {
+                out.push(.Close)
+                continue
+            }
+        }
+        match cmd {
+            'M' => {
+                at = s.point()?
+                out.push(.Move(at))
+                cmd = 'L'
+            }
+            'L' => {
+                at = s.point()?
+                out.push(.Line(at))
+            }
+            'H' => {
+                at.x = s.number()?
+                out.push(.Line(at))
+            }
+            'V' => {
+                at.y = s.number()?
+                out.push(.Line(at))
+            }
+            'C' | 'S' => {
+                let first = if cmd == 'C' { s.point()? } else { p(2.0 * at.x - bend.x, 2.0 * at.y - bend.y) }
+                bend = s.point()?
+                at = s.point()?
+                out.push(.Curve(first, bend, at))
+                continue
+            }
+            'A' => {
+                let radii = s.point()?
+                let _ = s.number()?
+                let large = s.number()? != 0.0
+                let sweep = s.number()? != 0.0
+                at = s.point()?
+                out.push(.Arc(radii, large, sweep, at))
+            }
+            _ => return .None
+        }
+        bend = at
+    }
+}

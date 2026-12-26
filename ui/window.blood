@@ -1,0 +1,818 @@
+/// The window, and the loop that draws into it when there is something new to see.
+namespace ui
+
+/// The design needs this much room. In a smaller window everything gets smaller instead of breaking.
+const ROOM: P = P { x: 1060.0, y: 680.0 }
+const FIRST: P = P { x: 1240.0, y: 820.0 }
+const MS: u64 = 1000000
+/// This long after signing in, the devices should have shown up.
+const PATIENCE: u64 = 60000000000
+
+pub struct Start {
+    /// Only as an icon in the notification area.
+    pub tray: bool = false
+    /// For checks: the window works as usual, but nobody gets to see it.
+    pub quiet: bool = false
+    pub settings: app.Settings
+    /// Where the settings go.
+    pub file: str
+}
+
+/// What a file dialog is wanted for.
+priv struct Question {
+    window: u64
+    /// The thread that wants to know.
+    asker: u32
+    save: bool
+    name: str
+    kind: str
+}
+
+struct Shell {
+    window: win.Window
+    me: u32
+    m: app.Model
+    v: View
+    ui: Ui
+    quiet: bool
+    /// The graphics card is on our side. If not, it is asked again at this time.
+    ready: bool = false
+    retry: u64 = 0
+    /// Pixels and scale of what is being drawn into.
+    w: u32 = 0
+    h: u32 = 0
+    scale: f32 = 1.0
+    tray: Option<Tray> = .None
+    /// The last frame, and the last time the user did something.
+    drawn: u64 = 0
+    touched: u64 = 0
+    dirty: bool = true
+    again: bool = false
+    focus: bool = false
+    /// Nobody can see the window, for example because the screen is locked.
+    covered: bool = false
+    cursor: Cursor = .Arrow
+    cursors: Vec<u64> = []
+    /// First half of a character that needs two.
+    half: Option<u16> = .None
+    /// Was on when it was last used, and waits for the devices to be there until this time.
+    resume: Option<u64> = .None
+    /// What the lines of the open menu do.
+    acts: Option<Vec<Do>> = .None
+    /// The open file dialog, and which settings it is about.
+    asked: Option<(app.Spot, bool)> = .None
+    dialog: Option<std.sys.Thread<str>> = .None
+    /// Adds or removes our own devices.
+    helper: Option<std.sys.Thread<()>> = .None
+    over: bool = false
+}
+
+// ---- drawing ----
+
+/// Draws if it is time to. Returns how many nanoseconds nothing has to happen; none is forever.
+fn Shell.step(mut s: Shell) -> Option<u64> needs { win.Win } {
+    if !s.v.visible { return .None }
+    let t = win.now()
+    if s.covered {
+        if !s.ui.g.is_visible() { return .Some(250 * MS) }
+        s.covered = false
+        s.again = true
+    }
+    if !s.ready && t < s.retry { return .Some(s.retry - t) }
+    // as fast as the screen while the user moves something, calmer for things that move by themselves
+    let pause: u64 = if s.dirty { 0 } else if s.again {
+        if t - s.touched < 300 * MS { 0 } else if s.focus { 16500000 } else { 33000000 }
+    } else { 100 * MS }
+    let due = s.drawn + pause
+    if t + MS / 2 < due { return .Some(due - t) }
+    if !(s.dirty || s.again || !s.ready || s.hears()) { return .Some(100 * MS) }
+    s.draw()
+    .Some(0)
+}
+
+/// Something has started to make a sound.
+fn Shell.hears(s: Shell) -> bool {
+    s.m.hub({ h =>
+        let loud = h.mic.input.get() > 3e-4
+        for i in 0..app.CHANNELS { loud = loud || h.chans[i].left.get() > 3e-4 || h.chans[i].right.get() > 3e-4 }
+        loud
+    })
+}
+
+fn Shell.draw(mut s: Shell) needs { win.Win } {
+    let t = win.now()
+    let a: [i32; 4] = [0; 4]
+    let _ = win.Win.window_inner(s.window.h, mut a)
+    let dpi = std.num.max(win.Win.window_dpi(s.window.h), 48).to_f32() / 96.0
+    let (w, h) = (std.num.max(a[2], 0).to_u32(), std.num.max(a[3], 0).to_u32())
+    if w == 0 || h == 0 {
+        s.dirty = false
+        return
+    }
+    let scale = dpi.min(w.to_f32() / ROOM.x).min(h.to_f32() / ROOM.y).max(0.2)
+    s.dirty = false
+    match try s.frame(w, h, scale, ((t - s.drawn).to_f32() * 1e-9).clamp(0.001, 0.1)) {
+        .Ok(seen) => {
+            s.covered = !seen
+            s.ready = true
+        }
+        .Err(e) => {
+            // the driver was updated or has crashed; the sound goes on regardless
+            win.note("drawing failed: ${e.message()}")
+            s.ready = false
+            s.retry = t + 500 * MS
+        }
+    }
+    s.drawn = t
+    s.window.drawn()
+}
+
+priv fn Shell.frame(mut s: Shell, w: u32, h: u32, scale: f32, dt: f32) -> bool needs { win.Win } fails { win.Fault } {
+    if !s.ready {
+        let g = Gfx.new()?
+        // the old one has to be gone before the window accepts a new one
+        let old = std.mem.replace(mut s.ui.g, g)
+        old.close()
+        s.ui.g.attach(s.window.h, scale)?
+        s.w = w
+        s.h = h
+        s.scale = scale
+    }
+    if s.w != w || s.h != h || s.scale != scale {
+        s.ui.g.resize(w, h, scale)?
+        s.w = w
+        s.h = h
+        s.scale = scale
+    }
+    s.ui.io.dt = dt
+    s.ui.begin(w.to_f32() / scale, h.to_f32() / scale)
+    s.ui.g.begin(theme.BACK)?
+    draw_frame(mut s.ui, mut s.m, mut s.v)
+    s.ui.io.next()
+    s.again = s.ui.again
+    if s.cursor != s.ui.cursor {
+        s.cursor = s.ui.cursor
+        s.window.set_cursor(s.cursors[cursor_number(s.cursor)], s.ui.io.inside)
+    }
+    s.ui.g.end()?
+    s.ui.g.present(true)?
+}
+
+priv fn cursor_number(c: Cursor) -> u64 {
+    match c {
+        .Arrow => 0
+        .Hand => 1
+        .Text => 2
+        .Sideways => 3
+        .UpDown => 4
+        .Move => 5
+    }
+}
+
+/// Everything that was needed for drawing is given back.
+priv fn Shell.put_away(mut s: Shell) needs { win.Win } {
+    let old = std.mem.replace(mut s.ui, Ui.new(Gfx {}))
+    old.close()
+    s.ready = false
+    s.retry = 0
+}
+
+// ---- what the user does ----
+
+/// The lowest 16 bits of what Windows sends, with their sign.
+priv fn short_of(v: u64) -> f32 { (v & 0xFFFF).to_u16().to_i16().to_f32() }
+
+priv fn mouse_of(l: u64, scale: f32) -> P { p(short_of(l) / scale, short_of(l >> 16) / scale) }
+
+/// The keys held down. AltGr counts as Ctrl and Alt, and is for typing.
+priv fn Shell.hold(mut s: Shell, w: u64) {
+    let v = if s.focus { w >> 32 } else { 0 }
+    s.ui.io.shift = v & 1 != 0
+    s.ui.io.alt = v & 4 != 0
+    s.ui.io.ctrl = v & 2 != 0 && !s.ui.io.alt
+}
+
+/// Something the user did.
+priv fn Shell.touch(mut s: Shell) needs { win.Win } {
+    s.touched = win.now()
+    s.dirty = true
+}
+
+/// Draws first if there is something the user did that must not be mixed up with what comes next.
+priv fn Shell.finish(mut s: Shell, waiting: bool) needs { win.Win } { if waiting && s.ready && s.v.visible { s.draw() } }
+
+pub fn key_of(code: u64) -> Option<Key> {
+    match code {
+        0x25 => .Some(.Left)
+        0x27 => .Some(.Right)
+        0x26 => .Some(.Up)
+        0x28 => .Some(.Down)
+        0x0D => .Some(.Enter)
+        0x20 => .Some(.Space)
+        0x1B => .Some(.Escape)
+        0x09 => .Some(.Tab)
+        0x2E => .Some(.Delete)
+        0x08 => .Some(.Back)
+        0x24 => .Some(.Home)
+        0x23 => .Some(.End)
+        0x21 => .Some(.PageUp)
+        0x22 => .Some(.PageDown)
+        _ => if (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5A) { .Some(.Letter(code.to_u8())) } else { .None }
+    }
+}
+
+priv fn Shell.type_unit(mut s: Shell, unit: u16) {
+    let first = s.half
+    s.half = .None
+    if unit >= 0xD800 && unit <= 0xDBFF {
+        s.half = .Some(unit)
+        return
+    }
+    if unit >= 0xDC00 && unit <= 0xDFFF {
+        if first is .Some(a) { s.ui.io.typed = "${s.ui.io.typed}${win.text_of([a, unit])}" }
+        return
+    }
+    if unit < 32 || (unit >= 127 && unit < 160) { return }
+    s.ui.io.typed = "${s.ui.io.typed}${win.text_of([unit])}"
+}
+
+/// Takes in one message of the window.
+fn Shell.handle(mut s: Shell, msg: u32, w: u64, l: u64) needs { win.Win, std.sys.Threads } {
+    match msg {
+        win.PAINT => { s.dirty = true }
+        win.SIZED => {
+            s.seen(w == 0)
+            s.dirty = true
+            // whoever pulls at the frame waits for this
+            let _ = s.step()
+        }
+        win.MOVED => {
+            s.keep_place()
+            s.dirty = true
+        }
+        win.MOUSE => {
+            let at = mouse_of(l, s.scale)
+            // Windows also sends this when something else has moved
+            if s.ui.io.inside && s.ui.io.mouse == at { return }
+            // a click counts where it happened, however fast the mouse moves on
+            s.finish(s.ui.io.pressed || s.ui.io.released || s.ui.io.right)
+            s.touch()
+            s.hold(w)
+            s.ui.io.inside = true
+            s.ui.io.mouse = at
+        }
+        win.MOUSE_AWAY => {
+            s.touch()
+            s.ui.io.inside = s.ui.io.down
+        }
+        win.PRESS => {
+            s.finish(s.ui.io.pressed || s.ui.io.released || s.ui.io.typed != "")
+            s.touch()
+            s.hold(w)
+            s.ui.io.mouse = mouse_of(l, s.scale)
+            s.ui.io.inside = true
+            s.ui.io.down = true
+            s.ui.io.pressed = true
+            s.ui.io.double = w & 1 != 0
+        }
+        win.LET_GO => {
+            s.finish(s.ui.io.released)
+            s.touch()
+            s.hold(w)
+            s.ui.io.mouse = mouse_of(l, s.scale)
+            if s.ui.io.down { s.ui.io.released = true }
+            s.ui.io.down = false
+        }
+        win.TAKEN => {
+            s.touch()
+            if s.ui.io.down { s.ui.io.released = true }
+            s.ui.io.down = false
+        }
+        win.RIGHT => {
+            s.finish(s.ui.io.pressed || s.ui.io.released)
+            s.touch()
+            s.hold(w)
+            s.ui.io.mouse = mouse_of(l, s.scale)
+            s.ui.io.right = true
+        }
+        win.WHEEL => {
+            s.touch()
+            s.hold(w)
+            s.ui.io.wheel += short_of(w) / 120.0
+        }
+        win.KEY => {
+            s.dirty = true
+            if key_of(w & 0xFFFF) is .Some(k) {
+                // letters come once more as text
+                s.finish(s.ui.io.typed != "" && !(k is .Letter(_) || k is .Space))
+                s.touch()
+                s.ui.io.keys.push(k)
+            }
+            s.hold(w)
+        }
+        win.HELD => {
+            s.dirty = true
+            s.hold(w)
+        }
+        win.CHAR => {
+            s.touch()
+            s.type_unit(w.to_u16())
+        }
+        win.FOCUS => {
+            s.focus = w == 1
+            if w == 0 {
+                s.touch()
+                s.hold(0)
+                s.ui.close_menu()
+            }
+            s.dirty = true
+        }
+        win.ELSEWHERE => {
+            s.touch()
+            s.ui.close_menu()
+        }
+
+        win.ICON => {
+            // a click, or a key while the icon is selected
+            if w == 0x0400 || w == 0x0401 { s.show() } else if w == 0x007B && s.acts is .None {
+                let menu = win.Win.menu_new()
+                let acts: Vec<Do> = []
+                fill(menu, s.lines(), mut acts)
+                s.acts = .Some(acts)
+                s.window.ask_menu(menu)
+            }
+        }
+        win.CHOSEN => {
+            let acts = std.mem.replace(mut s.acts, .None) ?? []
+            if w > 0 && w <= acts.len() { s.act(acts[w - 1]) }
+        }
+        win.TASKBAR => {
+            let tray = std.mem.replace(mut s.tray, .None)
+            if tray is .Some(x) {
+                let t = x.clone()
+                t.again()
+                s.tray = .Some(t)
+            }
+        }
+        win.COME => s.show()
+        win.DROPPED => {
+            let name: Vec<u16> = Vec.filled(1024, 0)
+            let n = win.Win.drop_name(w, 0, mut name, 1024).to_u64()
+            win.Win.drop_end(w)
+            s.touch()
+            if s.v.spot(s.m) is .Some(spot) { read_eq(mut s.m, spot, win.text_of(name[0..n])) }
+        }
+        win.CLOSE => if s.m.is_on() { s.hide() } else { s.quit() }
+        win.THE_END => s.quit()
+        win.FILE => s.answered()
+        _ => {}
+    }
+}
+
+// ---- what happens elsewhere ----
+
+priv fn Shell.seen(mut s: Shell, visible: bool) needs { win.Win } {
+    if s.v.visible != visible {
+        s.v.visible = visible
+        s.covered = false
+        look_at(mut s.m, s.v)
+    }
+}
+
+/// The brain has found out something.
+fn Shell.news(mut s: Shell) needs { win.Win } {
+    let (before, sonar) = (s.m.status.problem.clone(), s.m.status.sonar)
+    s.m.refresh()
+    if s.resume is .Some(_) && s.m.status.output is .Some(_) && s.m.status.sinks[app.GAME] is .Some(_) { s.carry_on() }
+    let l = s.m.lang
+    if !s.v.visible && s.m.status.problem != before {
+        if s.m.status.problem is .Some(x) && s.tray is .Some(tray) { tray.say(l.t("Tizbas has switched itself off"), explain(l, x)) }
+    }
+    if !s.v.visible && s.m.is_on() && s.m.status.sonar && !sonar {
+        if s.tray is .Some(tray) { tray.say(l.t("Sonar has started"), l.t("SteelSeries Sonar is running, and two mixers would get in each other's way.")) }
+    }
+    s.calm()
+}
+
+/// Switches on again after a restart.
+priv fn Shell.carry_on(mut s: Shell) needs { win.Win } {
+    s.resume = .None
+    let l = s.m.lang
+    if s.m.status.sonar {
+        s.m.s.power = false
+        s.v.sheet = .Some(.Start)
+        if !s.v.visible && s.tray is .Some(tray) { tray.say(l.t("Tizbas stayed off"), l.t("SteelSeries Sonar is running, and two mixers would get in each other's way.")) }
+    } else { s.m.power(true) }
+}
+
+/// What frames would do by themselves if there were any.
+priv fn Shell.calm(mut s: Shell) needs { win.Win } {
+    if !s.v.visible {
+        s.m.after(0.0, .None, false)
+        s.m.save()
+    }
+    s.show_icon()
+}
+
+priv fn Shell.show_icon(mut s: Shell) needs { win.Win } {
+    let l = s.m.lang
+    let on = s.m.is_on()
+    let tip = "Tizbas: ${if on { l.t("On") } else { l.t("Off") }}"
+    if s.m.s.now_output is .Some(id) {
+        tip = "$tip\n${title_of(s.m, id)}"
+        if s.m.s.outputs.find(s.m.s.now_output) is .Some(at) && s.m.s.outputs.v[at].profiles.len() > 1 { tip = "$tip · ${profile_title(l, s.m.s.outputs.v[at].profile())}" }
+    }
+    let tray = std.mem.replace(mut s.tray, .None)
+    if tray is .Some(x) {
+        let t = x.clone()
+        t.show(on, tip)
+        s.tray = .Some(t)
+    }
+}
+
+fn Shell.lines(s: Shell) -> Vec<Line> { menu_lines(s.m) }
+
+/// The menu of the icon.
+fn menu_lines(m: app.Model) -> Vec<Line> {
+    let l = m.lang
+    let v: Vec<Line> = [Line { text: l.t("Open Tizbas"), act: .Some(.Open), main: true }, Line {}, Line { text: l.t("On"), act: .Some(.Power), mark: m.is_on() }]
+    let outputs = listenable(m)
+    if outputs.len() > 1 {
+        let sub: Vec<Line> = []
+        for d in outputs { sub.push(Line { text: device_title(m, d), act: .Some(.Output(d.id.clone())), mark: app.is_it(m.s.now_output, d.id) }) }
+        v.push(Line { text: l.t("Listen on"), sub })
+    }
+    if m.s.outputs.find(m.s.now_output) is .Some(at) && m.s.outputs.v[at].profiles.len() > 1 {
+        let o = m.s.outputs.v[at]
+        let sub: Vec<Line> = []
+        for i in 0..o.profiles.len() { sub.push(Line { text: profile_title(l, o.profiles[i]), act: .Some(.Profile(i)), mark: i == o.current }) }
+        v.push(Line { text: l.t("Device profile"), sub })
+    }
+    if m.s.mic.on { v.push(Line { text: l.t("Mute the microphone"), act: .Some(.Mute), mark: m.s.mic.muted }) }
+    v.push(Line {})
+    v.push(Line { text: l.t("Quit"), act: .Some(.Quit) })
+    v
+}
+
+priv fn Shell.act(mut s: Shell, act: Do) needs { win.Win } {
+    let open = false
+    match act {
+        .Quit => {
+            s.quit()
+            return
+        }
+        .Open => { open = true }
+        .Power => {
+            s.resume = .None
+            press_power(mut s.m, mut s.v)
+            // it wants to say something first
+            open = s.v.sheet is .Some(_)
+        }
+        .Output(id) => s.m.s.prefer(id)
+        .Profile(i) => { if s.m.s.outputs.find(s.m.s.now_output) is .Some(at) { s.m.s.outputs.v[at].current = std.num.min(i, s.m.s.outputs.v[at].profiles.len() - 1) } }
+        .Mute => { s.m.s.mic.muted = !s.m.s.mic.muted }
+    }
+    s.calm()
+    s.dirty = true
+    if open { s.show() }
+}
+
+// ---- coming and going ----
+
+priv fn Shell.keep_place(mut s: Shell) needs { win.Win } {
+    let a: [u32; 11] = [0; 11]
+    a[0] = 44
+    if win.Win.window_placed(s.window.h, mut a) == 0 { return }
+    let (x, y) = (a[7].to_i32(), a[8].to_i32())
+    let at: Vec<i32> = [x, y, a[9].to_i32() - x, a[10].to_i32() - y]
+    s.m.s.window = .Some(at)
+    // large now, or small and large again afterwards
+    s.m.s.maximized = a[2] == 3 || (a[2] == 2 && a[1] & 2 != 0)
+}
+
+priv fn cloak(h: u64, on: bool) needs { win.Win } { let _ = win.Win.window_look(h, 13, [flag(on).to_u32()], 4) }
+
+/// Brings the window to the front, from wherever it is.
+fn Shell.show(mut s: Shell) needs { win.Win } {
+    let h = s.window.h
+    if win.Win.window_small(h) != 0 { let _ = win.Win.window_show(h, 9) } else if win.Win.window_visible(h) == 0 {
+        // nobody has to see it before there is something in it
+        cloak(h, true)
+        let _ = win.Win.window_show(h, if s.quiet { 4 } else if s.m.s.maximized { 3 } else { 1 })
+        s.seen(true)
+        s.draw()
+        cloak(h, s.quiet)
+    }
+    if !s.quiet { let _ = win.Win.window_front(h) }
+    s.dirty = true
+}
+
+/// Leaves only the icon.
+priv fn Shell.hide(mut s: Shell) needs { win.Win } {
+    let l = s.m.lang
+    s.keep_place()
+    s.seen(false)
+    let _ = win.Win.window_show(s.window.h, 0)
+    s.put_away()
+    if !s.m.s.knows_tray {
+        s.m.s.knows_tray = true
+        if s.tray is .Some(tray) { tray.say(l.t("Tizbas keeps running here"), l.t("Click the icon to open it again. A right click offers more, for example to quit.")) }
+    }
+    s.calm()
+}
+
+/// Puts Windows back in order and writes the settings down.
+fn Shell.quit(mut s: Shell) needs { win.Win } {
+    if s.over { return }
+    s.over = true
+    s.keep_place()
+    s.seen(false)
+    let _ = win.Win.window_show(s.window.h, 0)
+    if s.tray is .Some(tray) { tray.close() }
+    s.tray = .None
+    s.m.brain().send(.Quit)
+    s.m.save()
+    let from = win.now()
+    while !s.m.brain().is_done() {
+        if win.now() - from > 12000 * MS {
+            // Windows does not answer; the helper process puts everything back once this one is gone
+            win.note("could not put everything back in time")
+            s.window.done()
+            win.Win.exit(3)
+        }
+        let _ = win.wait([s.m.brain().told], 100)
+    }
+    s.window.done()
+}
+
+// ---- files ----
+
+fn Shell.fulfil(mut s: Shell, wish: Wish) needs { win.Win, std.sys.Threads } {
+    let l = s.m.lang
+    match wish {
+        .OpenEq(spot) => s.ask_for_file(spot, false, "")
+        .SaveEq(spot) => s.ask_for_file(spot, true, file_name(s.m, spot))
+        .OpenFolder => {
+            win.make_folder(win.folder())
+            s.window.open(win.folder())
+        }
+        .OwnDevices(add) => {
+            // Windows asks the user first, so this can take a while
+            let done = if s.helper is .Some(t) { t.is_finished() } else { true }
+            if !done { return }
+            let b = Errand { brain: s.m.brain().share(), add, window: s.window.h }
+            match std.sys.Thread.spawn(move b, std.sys.Thread.Options {}, { move b => run_errand(move b) }) {
+                .Ok(t) => {
+                    let old = std.mem.replace(mut s.helper, .Some(t))
+                    join_errand(move old)
+                }
+                .Err(e) => {
+                    e.arg.brain.close()
+                    s.m.warn(l.t("That did not work. The log in the settings folder says why."))
+                }
+            }
+        }
+        .Web(address) => s.window.open(address)
+    }
+}
+
+priv struct Errand { brain: app.Brain, add: bool, window: u64 }
+
+priv fn run_errand(move e: Errand) needs { win.Win } {
+    let Errand { brain, add, window } = e
+    let com = win.com_begin()
+    brain.own_devices(add, window)
+    brain.close()
+    if com { win.Win.com_end() }
+}
+
+priv fn join_errand(move t: Option<std.sys.Thread<()>>) { match t {
+    .Some(t) => t.join()
+    .None => {}
+} }
+
+/// A name for the file an equalizer is written to.
+fn file_name(m: app.Model, spot: app.Spot) -> str {
+    let name = match spot {
+        .Channel(i) => m.s.tune(i).preset.clone() ?? channel_name(m.lang, i)
+        .Mic => m.lang.t("Microphone")
+        .Output(id) => {
+            let of = if m.s.outputs.find(.Some(id.clone())) is .Some(at) { profile_title(m.lang, m.s.outputs.v[at].profile()) } else { "" }
+            "${title_of(m, id)} $of"
+        }
+    }
+    for c in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|", "\t", "\n", "\r"] { name = name.replace(c, "-") }
+    let short = win.wide(name)
+    let n = std.num.min(short.len() - 1, 80)
+    // half a character is none
+    if n > 0 && short[n - 1] >= 0xD800 && short[n - 1] <= 0xDBFF { n -= 1 }
+    "${win.text_of(short[0..n]).trim()}.txt"
+}
+
+/// Text in any of the ways Windows programs write it.
+fn text_from(b: [u8]) -> str {
+    if b.len() >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == 0xFE && b[1] == 0xFF)) {
+        let (low, high) = if b[0] == 0xFF { (0u64, 1u64) } else { (1u64, 0u64) }
+        let w: Vec<u16> = Vec.with_capacity(b.len() / 2)
+        for i in 1..b.len() / 2 { w.push(b[i * 2 + low].to_u16() | (b[i * 2 + high].to_u16() << 8)) }
+        return win.text_of(w)
+    }
+    if b.len() >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { return std.text.from_utf8_lossy(b[3..b.len()]) }
+    std.text.from_utf8_lossy(b)
+}
+
+fn read_eq(mut m: app.Model, spot: app.Spot, path: str) needs { win.Win } {
+    // equalizer files are tiny, so anything big is something else
+    if win.size_of_file(path) >= 1048576 {
+        m.warn(m.lang.t("There are no equalizer settings in this file."))
+        return
+    }
+    match try win.read_file(path) {
+        .Ok(b) => if !take_eq(mut m, spot, text_from(b)) { m.warn(m.lang.t("There are no equalizer settings in this file.")) }
+        .Err(e) => m.warn(m.lang.tf("The file could not be read: {}", [e.message()]))
+    }
+}
+
+fn write_eq(mut m: app.Model, spot: app.Spot, path: str) needs { win.Win } {
+    let text = give_eq(m, spot)
+    match try win.write_file(path, std.bytes.of_str(text)) {
+        .Ok(_) => {
+            m.say(m.lang.tf("Saved as “{}”", [win.name_of(path)]))
+        }
+        .Err(e) => m.warn(m.lang.tf("The file could not be written: {}", [e.message()]))
+    }
+}
+
+/// Opens the usual window for choosing a file. It has a thread of its own, so everything here goes on.
+priv fn Shell.ask_for_file(mut s: Shell, spot: app.Spot, save: bool, name: str) needs { win.Win, std.sys.Threads } {
+    if s.asked is .Some(_) { return }
+    let q = Question { window: s.window.h, asker: s.me, save, name: name.clone(), kind: s.m.lang.t("Equalizer settings") }
+    match std.sys.Thread.spawn(move q, std.sys.Thread.Options {}, { move q => choose_file(q) }) {
+        .Ok(t) => {
+            s.asked = .Some((spot.clone(), save))
+            let old = std.mem.replace(mut s.dialog, .Some(t))
+            let _ = join_dialog(move old)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn join_dialog(move t: Option<std.sys.Thread<str>>) -> str { match t {
+    .Some(t) => t.join()
+    .None => ""
+} }
+
+/// The user has chosen a file, or none.
+priv fn Shell.answered(mut s: Shell) needs { win.Win } {
+    let path = join_dialog(std.mem.replace(mut s.dialog, .None))
+    let asked = std.mem.replace(mut s.asked, .None)
+    s.touch()
+    if asked is .Some(a) && path != "" { if a.1 { write_eq(mut s.m, a.0, path) } else { read_eq(mut s.m, a.0, path) } }
+}
+
+const CLS_OPEN: win.Guid = win.guid(0xDC1C5A9C, 0xE88A, 0x4DDE, 0xA5A1_60F82A20AEF7)
+const CLS_SAVE: win.Guid = win.guid(0xC0B4E2F3, 0xBA21, 0x4773, 0x8DBA_335EC946EB8B)
+const IID_DIALOG: win.Guid = win.guid(0x42F85136, 0xDB7E, 0x439C, 0x85F1_E4075D135FC8)
+
+priv fn choose_file(q: Question) -> str needs { win.Win } {
+    let com = win.Win.com_start(0, 6) >= 0
+    let path = ask_windows(q) catch { _ => "" }
+    if com { win.Win.com_end() }
+    let _ = win.Win.thread_post(q.asker, win.FILE, 0, 0)
+    path
+}
+
+priv fn forget_all(all: [u64]) needs { win.Win } { for t in all { win.forget(t) } }
+
+priv fn ask_windows(q: Question) -> str needs { win.Win } fails { win.Fault } {
+    let d: u64 = 0
+    win.sure(win.Win.com_new(if q.save { CLS_SAVE } else { CLS_OPEN }, 0, 1, IID_DIALOG, mut d))?
+    defer win.release(d)
+    let texts = [win.lasting(q.kind), win.lasting("*.txt"), win.lasting("*.*")]
+    defer forget_all(texts)
+    let kinds = win.Win.alloc(win.Win.heap(), 8, 32)
+    defer win.forget(kinds)
+    let _ = win.Win.put_longs(kinds, [texts[0], texts[1], texts[2], texts[2]], 32)
+    win.sure(win.Win.m_up(win.slot(d, 4), d, 2, kinds))?
+    let _ = win.Win.m_w(win.slot(d, 22), d, win.wide("txt"))
+    if q.name != "" { let _ = win.Win.m_w(win.slot(d, 15), d, win.wide(q.name)) }
+    win.sure(win.Win.m_p(win.slot(d, 3), d, q.window))?
+    let item: u64 = 0
+    win.sure(win.Win.m_o64(win.slot(d, 20), d, mut item))?
+    defer win.release(item)
+    let name: u64 = 0
+    win.sure(win.Win.m_uo(win.slot(item, 5), item, 0x80058000, mut name))?
+    win.take_text(name)
+}
+
+// ---- where the window goes ----
+
+/// Where it was, or in the middle of the screen with the mouse.
+fn place_for(saved: Option<Vec<i32>>) -> [i32; 4] needs { win.Win } {
+    if saved is .Some(a) && a.len() == 4 && a[2] >= 300 && a[3] >= 200 {
+        // at least the title bar has to be within reach
+        if win.Win.screen_with([a[0] + 40, a[1] + 8, a[0] + a[2] - 40, a[1] + 32], 0) != 0 { return [a[0], a[1], a[2], a[3]] }
+    }
+    let mouse: [i32; 2] = [0; 2]
+    let _ = win.Win.mouse_at(mut mouse)
+    let screen = win.Win.screen_at(mouse[0].to_u32().to_u64() | (mouse[1].to_u32().to_u64() << 32), 1)
+    let info: [i32; 10] = [0; 10]
+    info[0] = 40
+    let _ = win.Win.screen_info(screen, mut info)
+    let (dpi, same) = (96u32, 96u32)
+    let _ = win.Win.dpi_of(screen, 0, mut dpi, mut same)
+    let k = dpi.to_f32() / 96.0
+    let a: [i32; 4] = [0, 0, (FIRST.x * k).to_i32(), (FIRST.y * k).to_i32()]
+    let _ = win.Win.window_around(mut a, 0x00CF0000, 0, 0, dpi)
+    // without the taskbar
+    let (fw, fh) = (info[7] - info[5], info[8] - info[6])
+    let (w, h) = (std.num.min(a[2] - a[0], fw - 16), std.num.min(a[3] - a[1], fh - 16))
+    [info[5] + (fw - w) / 2, info[6] + (fh - h) / 2, w, h]
+}
+
+priv fn number(c: theme.Color) -> u32 {
+    let out: u32 = 0
+    for v in [c.b, c.g, c.r] { out = (out << 8) | (v * 255.0).round().to_u32() }
+    out
+}
+
+/// A second Tizbas with settings of its own keeps out of the way of the first.
+pub fn class_name() -> str needs { win.Win } { if win.variable("TIZBAS_FOLDER") == "" { "TizbasWindow" } else { "TizbasWindowOther" } }
+
+// ---- from the beginning to the end ----
+
+/// Shows the window and does what the user wants until the user quits. The brain has to be running
+/// already, and is told to quit at the end, also if there is no window to begin with.
+pub fn run_window(start: Start, move brain: app.Brain) needs { win.Win, std.sys.Threads } fails { win.Fault } {
+    // in case the manifest is missing
+    let _ = win.Win.dpi_aware(0xFFFFFFFF_FFFFFFFC)
+    dark_menus()
+    let least = [(ROOM.x * 0.62).to_i32(), (ROOM.y * 0.62).to_i32()]
+    let wanted = win.Wanted { class: class_name(), place: place_for(start.settings.window), hidden: start.quiet, back: number(theme.BACK), bar: number(theme.RAIL), least }
+    match try win.Window.new(wanted) {
+        .Ok(window) => live(start, move window, move brain)
+        .Err(e) => {
+            brain.send(.Quit)
+            brain.close()
+            fail e
+        }
+    }
+}
+
+priv fn live(start: Start, move window: win.Window, move brain: app.Brain) needs { win.Win, std.sys.Threads } {
+    let com = win.com_begin()
+    let cursors: Vec<u64> = []
+    for n in [32512u64, 32649, 32513, 32644, 32645, 32646] { cursors.push(win.Win.cursor(0, n)) }
+    let told = brain.told
+    let tray: Option<Tray> = if start.quiet { Option.None } else { Option.Some(Tray.new(window.h)) }
+    let resume: Option<u64> = if start.settings.power { Option.Some(win.now() + PATIENCE) } else { Option.None }
+    let m = app.Model.new(start.settings.clone(), move brain, start.file)
+    let s = Shell { window: move window, me: win.Win.own_thread(), m: move m, v: View.new(.Mixer), ui: Ui.new(Gfx {}), quiet: start.quiet, tray, cursors, resume }
+    s.news()
+    if !start.tray { s.show() }
+
+    // one that is on time to a fraction of a millisecond
+    let timer = win.Win.timer_new(0, 0, 2, 0x001F0003)
+    let msg: [u64; 6] = [0; 6]
+    while !s.over {
+        while !s.over && win.Win.message_peek(mut msg, 0, 0, 0, 1) != 0 {
+            let what = msg[1].to_u32()
+            if msg[0] == 0 && what >= win.PAINT { s.handle(what, msg[2], msg[3]) } else {
+                let _ = win.Win.message_translate(msg)
+                let _ = win.Win.message_send_on(msg)
+            }
+        }
+        if s.over { break }
+        let wait = s.step()
+        let wish = std.mem.replace(mut s.v.wish, .None)
+        if wish is .Some(x) { s.fulfil(x) }
+        if s.resume is .Some(until) {
+            let t = win.now()
+            if t >= until {
+                // this time it says what is missing
+                s.carry_on()
+                s.calm()
+                s.dirty = true
+            } else { wait = .Some(std.num.min(wait ?? (until - t), until - t)) }
+        }
+        let ms = win.FOREVER
+        let n: u32 = 1
+        if wait is .Some(ns) {
+            if timer != 0 && ns > 0 && win.Win.timer_set(timer, [0 - (ns / 100).to_i64()], 0, 0, 0, 0) != 0 { n = 2 } else { ms = (ns / MS).to_u32() + (if ns > 0 { 1 } else { 0 }) }
+        }
+        // for the brain, the timer, and whatever there is in the way of messages
+        if win.Win.message_wait(n, [told, timer], ms, 0x04FF, 4) == 0 {
+            s.news()
+            s.dirty = true
+        }
+    }
+    let _ = win.Win.close(timer)
+    let Shell { window, m, ui, dialog, helper, .. } = s
+    ui.close()
+    window.close()
+    // an open dialog goes away with its window
+    let _ = join_dialog(move dialog)
+    join_errand(move helper)
+    m.close()
+    if com { win.Win.com_end() }
+}

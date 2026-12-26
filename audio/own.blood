@@ -1,0 +1,461 @@
+/// Sound devices of our own, "Tizbas - Gaming" and so on, which programs can choose in their settings.
+namespace audio
+
+/// The number of the microphone among them; the ones before are the channels.
+pub const MIC: u64 = 4
+/// Where Windows lists our devices, and nobody else's. Nothing outside of it is ever touched.
+const NODE: str = "ROOT\\TIZBAS\\"
+/// Where Windows keeps the place in that list for each end of a device.
+const ABOUT: win.Guid = win.guid(0xB3F8FA53, 0x0004, 0x438E, 0x900351A46E139BFC)
+const PLACE: [u32; 5] = win.key(ABOUT, 2)
+
+/// Why there are no devices, or not all of them.
+@derive(Copy, std.Eq, Show)
+pub enum Trouble {
+    /// The user has said no when Windows asked.
+    Refused
+    /// Steam's driver isn't on this PC.
+    NoDriver
+    /// The devices for the channels are there, but the microphone would not work.
+    NoMic
+    /// The log knows more.
+    Failed
+}
+
+/// How far adding (or removing) them has come.
+@derive(Copy, std.Eq, Show)
+pub enum Job {
+    /// Windows shows its question.
+    Asking(bool)
+    Working(bool)
+    Done { add: bool, trouble: Option<Trouble> }
+}
+
+/// Which of ours a device is, by the place where Windows lists it.
+pub fn part_of(place: str) -> Option<u64> {
+    let all = std.text.ascii_upper_str(place)
+    let at = all.find(NODE) catch { _ => return .None }
+    let n = std.text.parse_u64(all[at + NODE.len()..]) catch { _ => return .None }
+    if n <= MIC { .Some(n) } else { .None }
+}
+
+/// One for each channel, in their order, and the microphone.
+const NAMES: [str; 5] = ["Gaming", "Chat", "Media", "Aux", "Microphone"]
+/// What Windows shows in brackets behind the name.
+const BRACKETS_TEXT: str = "Tizbas Virtual Audio"
+const BRACKETS: [u32; 5] = win.key(ABOUT, 6)
+const HARDWARE: str = "ROOT\\SteamStreamingSpeakers"
+const DRIVERS: str = "System32\\DriverStore\\FileRepository\\steamstreamingspeakers.inf_*"
+const MEDIA_CLASS: win.Guid = win.guid(0x4D36E96C, 0xE325, 0x11CE, 0xBFC1_08002BE10318)
+/// The user has said no, as Windows puts it.
+const CANCELLED: u32 = 1223
+
+fn place(part: u64) -> str { "${NODE}000$part" }
+
+fn label(part: u64, output: bool) -> str {
+    // what the others see is where the channels play into and where the microphone comes out
+    let seen = output != (part == MIC)
+    "Tizbas - ${NAMES[part]}${if seen { "" } else { " (internal)" }}"
+}
+
+/// Whether Windows has the driver, so that it only needs to be told to use it.
+pub fn possible() -> bool needs { win.Win } {
+    let root = win.variable("SystemRoot")
+    let found: Vec<u8> = Vec.zeroed_u8(592)
+    let h = win.Win.find_first(win.wide("$root\\$DRIVERS"), mut found)
+    if h == 0xFFFFFFFFFFFFFFFF { return false }
+    let _ = win.Win.find_close(h)
+    true
+}
+
+/// The devices for the channels are all there, and the microphone.
+pub fn own_there(devices: [Device]) -> (bool, bool) {
+    let all = true
+    for p in 0..MIC { all = all && has_end(devices, p, true) }
+    (all, has_end(devices, MIC, true) && has_end(devices, MIC, false))
+}
+priv fn has_end(devices: [Device], part: u64, output: bool) -> bool { devices.any({ d => d.kind == Kind.Own(part) && d.output == output }) }
+
+/// Lets Windows ask the user for administrator rights and waits until the work is done. `started` is
+/// called once the user has said yes.
+pub fn ask_for_own(add: bool, window: u64, started: || -> ()) -> Option<Trouble> needs { win.Win } {
+    let _ = win.Win.com_start(0, 2 | 4)
+    let verb = win.lasting("runas")
+    let exe = win.lasting(win.own_path())
+    let args = win.lasting(if add { "--devices add" } else { "--devices remove" })
+    // the size, and that we want to wait for it
+    let x: [u64; 14] = [112 | ((0x40u64 | 0x100) << 32), window, verb, exe, args, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let ok = win.Win.shell_run(mut x) != 0
+    let why = win.Win.last_error()
+    for p in [verb, exe, args] { win.forget(p) }
+    if !ok {
+        if why == CANCELLED { return .Some(.Refused) }
+        win.note("own devices: ${win.Fault { code: (0x80070000 | why).to_i32() }.message()}")
+        return .Some(.Failed)
+    }
+    started()
+    let code: u32 = 99
+    if win.Win.wait(x[13], 120000) == 0 { let _ = win.Win.process_exit(x[13], mut code) }
+    let _ = win.Win.close(x[13])
+    read_code(code)
+}
+
+fn code_of(t: Option<Trouble>) -> u32 {
+    match t {
+        .None => 0
+        .Some(.Refused) => 1
+        .Some(.NoDriver) => 2
+        .Some(.NoMic) => 3
+        .Some(.Failed) => 4
+    }
+}
+
+fn read_code(code: u32) -> Option<Trouble> {
+    match code {
+        0 => .None
+        1 => .Some(.Refused)
+        2 => .Some(.NoDriver)
+        3 => .Some(.NoMic)
+        _ => .Some(.Failed)
+    }
+}
+
+/// The part that needs administrator rights. Returns the exit code for `ask_for_own`.
+pub fn work_on_own(what: str) -> u32 needs { win.Win } {
+    let _ = win.com_begin()
+    let done = match what {
+        "add" => add_own()
+        "remove" => remove_own()
+        _ => Option.Some(Trouble.Failed)
+    }
+    win.note("own devices, $what: ${if done is .Some(t) { "$t" } else { "ok" }}")
+    code_of(done)
+}
+
+priv fn failed(what: str, e: win.Fault) -> Trouble needs { win.Win } {
+    win.note("own devices, $what: ${e.message()}")
+    .Failed
+}
+
+priv fn add_own() -> Option<Trouble> needs { win.Win } {
+    if !possible() { return .Some(.NoDriver) }
+    let devices = Devices.new() catch { e => return .Some(failed("the sound service", e)) }
+    // Windows likes to make a new device the default one
+    let before = own_defaults(devices)
+    let new: Vec<u64> = []
+    let trouble: Option<Trouble> = .None
+    for part in 0..MIC + 1 {
+        match try create(part) {
+            .Ok(is_new) => if is_new { new.push(part) }
+            .Err(e) => {
+                trouble = .Some(failed(NAMES[part], e))
+                break
+            }
+        }
+    }
+    if trouble is .None { trouble = furnish(devices) }
+    match trouble {
+        .Some(.NoMic) => remove_one(MIC)
+        .Some(_) => for p in new { remove_one(p) }
+        .None => {}
+    }
+    bring_back(devices, before)
+    devices.close()
+    trouble
+}
+
+priv fn remove_one(part: u64) needs { win.Win } { delete(part) catch { e => { let _ = failed(NAMES[part], e) } } }
+
+priv fn remove_own() -> Option<Trouble> needs { win.Win } {
+    let devices = Devices.new() catch { e => return .Some(failed("the sound service", e)) }
+    let before = own_defaults(devices)
+    // the program is letting go of them
+    win.Win.sleep(1500)
+    let trouble: Option<Trouble> = .None
+    for part in 0..MIC + 1 { delete(part) catch { e => { trouble = .Some(failed(NAMES[part], e)) } } }
+    bring_back(devices, before)
+    devices.close()
+    trouble
+}
+
+/// The default devices: for playing and for recording, for each role.
+priv fn own_defaults(devices: Devices) -> Vec<Option<str>> needs { win.Win } {
+    let v: Vec<Option<str>> = []
+    for output in [true, false] { for role in 0u32..3 { v.push(devices.default(output, role)) } }
+    v
+}
+
+priv fn bring_back(devices: Devices, before: [Option<str>]) needs { win.Win } {
+    win.Win.sleep(300)
+    for i in 0..before.len() {
+        let .Some(id) = before[i].clone() else { continue }
+        if !devices.is_active(id) { continue }
+        let role = (i % 3).to_u32()
+        if (devices.default(i < 3, role) ?? "") == id { continue }
+        let done = try set_default(id, role)
+        win.note("own devices, default for role $role back to $id: ${if done is .Err(e) { e.message() } else { "ok" }}")
+    }
+}
+
+/// A list of devices for the setup functions of Windows, holding the one we are working on.
+priv struct Set { list: u64, info: [u8; 32] }
+
+priv fn new_set() -> Set needs { win.Win } fails { win.Fault } {
+    let list = win.Win.setup_new(MEDIA_CLASS, 0)
+    if list == 0xFFFFFFFFFFFFFFFF { fail win.last() }
+    let info: [u8; 32] = [0; 32]
+    win.put32(mut info, 0, 32)
+    Set { list, info }
+}
+fn Set.end(s: Set) needs { win.Win } { let _ = win.Win.setup_end(s.list) }
+
+/// The one that is there already.
+priv fn open_set(part: u64) -> Set needs { win.Win } fails { win.Fault } {
+    let s = new_set()?
+    if win.Win.setup_open(s.list, win.wide(place(part)), 0, 0, mut s.info) == 0 {
+        let e = win.last()
+        s.end()
+        fail e
+    }
+    s
+}
+
+fn Set.runs(s: Set) -> bool needs { win.Win } {
+    let (state, problem) = (0u32, 0u32)
+    win.Win.setup_status(mut state, mut problem, win.get32(s.info, 20), 0) == 0 && state & 8 != 0
+}
+
+/// Has Windows find the driver and start the device.
+fn Set.install(mut s: Set) needs { win.Win } fails { win.Fault } {
+    let restart: i32 = 0
+    if win.Win.setup_install(0, s.list, mut s.info, 0, 0, mut restart) == 0 { fail win.last() }
+    if restart != 0 || !s.runs() { win.note("own devices: installed, but it needs a restart: ${restart != 0}, runs: ${s.runs()}") }
+}
+
+fn Set.uninstall(mut s: Set) needs { win.Win } fails { win.Fault } {
+    let restart: i32 = 0
+    if win.Win.setup_uninstall(0, s.list, mut s.info, 0, mut restart) == 0 { fail win.last() }
+    if restart != 0 { win.note("own devices: Windows wants a restart to finish removing it") }
+}
+
+/// The names of the hardware a device can be, which end with an empty one.
+fn hardware() -> Vec<u16> {
+    let w = win.wide(HARDWARE)
+    w.push(0)
+    w
+}
+
+/// True if it is a new one.
+priv fn create(part: u64) -> bool needs { win.Win } fails { win.Fault } {
+    if (try open_set(part)) is .Ok(old) {
+        let is = old
+        defer is.end()
+        if !is.runs() { is.install()? }
+        return false
+    }
+    let s = new_set()?
+    defer s.end()
+    let name = "Tizbas ${NAMES[part]}"
+    let ids = hardware()
+    let called = win.wide(name)
+    if win.Win.setup_create(s.list, win.wide(place(part)), MEDIA_CLASS, called, 0, 0, mut s.info) == 0
+        || win.Win.setup_set(s.list, mut s.info, 1, ids, (ids.len() * 2).to_u32()) == 0
+        || win.Win.setup_set(s.list, mut s.info, 12, called, (called.len() * 2).to_u32()) == 0
+        || win.Win.setup_call(0x19, s.list, mut s.info) == 0 { fail win.last() }
+    s.install() catch { e => {
+        s.uninstall() catch { _ => () }
+        fail e
+    } }
+    win.note("own devices: $name added")
+    true
+}
+
+priv fn delete(part: u64) needs { win.Win } fails { win.Fault } {
+    // not there is fine too
+    let s = open_set(part) catch { _ => return }
+    defer s.end()
+    s.uninstall()?
+    win.note("own devices: ${NAMES[part]} removed")
+}
+
+priv fn own_ones(devices: Devices) -> Vec<Device> needs { win.Win } {
+    let v: Vec<Device> = []
+    for d in devices.list() { if d.kind.is_own() { v.push(d.clone()) } }
+    v
+}
+
+/// Waits until the sound service has noticed the new devices, and gives them names and formats. They
+/// stay switched off until they are needed.
+priv fn furnish(devices: Devices) -> Option<Trouble> needs { win.Win } {
+    let start = win.now()
+    let all: Vec<Device> = []
+    loop {
+        all = own_ones(devices)
+        let waited = (win.now() - start) / 1000000
+        // the recording ends that nobody needs may take a moment longer
+        if own_there(all) == (true, true) && (all.len() == 10 || waited > 3000) { break }
+        if waited > 20000 {
+            win.note("own devices: only these have come up:${list_names(all)}")
+            return .Some(.Failed)
+        }
+        win.Win.sleep(100)
+    }
+    for d in all {
+        // from an earlier time. Only a device that is on can say what it takes
+        if !d.active { devices.set_active(d.id, true) catch { e => win.note("own devices: ${d.name} stays off: ${e.message()}") } }
+    }
+    for d in all {
+        if d.kind is .Own(part) { rename(devices, d, label(part, d.output)) }
+        if (try devices.volume(d.id)) is .Ok(v) {
+            v.set(1.0, false)
+            v.close()
+        }
+    }
+    for part in 0..MIC {
+        let ends: Vec<Device> = []
+        for d in all { if d.output && d.kind == Kind.Own(part) { ends.push(d.clone()) } }
+        // games can play in surround, and everything else is made for two
+        let chans: Vec<u64> = if part == 0 { [8, 2] } else { [2] }
+        let _ = agree(devices, ends, chans, [24, 32, 16])
+    }
+    let ends: Vec<Device> = []
+    for d in all { if d.kind == Kind.Own(MIC) { ends.push(d.clone()) } }
+    let mic = agree(devices, ends, [2, 1], [16, 32, 24])
+    for d in all { devices.set_active(d.id, false) catch { e => win.note("own devices: ${d.name} stays on: ${e.message()}") } }
+    if mic { .None } else { .Some(.NoMic) }
+}
+
+priv fn list_names(all: [Device]) -> str {
+    let s = ""
+    for d in all { s = "$s ${d.name}," }
+    s
+}
+
+/// The microphone gets 16 bits. The driver goes back to the start of its buffer in steps that fit 4 bytes
+/// but not the 6 of 24 bit stereo: whenever one end started anew, every third to second time all that
+/// came out was noise, as loud as it gets, until the next start.
+const VOICE_BITS: u64 = 16
+
+/// Earlier versions gave the microphone 24 bits. This is best done while nobody uses it.
+pub fn keep_whole(devices: Devices) needs { win.Win } {
+    let ends: Vec<str> = []
+    let old = false
+    for d in own_ones(devices) {
+        if d.kind != Kind.Own(MIC) { continue }
+        ends.push(d.id.clone())
+        if (try device_format(d.id)) is .Ok(f) && f.1 == 2 && f.2 == 24 { old = true }
+    }
+    if ends.len() != 2 || !old { return }
+    for id in ends { win.note("own devices, the microphone gets $VOICE_BITS bits: ${give_format(id, 48000, 2, VOICE_BITS)}") }
+}
+
+priv fn mask_for(chans: u64) -> u32 {
+    match chans {
+        // 7.1 with speakers at the sides
+        8 => 0x63F
+        2 => 3
+        _ => 4
+    }
+}
+
+/// Sets a format and says what the device has then.
+priv fn give_format(id: str, rate: u32, chans: u64, bits: u64) -> str needs { win.Win } {
+    let mask = mask_for(chans)
+    let said = match try set_format(id, wave_format(rate, chans, bits, mask, false), wave_format(rate, chans, 32, mask, true)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message()
+    }
+    match try device_format(id) {
+        .Ok(f) => "$said, it has ${f.0} Hz, ${f.1} channels, ${f.2} bits"
+        .Err(e) => "$said, ${e.message()}"
+    }
+}
+
+/// What a device says to a format: 0 for yes, 1 for something close to it.
+priv fn takes(devices: Devices, id: str, format: [u8]) -> i32 needs { win.Win } {
+    let dev = devices.get(id) catch { e => return e.code }
+    defer win.release(dev)
+    let client = activate(dev, IID_CLIENT) catch { e => return e.code }
+    defer win.release(client)
+    win.Win.m_takes(win.slot(client, 7), client, 1, format, 0)
+}
+const UNSUPPORTED: i32 = -2004287480
+
+/// Gives all of them the same format, with the first of these numbers of channels and bits that works. The
+/// driver passes on bytes and not sound, so what goes in at one end comes out as noise if the other end
+/// reads it differently.
+priv fn agree(devices: Devices, ends: [Device], chans: [u64], bits: [u64]) -> bool needs { win.Win } {
+    for rate in [48000u32, 44100] { for c in chans { for b in bits {
+        let f = wave_format(rate, c, b, mask_for(c), false)
+        let start = win.now()
+        let says: Vec<i32> = []
+        loop {
+            says.clear()
+            for d in ends { says.push(takes(devices, d.id, f)) }
+            // anything but a plain no can mean that the new device is not ready to answer
+            if says.view_of().all({ r => r == 0 || r == 1 || r == UNSUPPORTED }) || win.now() - start > 1500000000 { break }
+            win.Win.sleep(100)
+        }
+        if says.view_of().any({ r => r == 1 || r == UNSUPPORTED }) { continue }
+        let good = true
+        for d in ends {
+            win.note("own devices, ${d.name}, $rate Hz, $c channels, $b bits: ${give_format(d.id, rate, c, b)}")
+            good = good && if (try device_format(d.id)) is .Ok(is) { is == (rate, c, b) } else { false }
+        }
+        if good { return true }
+    } } }
+    win.note("own devices: no common format for${list_names(ends)}")
+    false
+}
+
+priv fn property_of(devices: Devices, id: str, key: [u32]) -> str needs { win.Win } {
+    let dev = devices.get(id) catch { _ => return "" }
+    defer win.release(dev)
+    let store: u64 = 0
+    if win.Win.m_uo(win.slot(dev, 4), dev, 0, mut store) < 0 { return "" }
+    defer win.release(store)
+    text_property(store, key)
+}
+
+priv fn write_property(devices: Devices, id: str, key: [u32], text: u64) needs { win.Win } fails { win.Fault } {
+    let dev = devices.get(id)?
+    defer win.release(dev)
+    let store: u64 = 0
+    win.sure(win.Win.m_uo(win.slot(dev, 4), dev, 2, mut store))?
+    defer win.release(store)
+    win.sure(win.Win.m_set(win.slot(store, 6), store, key, [31, text, 0]))?
+    win.sure(win.Win.m0(win.slot(store, 7), store))?
+}
+
+/// The name in front and the one in brackets. Windows has more than one way to change them, and not all
+/// of them work everywhere.
+priv fn rename(devices: Devices, d: Device, called: str) needs { win.Win } {
+    for front in [true, false] {
+        let name = if front { called.clone() } else { BRACKETS_TEXT.clone() }
+        let key = if front { LABEL } else { BRACKETS }
+        // as a text the way Windows keeps the names of devices, and not as a BSTR: that is stored just as
+        // readily, and then shown as nothing by everybody
+        let text = win.lasting(name)
+        let tried = ""
+        for way in 0u64..4 {
+            if property_of(devices, d.id, key) == name { break }
+            match way {
+                0 => write_property(devices, d.id, key, text) catch { e => { tried = "$tried direct: ${e.message()}" } }
+                1 => set_property(d.id, key, [31, text, 0]) catch { e => { tried = "$tried policy: ${e.message()}" } }
+                2 => if !write_name(d, front, name) { tried = "$tried registry: no" }
+                _ => { tried = "$tried nothing works" }
+            }
+        }
+        win.forget(text)
+        win.note("own devices, \"$name\": ${if tried == "" { "ok" } else { tried }}")
+    }
+}
+
+const MACHINE: u64 = 0x80000002
+
+priv fn write_name(d: Device, front: bool, name: str) -> bool needs { win.Win } {
+    let from = d.id.rfind(".") catch { _ => return false }
+    let id = d.id[from + 1..].clone()
+    let path = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\${if d.output { "Render" } else { "Capture" }}\\$id\\Properties"
+    set_registry_text(MACHINE, path, if front { "{a45c254e-df1c-4efd-8020-67d146a850e0},2" } else { "{b3f8fa53-0004-438e-9003-51a46e139bfc},6" }, name)
+}

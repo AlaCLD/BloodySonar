@@ -1,0 +1,242 @@
+/// Filter design.
+///
+/// The usual digital EQ formulas squash filters near the top of the spectrum: a bell at 16 kHz comes
+/// out up to 9 dB away from what was asked for. The designs here follow the analog original all the
+/// way up instead. Bells and low cuts use Martin Vicanek's "Matched Second Order Digital Filters";
+/// shelves and high cuts are fitted at three frequencies with the same maths.
+namespace dsp
+
+const PI: f64 = 3.141592653589793
+
+@derive(Copy, std.Eq, Show, std.Json)
+pub enum Kind { Peak, LowShelf, HighShelf, LowCut, HighCut, Notch }
+
+pub const KINDS: [Kind; 6] = [Kind.Peak, Kind.LowShelf, Kind.HighShelf, Kind.LowCut, Kind.HighCut, Kind.Notch]
+
+pub fn Kind.has_gain(k: Kind) -> bool { k is .Peak | .LowShelf | .HighShelf }
+pub fn Kind.has_slope(k: Kind) -> bool { k is .LowCut | .HighCut }
+
+/// One point on the equalizer.
+@derive(Copy, std.Eq, Show, std.Json)
+pub struct Band {
+    pub on: bool = true
+    pub kind: Kind = Kind.Peak
+    pub freq: f32 = 1000.0
+    pub gain: f32 = 0.0
+    pub q: f32 = 1.0
+    /// Steepness of the cuts in dB per octave: 12, 24 or 48.
+    pub slope: u8 = 12
+}
+
+pub const MIN_FREQ: f32 = 20.0
+pub const MAX_FREQ: f32 = 20000.0
+pub const MAX_GAIN: f32 = 24.0
+pub const MIN_Q: f32 = 0.1
+pub const MAX_Q: f32 = 18.0
+pub const BUTTERWORTH: f32 = 0.70710678
+
+pub fn Band.new(kind: Kind, freq: f32, gain: f32, q: f32) -> Band { Band { kind, freq, gain, q } }
+
+priv fn fix(v: f32, lo: f32, hi: f32, d: f32) -> f32 { if v.is_finite() { v.clamp(lo, hi) } else { d } }
+
+/// Pulls every value into its allowed range; broken numbers become the defaults.
+pub fn Band.sane(b: Band) -> Band {
+    Band {
+        on: b.on
+        kind: b.kind
+        freq: fix(b.freq, MIN_FREQ, MAX_FREQ, 1000.0)
+        gain: fix(b.gain, -MAX_GAIN, MAX_GAIN, 0.0)
+        q: fix(b.q, MIN_Q, MAX_Q, 1.0)
+        slope: if b.slope < 18 { 12 } else if b.slope < 36 { 24 } else { 48 }
+    }
+}
+
+/// Does this band change the sound at all?
+pub fn Band.does_something(b: Band) -> bool { b.on && (!b.kind.has_gain() || b.gain.abs() > 0.004) }
+
+/// `(b0 + b1 z^-1 + b2 z^-2) / (1 + a1 z^-1 + a2 z^-2)`
+@derive(Copy)
+pub struct Biquad {
+    pub b0: f64 = 1.0
+    pub b1: f64 = 0.0
+    pub b2: f64 = 0.0
+    pub a1: f64 = 0.0
+    pub a2: f64 = 0.0
+}
+
+@inline
+priv fn sq(x: f64) -> f64 { x * x }
+
+/// Squared gain at the angular frequency `w` (radians per sample).
+pub fn Biquad.mag2(f: Biquad, w: f64) -> f64 {
+    let p1 = sq((w * 0.5).sin())
+    let p0 = 1.0 - p1
+    let p2 = 4.0 * p0 * p1
+    let num = sq(f.b0 + f.b1 + f.b2) * p0 + sq(f.b0 - f.b1 + f.b2) * p1 - 4.0 * f.b0 * f.b2 * p2
+    let den = sq(1.0 + f.a1 + f.a2) * p0 + sq(1.0 - f.a1 + f.a2) * p1 - 4.0 * f.a2 * p2
+    num.max(0.0) / den.max(1e-300)
+}
+
+/// The filter that undoes this one.
+priv fn inverted(f: Biquad) -> Biquad {
+    let k = 1.0 / f.b0
+    Biquad { b0: k, b1: f.a1 * k, b2: f.a2 * k, a1: f.b1 * k, a2: f.b2 * k }
+}
+
+/// Second-order polynomial in s (with the corner at 1), highest power first.
+@derive(Copy)
+pub struct Poly { pub c2: f64, pub c1: f64, pub c0: f64 }
+
+pub fn poly(c2: f64, c1: f64, c0: f64) -> Poly { Poly { c2, c1, c0 } }
+
+pub fn Poly.mag2(p: Poly, s: f64) -> f64 { sq(p.c0 - p.c2 * s * s) + sq(p.c1 * s) }
+
+/// Digital poles that ring exactly like the analog ones.
+priv fn poles(d: Poly, w0: f64) -> (f64, f64) {
+    let k = (d.c0 / d.c2).sqrt()
+    let wn = k * w0
+    let q = d.c1 / d.c2 / (2.0 * k)
+    let c = if q <= 1.0 { ((1.0 - q * q).sqrt() * wn).cos() } else { ((q * q - 1.0).sqrt() * wn).cosh() }
+    (-2.0 * (-q * wn).exp() * c, (-2.0 * q * wn).exp())
+}
+
+@derive(Copy)
+priv struct Den { p1: f64, p2: f64, a0: f64, a1: f64, a2: f64 }
+
+priv fn Den.new(d: Poly, w0: f64) -> Den {
+    let (p1, p2) = poles(d, w0)
+    Den { p1, p2, a0: sq(1.0 + p1 + p2), a1: sq(1.0 - p1 + p2), a2: -4.0 * p2 }
+}
+
+priv fn Den.at(d: Den, p0: f64, p1: f64) -> f64 { d.a0 * p0 + d.a1 * p1 + d.a2 * 4.0 * p0 * p1 }
+
+/// Turns the squared numerator into real coefficients.
+priv fn Den.finish(d: Den, b0: f64, b1: f64, b2: f64) -> Biquad {
+    let s0 = b0.max(0.0).sqrt()
+    let s1 = b1.max(0.0).sqrt()
+    let w = 0.5 * (s0 + s1)
+    let n0 = 0.5 * (w + (w * w + b2).max(0.0).sqrt())
+    let n2 = if n0 > 0.0 { -b2 / (4.0 * n0) } else { 0.0 }
+    Biquad { b0: n0, b1: 0.5 * (s0 - s1), b2: n2, a1: d.p1, a2: d.p2 }
+}
+
+/// Fits the numerator so the gain is right at 0 Hz, at the corner and at the top of the spectrum.
+priv fn fit3(n: Poly, d: Poly, w0: f64) -> Biquad {
+    let den = Den.new(d, w0)
+    let p1 = sq((w0 * 0.5).sin())
+    let p0 = 1.0 - p1
+    let top = PI / w0
+    let b0 = n.mag2(0.0) / d.mag2(0.0) * den.a0
+    let b1 = n.mag2(top) / d.mag2(top) * den.a1
+    let b2 = (n.mag2(1.0) / d.mag2(1.0) * den.at(p0, p1) - b0 * p0 - b1 * p1) / (4.0 * p0 * p1)
+    den.finish(b0, b1, b2)
+}
+
+priv fn pow10(x: f64) -> f64 { std.f64.pow(10.0, x) }
+
+priv fn peak(w0: f64, gain_db: f64, q: f64) -> Biquad {
+    let boost = gain_db.abs()
+    let a = pow10(boost / 40.0)
+    let den = Den.new(poly(1.0, 1.0 / (a * q), 1.0), w0)
+    let g2 = pow10(boost / 10.0)
+    let p1 = sq((w0 * 0.5).sin())
+    let p0 = 1.0 - p1
+    let r1 = den.at(p0, p1) * g2
+    let r2 = (-den.a0 + den.a1 + 4.0 * (p0 - p1) * den.a2) * g2
+    let b0 = den.a0
+    let b2 = (r1 - r2 * p1 - b0) / (4.0 * p1 * p1)
+    let b1 = r2 + b0 + 4.0 * (p1 - p0) * b2
+    let up = den.finish(b0, b1, b2)
+    if gain_db < 0.0 { inverted(up) } else { up }
+}
+
+priv fn low_shelf(w0: f64, gain_db: f64, q: f64) -> Biquad {
+    let a = pow10(gain_db.abs() / 40.0)
+    let r = a.sqrt() / q
+    let up = fit3(poly(a, a * r, a * a), poly(a, r, 1.0), w0)
+    if gain_db < 0.0 { inverted(up) } else { up }
+}
+
+/// A high shelf is a volume change plus the opposite low shelf, which stays accurate at any corner.
+priv fn high_shelf(w0: f64, gain_db: f64, q: f64) -> Biquad {
+    let f = low_shelf(w0, -gain_db, q)
+    let k = pow10(gain_db / 20.0)
+    Biquad { b0: f.b0 * k, b1: f.b1 * k, b2: f.b2 * k, ..f }
+}
+
+priv fn high_cut(w0: f64, q: f64) -> Biquad { fit3(poly(0.0, 0.0, 1.0), poly(1.0, 1.0 / q, 1.0), w0) }
+
+priv fn low_cut(w0: f64, q: f64) -> Biquad {
+    let den = Den.new(poly(1.0, 1.0 / q, 1.0), w0)
+    let p1 = sq((w0 * 0.5).sin())
+    let b = q * den.at(1.0 - p1, p1).sqrt() / (4.0 * p1)
+    Biquad { b0: b, b1: -2.0 * b, b2: b, a1: den.p1, a2: den.p2 }
+}
+
+priv fn notch(w0: f64, q: f64) -> Biquad {
+    let (a1, a2) = poles(poly(1.0, 1.0 / q, 1.0), w0)
+    let c = -2.0 * w0.cos()
+    let k = (1.0 + a1 + a2) / (2.0 + c)
+    Biquad { b0: k, b1: k * c, b2: k, a1, a2 }
+}
+
+/// Most second-order pieces one band needs (a 48 dB per octave cut).
+pub const MAX_SECTIONS: u64 = 4
+
+/// Builds the band's filter for the sample rate and returns how many pieces it has.
+pub fn design(band: Band, rate: f64, mut out: [Biquad; 4]) -> u64 {
+    let w0 = 2.0 * PI * band.freq.to_f64().clamp(5.0, rate * 0.49) / rate
+    let g = band.gain.to_f64()
+    let q = band.q.to_f64().max(0.05)
+    if band.kind.has_gain() && g.abs() < 1e-4 {
+        out[0] = Biquad {}
+        return 1
+    }
+    match band.kind {
+        .Peak => out[0] = peak(w0, g, q)
+        .LowShelf => out[0] = low_shelf(w0, g, q)
+        .HighShelf => out[0] = high_shelf(w0, g, q)
+        .Notch => out[0] = notch(w0, q)
+        .LowCut | .HighCut => {
+            let n = std.num.max(band.slope.to_u64(), 12) / 12
+            for k in 0..n {
+                // Butterworth set, with the resonance the user asked for on the sharpest piece
+                let s = 1.0 / (2.0 * (PI * (2 * k + 1).to_f64() / (4 * n).to_f64()).cos())
+                if k == n - 1 { s *= q / BUTTERWORTH.to_f64() }
+                out[k] = if band.kind == .LowCut { low_cut(w0, s) } else { high_cut(w0, s) }
+            }
+            return n
+        }
+    }
+    1
+}
+
+/// Gain in dB of a set of bands at each frequency, from the very coefficients the sound goes through.
+pub fn response_db(bands: [Band], rate: f64, freqs: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = 0.0 }
+    let s: [Biquad; 4] = [Biquad {}; 4]
+    for band in bands {
+        if !band.does_something() { continue }
+        let n = design(band, rate, mut s)
+        for i in 0..std.num.min(out.len(), freqs.len()) {
+            let w = 2.0 * PI * freqs[i].to_f64().min(rate * 0.4999) / rate
+            let m: f64 = 1.0
+            for k in 0..n { m *= s[k].mag2(w) }
+            out[i] += (10.0 * m.max(1e-20).log10()).to_f32()
+        }
+    }
+}
+
+/// The highest point of the whole curve in dB (never below 0).
+pub fn peak_gain_db(bands: [Band], rate: f64) -> f32 {
+    let freqs: Vec<f32> = []
+    for i in 0..240 { freqs.push(20.0 * std.f32.pow(1000.0, i.to_f32() / 239.0)) }
+    for b in bands {
+        if b.does_something() { freqs.push(b.freq) }
+    }
+    let db: Vec<f32> = Vec.filled(freqs.len(), 0.0)
+    response_db(bands, rate, freqs, mut db)
+    let top: f32 = 0.0
+    for d in db { top = top.max(d) }
+    top
+}

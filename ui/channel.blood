@@ -1,0 +1,182 @@
+/// A playback channel: everything about how games, calls or music sound.
+namespace ui
+
+const TEST_ICONS: [str; 4] = [icons.MEDIA, icons.STEPS, icons.SWEEP, icons.NOISE]
+const ANGLE: Range = range(10.0, 90.0, 1.0, 30.0)
+
+/// The cards under the equalizer: next to each other, or in two rows where there is less room.
+fn four_cells(mut b: R, wide: bool, one: [f32], two: [f32], all: [f32]) -> Vec<R> {
+    if wide { return b.top(208.0).columns(all, 14.0) }
+    let v = b.top(208.0).columns(one, 14.0)
+    let _ = b.top(14.0)
+    for c in b.top(208.0).columns(two, 14.0) { v.push(c) }
+    v
+}
+
+fn channel_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R, i: u64) needs { win.Win } {
+    let l = m.lang
+    let a = page
+    ui.accent = theme.CHANNEL[i]
+    let spot = app.Spot.Channel(i)
+    let on = title_or(m, m.s.output_of(i), "")
+    let own = if m.s.output_at(i) is .Some(n) { !m.s.outputs.v[n].profile().tunes.v.is_empty() } else { false }
+    let about = if on == "" { l.t("No output") } else if own { l.tf("Plays on {}, with sounds of its own", [on]) } else { l.tf("Plays on {}", [on]) }
+    let _ = page_head(mut ui, mut m, mut v, spot, mut a, CHANNEL_ICONS[i], channel_name(l, i), about)
+
+    let wide = a.w >= 1000.0
+    let low: f32 = if wide { 208.0 } else { 208.0 * 2.0 + 14.0 }
+    let high = (a.h - low - 14.0).max(330.0)
+    let all = high + 14.0 + low
+    let me = id("page")
+    let shown = r(a.x - 8.0, a.y, a.w + 16.0, a.h)
+    let dy = ui.scroll_begin(me, shown)
+    let b = r(a.x, a.y + dy, a.w, all)
+    eq_card(mut ui, mut m, mut v, spot, b.top(high))
+    let _ = b.top(14.0)
+    let cells = four_cells(mut b, wide, [1.0, 1.5], [1.0, 1.15], [1.0, 1.7, 0.95, 1.1])
+    let rest = tone_card(mut ui, mut m, spot, cells[0])
+    test_row(mut ui, m, rest, i)
+    space_card(mut ui, mut m, cells[1], i)
+    smart_card(mut ui, mut m, cells[2], i)
+    place_card(mut ui, mut m, cells[3], i)
+    ui.scroll_end(me, shown, all)
+}
+
+/// Sounds to try the settings with.
+priv fn test_row(mut ui: Ui, m: app.Model, rest: R, i: u64) needs { win.Win } {
+    let l = m.lang
+    let playing = m.hub({ h => h.is_testing(i) })
+    let a = rest
+    let _ = a.top(6.0)
+    let b = a.top(32.0)
+    let label = b.left(b.w - 4.0 * 34.0)
+    let _ = ui.g.text(label, l.t("Test"), BODY, theme.SOFT, .Left)
+    let which = id("which test")
+    let hints = [l.t("Music with bass, voice and treble"), l.t("Footsteps, moving around you"), l.t("One tone from the lowest to the highest"), l.t("Noise")]
+    for n in 0u64..4 {
+        let at = b.left(34.0).mid(32.0, 32.0)
+        let mine = playing && ui.memo(which) == n.to_f32()
+        if ui.icon_button(sub(5, "test", n), at, if mine { icons.STOP } else { TEST_ICONS[n] }, mine, hints[n]) {
+            let sound: Option<dsp.TestSound> = if mine { .None } else { .Some(dsp.TEST_SOUNDS[n]) }
+            m.brain().send(.Test(i, sound))
+            ui.set_memo(which, n.to_f32())
+        }
+    }
+    if playing { ui.again = true }
+}
+
+priv fn space_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let s = m.s.tune(i).sound.spatial
+    let was = s
+    card_switch(mut ui, mut b, id("space"), icons.ROOM, l.t("Spatial sound"), mut s.on)
+    let headphones = m.s.on_headphones(i)
+    let picture = b.take_right(if b.w > 300.0 { 122.0 } else { 0.0 })
+    if picture.w > 0.0 {
+        b.w -= 14.0
+        stage(mut ui, picture, s, headphones)
+    }
+    let at: u64 = if headphones { 0 } else { 1 }
+    if ui.segments(id("listen on"), b.top(30.0), [l.t("Headphones"), l.t("Speakers")], mut at) {
+        // this belongs to the device, not to the sound
+        if m.s.output_at(i) is .Some(n) {
+            let k = m.s.outputs.v[n].current
+            m.s.outputs.v[n].profiles[k].headphones = at == 0
+        }
+    }
+    let _ = b.top(8.0)
+    ui.g.fade = if s.on { 1.0 } else { 0.45 }
+    if headphones {
+        let names = [l.t("Width"), l.t("Room"), l.t("Distance")]
+        let w = widest(mut ui, names) + 10.0
+        slider_row(mut ui, id("sp width"), b.top(34.0), names[0], w, mut s.width, ANGLE, { v => "${fixed(v, 0)}°" })
+        slider_row(mut ui, id("sp room"), b.top(34.0), names[1], w, mut s.room, HALF, { v => percent(l, v) })
+        slider_row(mut ui, id("sp distance"), b.top(34.0), names[2], w, mut s.distance, HALF, { v => percent(l, v) })
+    } else {
+        let w = ui.g.width(l.t("Strength"), BODY) + 10.0
+        slider_row(mut ui, id("sp widen"), b.top(34.0), l.t("Strength"), w, mut s.widen, HALF, { v => percent(l, v) })
+        let _ = ui.g.para(r(b.x, b.y, b.w, 60.0), l.t("Spreads the sound beyond the edges of your speakers. Bass and voices stay where they are."), SMALL, theme.FAINT)
+    }
+    ui.g.fade = 1.0
+    if s != was { m.s.edit_tune(i, { mut t => t.sound.spatial = s }) }
+}
+
+/// You from above, and where the sound comes from.
+priv fn stage(mut ui: Ui, a: R, s: app.Spatial, headphones: bool) needs { win.Win } {
+    ui.g.round(a, 10.0, theme.WELL)
+    let c = p(a.center().x, a.center().y + 6.0)
+    let k = ui.glide(id("stage"), if s.on { 1.0 } else { 0.0 }, 12.0)
+    let ink = theme.FAINT.mix(ui.accent, k)
+    let near = 34.0 + if headphones { s.distance * 14.0 } else { 14.0 }
+    if headphones {
+        // the walls move out as the room grows
+        for n in 0u64..3 { ui.g.ring(c, near + 4.0 + n.to_f32() * (2.0 + 5.0 * s.room), 1.0, ink.a(0.28 - 0.08 * n.to_f32())) }
+    }
+    let width = if headphones { s.width } else { 30.0 + s.widen * 40.0 }
+    let angles: Vec<f32> = if headphones { [width, -width, 0.0, 100.0, -100.0, 145.0, -145.0] } else { [width, -width] }
+    for i in 0..angles.len() {
+        let u = angles[i] * 0.017453292
+        let q = p(c.x + near * u.sin(), c.y - near * u.cos())
+        ui.g.disc(q, 7.0, ink.a(0.18))
+        ui.g.disc(q, if i < 2 { 4.2 } else { 3.2 }, ink)
+    }
+    // the head
+    ui.g.disc(c, 13.0, theme.HOVER)
+    ui.g.fill([p(c.x - 4.0, c.y - 11.5), p(c.x, c.y - 18.0), p(c.x + 4.0, c.y - 11.5)], .Solid(theme.HOVER))
+    for x in [-13.5f32, 13.5] { ui.g.round(r(c.x + x - 2.5, c.y - 5.0, 5.0, 10.0), 2.5, if headphones { ink } else { theme.FAINT }) }
+}
+
+priv fn smart_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let s = m.s.tune(i).sound.smart
+    let was = s
+    card_switch(mut ui, mut b, id("smart"), icons.SQUEEZE, l.t("Smart volume"), mut s.on)
+    let _ = ui.g.para(b.top(58.0), l.t("Lifts quiet sounds and tames loud ones."), SMALL, theme.FAINT)
+    ui.g.fade = if s.on { 1.0 } else { 0.45 }
+    let w = ui.g.width(l.t("Strength"), BODY) + 10.0
+    slider_row(mut ui, id("smart amount"), b.top(34.0), l.t("Strength"), w, mut s.amount, HALF, { v => percent(l, v) })
+    // what it does right now: left is quieter, right is louder
+    let _ = b.top(12.0)
+    let bar = b.top(6.0)
+    let on = m.status.on
+    let gain = m.hub({ h => if s.on && on || h.is_testing(i) { h.chans[i].smart.get() } else { 0.0 } })
+    let g = ui.glide(id("smart now"), if s.on { gain } else { 0.0 }, 10.0)
+    ui.g.round(bar, 3.0, theme.WELL)
+    let mid = bar.center().x
+    let x = mid + (g / 24.0).clamp(-1.0, 1.0) * bar.w * 0.5
+    if (x - mid).abs() > 0.5 { ui.g.round(r(x.min(mid), bar.y, (x - mid).abs(), bar.h), 3.0, ui.accent) }
+    ui.g.rect(r(mid - 0.75, bar.y - 3.0, 1.5, bar.h + 6.0), theme.FAINT)
+    let line = b.top(20.0)
+    let _ = ui.g.text(line.left(b.w * 0.5), l.t("quieter"), TINY, theme.FAINT, .Left)
+    let _ = ui.g.text(line, l.t("louder"), TINY, theme.FAINT, .Right)
+    ui.g.fade = 1.0
+    if s != was { m.s.edit_tune(i, { mut t => t.sound.smart = s }) }
+}
+
+priv fn place_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win } {
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let _ = card_title(mut ui, mut b, icons.VOLUME, m.lang.t("Output and programs"))
+    output_picker(mut ui, mut m, b.top(32.0), i)
+    let _ = b.top(12.0)
+    programs(mut ui, mut m, b, i)
+}
+
+/// Where a channel is heard. Usually on the main output, whatever that is at the moment.
+fn output_picker(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win } {
+    let l = m.lang
+    let own = m.s.channels[i].output.clone()
+    let me = sub(5, "channel output", i)
+    let list = listenable(m)
+    let icon = output_icon(m, if own is .Some(_) { own.clone() } else { m.s.now_output.clone() })
+    if ui.picker(me, a, icon, title_or(m, own, l.t("Main output")), SMALL) {
+        let menu: Vec<Item> = [Item { icon: icons.VOLUME, note: title_or(m, m.s.now_output, ""), mark: own is .None, ..item(l.t("Main output")) }]
+        for d in list { menu.push(Item { icon: output_icon(m, .Some(d.id.clone())), mark: own == .Some(d.id.clone()), ..item(device_title(m, d)) }) }
+        ui.open_menu(me, a, menu)
+    }
+    if ui.picked(me) is .Some(n) { m.s.channels[i].output = if n >= 1 && n <= list.len() { .Some(list[n - 1].id.clone()) } else { .None } }
+}

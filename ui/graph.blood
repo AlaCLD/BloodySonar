@@ -1,0 +1,495 @@
+/// The equalizer's picture: the curve, its points, and the sound moving behind it.
+namespace ui
+
+pub struct Graph {
+    /// What is being shown. When it changes, everything starts over.
+    of: str = ""
+    pub selected: Option<u64> = .None
+    range: f32 = 12.0
+    /// A point being moved. Its position is kept apart from the band, which stops at its limits.
+    drag: Option<u64> = .None
+    drag_at: P = P {}
+    drag_mouse: P = P {}
+    /// What the menu is for: the band, or none, and where the mouse was.
+    menu: Option<(Option<u64>, P)> = .None
+    before: dsp.Analyzer
+    after: dsp.Analyzer
+    /// The latest sound before and after the equalizer. Whoever has it puts it in.
+    pub recent_in: Vec<f32>
+    pub recent_out: Vec<f32>
+    freqs: Vec<f32> = []
+    sum: Vec<f32> = []
+    one: Vec<f32> = []
+}
+
+/// What there is to show besides the bands.
+pub struct Scene {
+    /// Names what is shown.
+    pub of: str
+    pub tone: [f32; 3] = [0.0; 3]
+    pub on: bool = true
+    /// There is sound in `recent_in` and `recent_out`, at this rate.
+    pub live: bool = false
+    pub rate: f32 = 48000.0
+}
+
+const KINDS: [dsp.Kind; 6] = [.Peak, .LowShelf, .HighShelf, .LowCut, .HighCut, .Notch]
+const KIND_ICONS: [str; 6] = [icons.PEAK, icons.LOW_SHELF, icons.HIGH_SHELF, icons.LOW_CUT, icons.HIGH_CUT, icons.NOTCH]
+
+pub fn kind_name(l: app.Lang, k: dsp.Kind) -> str {
+    match k {
+        .Peak => l.t("Bell")
+        .LowShelf => l.t("Low shelf")
+        .HighShelf => l.t("High shelf")
+        .LowCut => l.t("Low cut")
+        .HighCut => l.t("High cut")
+        .Notch => l.t("Notch")
+    }
+}
+
+const SLOPES: [u8; 3] = [12, 24, 48]
+const RANGES: [f32; 4] = [12.0, 18.0, 24.0, 36.0]
+pub const FREQ: Range = log_range(dsp.MIN_FREQ, dsp.MAX_FREQ, 1.0, 1000.0)
+pub const GAIN: Range = range(-dsp.MAX_GAIN, dsp.MAX_GAIN, 0.1, 0.0)
+pub const WIDTH: Range = log_range(dsp.MIN_Q, dsp.MAX_Q, 0.01, 1.0)
+
+pub fn unit_of(f: f32) -> f32 { (f / 20.0).ln() / (1000.0f32).ln() }
+pub fn freq_at(u: f32) -> f32 { 20.0 * std.f32.pow(1000.0, u) }
+
+/// Where a point sits: cuts have no gain, so their height shows how much they ring.
+pub fn height(b: dsp.Band) -> f32 { if b.kind.has_gain() { b.gain } else if b.kind == .Notch { 0.0 } else { 20.0 * (b.q / dsp.BUTTERWORTH).log10() } }
+
+fn tenths(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
+
+/// A new band at this place: shelves at the ends, a bell everywhere else.
+pub fn born(f: f32, gain: f32) -> dsp.Band {
+    let kind: dsp.Kind = if f < 45.0 { .LowShelf } else if f > 13000.0 { .HighShelf } else { .Peak }
+    dsp.Band.new(kind, f.round(), tenths(gain), if kind == .Peak { 1.0 } else { dsp.BUTTERWORTH }).sane()
+}
+
+pub fn Graph.new() -> Graph {
+    Graph { before: dsp.Analyzer.new(), after: dsp.Analyzer.new(), recent_in: Vec.filled(dsp.SPECTRUM_SIZE, 0.0), recent_out: Vec.filled(dsp.SPECTRUM_SIZE, 0.0) }
+}
+
+pub fn Graph.is_dragging(g: Graph) -> bool { g.drag is .Some(_) }
+
+priv fn Graph.sort_out(mut g: Graph, of: str, n: u64) {
+    if g.of != of {
+        g.of = of.clone()
+        g.selected = .None
+        g.drag = .None
+        g.menu = .None
+        g.before = dsp.Analyzer.new()
+        g.after = dsp.Analyzer.new()
+    }
+    if g.selected is .Some(i) && i >= n { g.selected = .None }
+    if g.drag is .Some(i) && i >= n { g.drag = .None }
+}
+
+pub fn Graph.add(mut g: Graph, mut bands: Vec<dsp.Band>, b: dsp.Band) {
+    if bands.len() >= dsp.MAX_BANDS { return }
+    bands.push(b)
+    g.selected = .Some(bands.len() - 1)
+}
+
+/// Adds a band where there is the most room between the others.
+pub fn Graph.add_in_gap(mut g: Graph, mut bands: Vec<dsp.Band>) {
+    let f: f32 = 1000.0
+    if !bands.is_empty() {
+        let at: Vec<f32> = [-0.1, 1.1]
+        for b in bands { at.push(unit_of(b.freq)) }
+        at.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        let (widest, middle) = (0.0f32, 0.5f32)
+        for i in 1..at.len() {
+            // the last of several equal ones
+            if at[i] - at[i - 1] >= widest {
+                widest = at[i] - at[i - 1]
+                middle = (at[i] + at[i - 1]) * 0.5
+            }
+        }
+        f = freq_at(middle)
+    }
+    // round to a number one would type: two digits
+    let digits = std.f32.pow(10.0, f.log10().floor() - 1.0)
+    g.add(mut bands, dsp.Band.new(.Peak, (f / digits).round() * digits, 0.0, 1.0))
+}
+
+priv fn Graph.remove(mut g: Graph, mut bands: Vec<dsp.Band>, i: u64) {
+    let _ = bands.try_remove(i)
+    g.selected = .None
+    g.drag = .None
+}
+
+/// Where a frequency and a gain are in the picture.
+priv fn place(plot: R, f: f32, db: f32, range: f32) -> P { p(plot.x + plot.w * unit_of(f), plot.center().y - (db / range).clamp(-1.0, 1.0) * plot.h * 0.5) }
+
+/// The point under the mouse. The chosen one is a little easier to hit.
+priv fn Graph.near(g: Graph, plot: R, bands: [dsp.Band], q: P) -> Option<u64> {
+    let best: f32 = 15.0
+    let out: Option<u64> = .None
+    for i in 0..bands.len() {
+        let d = place(plot, bands[i].freq, height(bands[i]), g.range).dist(q) - if g.selected == .Some(i) { 2.0 } else { 0.0 }
+        if d < best {
+            best = d
+            out = .Some(i)
+        }
+    }
+    out
+}
+
+pub fn Graph.draw(mut g: Graph, mut ui: Ui, me: u64, a: R, s: Scene, mut bands: Vec<dsp.Band>) needs { win.Win } {
+    g.sort_out(s.of, bands.len())
+    let hit = ui.touch(me, a, false)
+    ui.g.round(a, 10.0, theme.WELL)
+    let plot = r(a.x + 14.0, a.y + 26.0, a.w - 28.0, a.h - 50.0)
+    let mouse = ui.io.mouse
+    let y0 = plot.center().y
+
+    // --- the mouse ---
+    let over = if hit.hover { g.near(plot, bands, mouse) } else { Option<u64>.None }
+    let (here_f, here_db) = (freq_at(((mouse.x - plot.x) / plot.w).clamp(0.0, 1.0)), (y0 - mouse.y) / (plot.h * 0.5) * g.range)
+    if hit.held && ui.io.pressed {
+        g.selected = over
+        let new = false
+        if ui.io.double {
+            if over is .Some(i) { if bands[i].kind.has_gain() { bands[i].gain = 0.0 } } else {
+                g.add(mut bands, born(here_f, here_db))
+                over = g.selected
+                new = true
+            }
+        }
+        if over is .Some(i) {
+            g.drag = over
+            g.drag_at = if new { mouse } else { place(plot, bands[i].freq, height(bands[i]), g.range) }
+            g.drag_mouse = mouse
+        }
+    }
+    if !hit.held { g.drag = .None }
+    if g.drag is .Some(i) {
+        over = g.drag
+        let k: f32 = if ui.io.shift { 0.15 } else { 1.0 }
+        let (dx, dy) = ((mouse.x - g.drag_mouse.x) * k, (mouse.y - g.drag_mouse.y) * k)
+        g.drag_mouse = mouse
+        if ui.moved && (dx != 0.0 || dy != 0.0) {
+            g.drag_at = p(g.drag_at.x + dx, g.drag_at.y + dy)
+            let f = freq_at((g.drag_at.x - plot.x) / plot.w).clamp(dsp.MIN_FREQ, dsp.MAX_FREQ)
+            // with Ctrl only the height changes
+            if !ui.io.ctrl { bands[i].freq = if f < 100.0 { tenths(f) } else { f.round() } }
+            let db = (y0 - g.drag_at.y) / (plot.h * 0.5) * g.range
+            if bands[i].kind.has_gain() {
+                bands[i].gain = tenths(db).clamp(-dsp.MAX_GAIN, dsp.MAX_GAIN)
+            } else if bands[i].kind != .Notch { bands[i].q = (dsp.BUTTERWORTH * std.f32.pow(10.0, db / 20.0)).clamp(dsp.MIN_Q, dsp.MAX_Q) }
+        }
+        ui.cursor = .Move
+    } else if hit.hover && over is .None { ui.cursor = .Arrow }
+
+    // the wheel makes a band wider or narrower
+    let target = if over is .Some(_) { over } else { g.selected }
+    if target is .Some(i) && i < bands.len() {
+        let n = ui.wheel_over(a)
+        if n != 0.0 {
+            bands[i].q = (bands[i].q * std.f32.pow(1.12, n * if ui.io.shift { 0.25 } else { 1.0 })).clamp(dsp.MIN_Q, dsp.MAX_Q)
+            g.selected = .Some(i)
+        }
+    }
+
+    // --- the keyboard ---
+    if hit.focused && ui.edit is .None && g.selected is .Some(i) {
+        let fine: f32 = if ui.io.shift { 0.2 } else { 1.0 }
+        let sideways = ui.io.count(.Right).to_f32() - ui.io.count(.Left).to_f32()
+        let up = ui.io.count(.Up).to_f32() - ui.io.count(.Down).to_f32()
+        if sideways != 0.0 { bands[i].freq = (bands[i].freq * std.f32.pow(2.0, sideways * fine / 24.0)).clamp(dsp.MIN_FREQ, dsp.MAX_FREQ) }
+        if up != 0.0 && bands[i].kind.has_gain() { bands[i].gain = (bands[i].gain + up * 0.5 * fine).clamp(-dsp.MAX_GAIN, dsp.MAX_GAIN) }
+        if ui.io.hit(.Delete) || ui.io.hit(.Back) {
+            g.remove(mut bands, i)
+            over = .None
+        } else if ui.io.hit(.Escape) { g.selected = .None }
+    }
+
+    // --- the menu ---
+    let menu = sub(me, "menu", 0)
+    if ui.io.right && hit.hover {
+        g.selected = over
+        g.menu = .Some((over, mouse))
+        ui.open_menu(menu, r(mouse.x, mouse.y - 4.0, 0.0, 0.0), if over is .Some(i) { band_menu(ui.lang, bands[i]) } else { new_menu(ui.lang, bands.len() >= dsp.MAX_BANDS) })
+    }
+    if ui.picked(menu) is .Some(n) {
+        if g.menu is .Some((which, at)) {
+            if which is .Some(i) {
+                if i < bands.len() && !pick_for_band(mut bands[i], n) { g.remove(mut bands, i) }
+            } else {
+                let kind = KINDS[n]
+                let f = freq_at(((at.x - plot.x) / plot.w).clamp(0.0, 1.0)).round()
+                g.add(mut bands, dsp.Band.new(kind, f, if kind.has_gain() { tenths((y0 - at.y) / (plot.h * 0.5) * g.range) } else { 0.0 }, usual_width(kind)).sane())
+            }
+        }
+        g.menu = .None
+        over = .None
+    }
+
+    // --- the curve ---
+    let n = std.num.max((plot.w / 2.0).to_u64(), 50)
+    if g.freqs.len() != n + 1 {
+        g.freqs = []
+        for i in 0..n + 1 { g.freqs.push(freq_at(i.to_f32() / n.to_f32())) }
+        g.sum = Vec.filled(n + 1, 0.0)
+        g.one = Vec.filled(n + 1, 0.0)
+    }
+    let rate: f64 = if s.live { s.rate.to_f64() } else { 48000.0 }
+    dsp.response_db(app.curve(bands, app.Tone { v: s.tone }), rate, g.freqs, mut g.sum)
+
+    // the scale grows when the curve needs it, and shrinks once the mouse lets go
+    let need: f32 = 0.0
+    for v in g.sum { need = need.max(v) }
+    for b in bands { if b.on { need = need.max(height(b).abs()) } }
+    for i in n / 8..n * 7 / 8 { need = need.max((-g.sum[i]).min(24.0)) }
+    let to = RANGES[3]
+    for x in [RANGES[2], RANGES[1], RANGES[0]] { if need <= x * 0.96 { to = x } }
+    if hit.held { to = to.max(g.range) }
+    if (g.range - to).abs() < 0.05 {
+        g.range = to
+    } else {
+        g.range += (to - g.range) * (1.0 - (-ui.io.dt * 14.0).exp())
+        ui.again = true
+    }
+
+    g.scale(mut ui, a, plot, y0)
+    g.sound(mut ui, plot, s)
+
+    ui.g.push_clip(r(a.x + 1.0, a.y + 24.0, a.w - 2.0, a.h - 46.0))
+    // what one band does by itself
+    let alone = if over is .Some(_) { over } else { g.selected }
+    if alone is .Some(i) && i < bands.len() && bands[i].does_something() {
+        dsp.response_db([bands[i]], rate, g.freqs, mut g.one)
+        let c = theme.spectrum(unit_of(bands[i].freq))
+        let points = curve_points(plot, g.one, g.range)
+        ui.g.stroke(points, 1.2, .Solid(c.a(0.5)))
+        points.push(p(plot.right(), y0))
+        points.push(p(plot.x, y0))
+        ui.g.fill(points, .Solid(c.a(0.16)))
+    }
+    let points = curve_points(plot, g.sum, g.range)
+    ui.g.stroke(points, 7.0, curve_paint(plot, s.on, 0.10))
+    ui.g.stroke(points, 2.4, curve_paint(plot, s.on, 1.0))
+    points.push(p(plot.right(), y0))
+    points.push(p(plot.x, y0))
+    ui.g.fill(points, curve_paint(plot, s.on, 0.10))
+    ui.g.pop_clip()
+
+    // --- the points, the one that matters most on top ---
+    for rank in 0u64..4 {
+        for i in 0..bands.len() {
+            let (chosen, near) = (g.selected == .Some(i), over == .Some(i))
+            if flag(chosen) + flag(near) * 2 != rank { continue }
+            let b = bands[i]
+            let q = place(plot, b.freq, height(b), g.range)
+            let k = ui.glide(sub(me, "dot", i), if chosen { 1.0 } else if near { 0.6 } else { 0.0 }, 24.0)
+            let c = if b.on && s.on { theme.spectrum(unit_of(b.freq)) } else { theme.FAINT }
+            if k > 0.0 { ui.g.disc(q, 9.0 + 7.0 * k, c.a(0.22 * k)) }
+            ui.g.disc(q, 9.5 + k, theme.WELL)
+            if b.on { ui.g.disc(q, 7.5 + k, c) } else { ui.g.ring(q, 7.0 + k, 1.6, c) }
+            let _ = ui.g.text(r(q.x - 12.0, q.y - 8.0, 24.0, 16.0), "${i + 1}", style(10.0, 700).even(), if b.on { theme.DARK } else { c }, .Center)
+        }
+    }
+
+    g.readout(mut ui, plot, bands, over, hit.hover, here_f)
+    if bands.is_empty() && !hit.hover && s.tone == [0.0, 0.0, 0.0] {
+        let _ = ui.g.text(r(plot.x, y0 + 14.0, plot.w, 20.0), ui.lang.t("Double-click to add a band"), SMALL, theme.FAINT, .Center)
+    }
+}
+
+priv fn curve_points(plot: R, db: [f32], range: f32) -> Vec<P> {
+    let v: Vec<P> = Vec.with_capacity(db.len() + 2)
+    let n = (db.len() - 1).to_f32()
+    let y0 = plot.center().y
+    for i in 0..db.len() { v.push(p(plot.x + plot.w * i.to_f32() / n, y0 - (db[i] / range).clamp(-1.08, 1.08) * plot.h * 0.5)) }
+    v
+}
+
+priv fn curve_paint(plot: R, on: bool, alpha: f32) -> Paint { if on { .Spectrum { from: plot.x, to: plot.right(), alpha } } else { .Solid(theme.FAINT.a(alpha * 0.8)) } }
+
+/// Lines, frequencies and the names of the regions.
+priv fn Graph.scale(g: Graph, mut ui: Ui, a: R, plot: R, y0: f32) needs { win.Win } {
+    let step: f32 = if g.range > 30.0 { 12.0 } else if g.range > 13.0 { 6.0 } else { 3.0 }
+    let n: u64 = 1
+    while n.to_f32() * step <= g.range + 0.1 {
+        for side in [n.to_f32() * step, -n.to_f32() * step] {
+            let y = y0 - side / g.range * plot.h * 0.5
+            ui.g.hair_h(plot.x, y, plot.w, theme.LINE.a(0.6))
+            if n % 2 == 0 || g.range > 13.0 {
+                // the topmost one has no room above its line
+                let up: f32 = if side > g.range - 1.0 { -1.0 } else { 14.0 }
+                let _ = ui.g.text(r(plot.x + 2.0, y - up, 40.0, 14.0), signed(side, 0), TINY_NUMBER, theme.FAINT.a(0.85), .Left)
+            }
+        }
+        n += 1
+    }
+    ui.g.hair_h(plot.x, y0, plot.w, theme.FAINT.a(0.55))
+    for f in [20u64, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000] {
+        let x = plot.x + plot.w * unit_of(f.to_f32())
+        ui.g.hair_v(x, plot.y, plot.h, theme.LINE.a(0.6))
+        let (left, side) = if f == 20 { (x, Align.Left) } else if f == 20000 { (x - 40.0, Align.Right) } else { (x - 20.0, Align.Center) }
+        let _ = ui.g.text(r(left, a.bottom() - 21.0, 40.0, 16.0), if f < 1000 { "$f" } else { "${f / 1000}k" }, TINY_NUMBER, theme.FAINT, side)
+    }
+    let ends: [f32; 7] = [20.0, 60.0, 250.0, 500.0, 2000.0, 6000.0, 20000.0]
+    let l = ui.lang
+    let names = [l.t("Sub bass"), l.t("Bass"), l.t("Low mids"), l.t("Mids"), l.t("High mids"), l.t("Treble")]
+    for i in 0u64..6 {
+        let (u1, u2) = (unit_of(ends[i]), unit_of(ends[i + 1]))
+        let (x1, x2) = (plot.x + plot.w * u1, plot.x + plot.w * u2)
+        ui.g.rect(r(x1 + 2.0, a.y + 21.0, x2 - x1 - 4.0, 2.0), theme.spectrum((u1 + u2) * 0.5).a(0.45))
+        if ui.g.width(names[i], TINY) <= x2 - x1 { let _ = ui.g.text(r(x1, a.y + 4.0, x2 - x1, 16.0), names[i], TINY, theme.FAINT, .Center) }
+    }
+}
+
+/// The live spectrum: grey as it comes in, coloured as it goes out.
+priv fn Graph.sound(mut g: Graph, mut ui: Ui, plot: R, s: Scene) needs { win.Win } {
+    let dt = ui.io.dt
+    if s.live {
+        g.before.update(g.recent_in, s.rate, dt)
+        g.after.update(g.recent_out, s.rate, dt)
+        ui.again = true
+    } else {
+        g.before.fade(dt)
+        g.after.fade(dt)
+    }
+    if g.before.is_blank() && g.after.is_blank() { return }
+    ui.again = true
+    ui.g.push_clip(plot)
+    for first in [true, false] {
+        let points: Vec<P> = Vec.with_capacity(dsp.POINTS + 2)
+        for i in 0..dsp.POINTS {
+            let d = if first { g.before.db[i] } else { g.after.db[i] }
+            points.push(p(plot.x + plot.w * i.to_f32() / (dsp.POINTS - 1).to_f32(), plot.bottom() - ((d + 84.0) / 84.0).clamp(-0.01, 1.0) * plot.h))
+        }
+        if !first { ui.g.stroke(points, 1.2, curve_paint(plot, true, 0.38)) }
+        points.push(p(plot.right(), plot.bottom() + 1.0))
+        points.push(p(plot.x, plot.bottom() + 1.0))
+        ui.g.fill(points, if first { .Solid(theme.INK.a(0.055)) } else { curve_paint(plot, true, 0.085) })
+    }
+    ui.g.pop_clip()
+}
+
+/// The numbers next to a point, or under the mouse.
+priv fn Graph.readout(g: Graph, mut ui: Ui, plot: R, bands: [dsp.Band], over: Option<u64>, hover: bool, here: f32) needs { win.Win } {
+    let at = over ?? bands.len()
+    if at >= bands.len() {
+        if !hover { return }
+        let i = std.num.min((unit_of(here) * (g.sum.len() - 1).to_f32()).round().max(0.0).to_u64(), g.sum.len() - 1)
+        let _ = ui.g.text(r(plot.right() - 200.0, plot.y + 3.0, 194.0, 18.0), "${hertz(here)}   ${signed(g.sum[i], 1)} dB", TINY_NUMBER, theme.SOFT, .Right)
+        return
+    }
+    let b = bands[at]
+    let gain = if b.kind.has_gain() { "   ${signed(b.gain, 1)} dB" } else { "" }
+    let text = "${hertz(b.freq)}$gain   Q ${fixed(b.q, 2)}"
+    let st = SMALL.even()
+    let w = ui.g.width(text, st) + 20.0
+    let q = place(plot, b.freq, height(b), g.range)
+    let c = r((q.x - w * 0.5).clamp(plot.x, plot.right() - w), if q.y - 46.0 < plot.y { q.y + 20.0 } else { q.y - 46.0 }, w, 26.0)
+    ui.g.shadow(c, 7.0)
+    ui.g.round(c, 7.0, theme.HOVER)
+    let _ = ui.g.text(c, text, st, theme.INK, .Center)
+}
+
+/// The row under the picture: all bands, and everything about the chosen one.
+pub fn Graph.editor(mut g: Graph, mut ui: Ui, me: u64, a: R, of: str, mut bands: Vec<dsp.Band>) needs { win.Win } {
+    g.sort_out(of, bands.len())
+    let l = ui.lang
+    let left = a
+    let chosen = g.selected
+    let b = left.take_right(if chosen is .Some(_) { (a.w * 0.66).min(562.0) } else { (a.w * 0.5).min(330.0) })
+
+    // --- the bands ---
+    let n = bands.len()
+    let more = left.take_right(if n < dsp.MAX_BANDS { 34.0 } else { 0.0 })
+    let step = ((left.w - 4.0) / std.num.max(n, 1).to_f32()).min(32.0)
+    for i in 0..n {
+        let cell = r(left.x + i.to_f32() * step, left.y, step, left.h)
+        let hit = ui.act(sub(me, "band", i), cell)
+        let lit = chosen == .Some(i)
+        if hit.clicked { g.selected = if lit { .None } else { .Some(i) } }
+        let c = if bands[i].on { theme.spectrum(unit_of(bands[i].freq)) } else { theme.FAINT }
+        let d = cell.mid(step.min(28.0) - 2.0, step.min(28.0) - 2.0)
+        ui.g.round(d, 8.0, if lit { c } else { c.a(if hit.hover { 0.3 } else { 0.16 }) })
+        let _ = ui.g.text(d, "${i + 1}", style(12.0, 600).even(), if lit { theme.DARK } else { c }, .Center)
+        ui.hint(cell, hit.hover, l.tf("{} at {}", [kind_name(l, bands[i].kind), hertz(bands[i].freq)]))
+    }
+    more.x = left.x + n.to_f32() * step + 2.0
+    if n < dsp.MAX_BANDS && ui.icon_button(sub(me, "add", 0), more.mid(30.0, 30.0), icons.PLUS, false, l.t("Add a band")) {
+        g.add_in_gap(mut bands)
+        return
+    }
+
+    // --- the chosen one ---
+    let .Some(i) = chosen else {
+        let _ = ui.g.text(b, l.t("Drag a point to shape the sound"), SMALL, theme.FAINT, .Right)
+        return
+    }
+    if ui.icon_button(sub(me, "delete", 0), b.take_right(32.0).mid(30.0, 30.0), icons.TRASH, false, l.t("Delete this band")) {
+        g.remove(mut bands, i)
+        return
+    }
+    let sw = b.take_right(46.0)
+    let _ = ui.toggle(sub(me, "on", i), p(sw.x + 2.0, sw.center().y), mut bands[i].on)
+    let _ = b.take_right(6.0)
+    let _ = ui.number(sub(me, "q", i), b.take_right(66.0).pad(0.0, 2.0), mut bands[i].q, WIDTH, { v => "Q ${fixed(v, 2)}" })
+    let _ = b.take_right(6.0)
+    let mid = b.take_right(84.0).pad(0.0, 2.0)
+    if bands[i].kind.has_gain() {
+        let _ = ui.number(sub(me, "gain", i), mid, mut bands[i].gain, GAIN, { v => "${signed(v, 1)} dB" })
+    } else if bands[i].kind.has_slope() {
+        let m = sub(me, "slope", i)
+        if ui.picker(m, mid, "", "${bands[i].slope} dB", NUMBER) {
+            let list: Vec<Item> = []
+            for x in SLOPES { list.push(Item { mark: x == bands[i].slope, ..item(l.tf("{} dB per octave", ["$x"])) }) }
+            ui.open_menu(m, mid, list)
+        }
+        if ui.picked(m) is .Some(k) { bands[i].slope = SLOPES[k] }
+    }
+    let _ = b.take_right(6.0)
+    let _ = ui.number(sub(me, "freq", i), b.take_right(86.0).pad(0.0, 2.0), mut bands[i].freq, FREQ, { v => hertz(v) })
+    let _ = b.take_right(8.0)
+    let names: Vec<str> = []
+    let at: u64 = 0
+    for k in 0u64..6 {
+        names.push(kind_name(l, KINDS[k]))
+        if KINDS[k] == bands[i].kind { at = k }
+    }
+    if ui.icon_segments(sub(me, "kind", i), b.take_right(b.w.min(204.0)).pad(0.0, 1.0), KIND_ICONS, names, mut at) { change_kind(mut bands[i], KINDS[at]) }
+}
+
+priv fn usual_width(k: dsp.Kind) -> f32 {
+    match k {
+        .Peak => 1.0
+        .Notch => 8.0
+        _ => dsp.BUTTERWORTH
+    }
+}
+
+pub fn change_kind(mut b: dsp.Band, k: dsp.Kind) {
+    // a width that suits one kind can be far off for another
+    if b.kind.has_slope() != k.has_slope() || (b.kind == .Notch) != (k == .Notch) { b.q = usual_width(k) }
+    b.kind = k
+}
+
+priv fn new_menu(l: app.Lang, full: bool) -> Vec<Item> {
+    let m: Vec<Item> = []
+    for i in 0u64..6 { m.push(Item { icon: KIND_ICONS[i].clone(), off: full, ..item(kind_name(l, KINDS[i])) }) }
+    m
+}
+
+pub fn band_menu(l: app.Lang, b: dsp.Band) -> Vec<Item> {
+    let m: Vec<Item> = []
+    for i in 0u64..6 { m.push(Item { icon: KIND_ICONS[i].clone(), mark: KINDS[i] == b.kind, ..item(kind_name(l, KINDS[i])) }) }
+    m.push(Item { head: true, ..item(l.t("Steepness")) })
+    for s in SLOPES { m.push(Item { mark: b.kind.has_slope() && s == b.slope, off: !b.kind.has_slope(), ..item(l.tf("{} dB per octave", ["$s"])) }) }
+    m.push(Item { icon: icons.POWER.clone(), ..item(if b.on { l.t("Switch off") } else { l.t("Switch on") }) })
+    m.push(Item { icon: icons.TRASH.clone(), bad: true, ..item(l.t("Delete")) })
+    m
+}
+
+/// Does what was picked. False if the band should go.
+pub fn pick_for_band(mut b: dsp.Band, n: u64) -> bool {
+    if n < 6 { change_kind(mut b, KINDS[n]) } else if n >= 7 && n <= 9 { b.slope = SLOPES[n - 7] } else if n == 10 { b.on = !b.on }
+    n != 11
+}

@@ -1,0 +1,36 @@
+/// Settings on their way to the audio threads.
+namespace audio
+
+/// Every number is a different one, so that none can be mistaken for another.
+fn unusual_eq() -> dsp.EqParams {
+    let e = dsp.EqParams { on: false, count: 17, tone: [1.5, -2.5, 3.5], headroom: -4.5, preamp: 12.25 }
+    for i in 0u64..20 {
+        let x = i.to_f32()
+        e.bands[i] = dsp.Band { on: i % 3 != 0, kind: dsp.KINDS[i % 6], freq: 20.0 + x * 7.0, gain: x - 9.5, q: 0.1 + x, slope: (i * 12).to_u8() }
+    }
+    e
+}
+
+test "settings arrive the way they were sent" {
+    let seen: u32 = 0
+    let eq = unusual_eq()
+    let b = Board.new(EQ_WORDS)
+    put_eq(b, eq)
+    let w: Vec<u32> = Vec.filled(EQ_WORDS, 0)
+    assert(b.news(mut seen, mut w) && read_eq(w) == eq)
+    assert(!b.news(mut seen, mut w))
+
+    let strip = dsp.StripParams { eq, smart_on: true, smart_amount: 0.25, smart_goal: -17.0, spatial_on: true, headphones: false, widen: 0.75, volume: 0.625 }
+    let b = Board.new(STRIP_WORDS)
+    put_strip(b, strip)
+    let w: Vec<u32> = Vec.filled(STRIP_WORDS, 0)
+    seen = 0
+    assert(b.news(mut seen, mut w) && read_strip(w) == strip)
+
+    let mic = dsp.MicParams { eq, rumble: false, clean_on: false, clean: 0.35, gate_on: true, gate_auto: false, gate_threshold: -41.0, comp_on: true, comp: 0.85, volume: 0.45 }
+    let b = Board.new(MIC_WORDS)
+    put_mic(b, mic)
+    let w: Vec<u32> = Vec.filled(MIC_WORDS, 0)
+    seen = 0
+    assert(b.news(mut seen, mut w) && read_mic(w) == mic)
+}

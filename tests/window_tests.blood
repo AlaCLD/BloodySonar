@@ -1,0 +1,75 @@
+/// The window and the icon, as far as they can be checked without showing them.
+namespace ui
+
+test "icons have a curve in colour" {
+    let px = mark(32, true, false)
+    assert(px[31 * 4 + 3] == 0)
+    // warm on the left, cold on the right
+    let left: [u32; 3] = [0; 3]
+    let right: [u32; 3] = [0; 3]
+    for y in 0u64..32 {
+        for i in 0u64..3 {
+            left[i] += px[(y * 32 + 7) * 4 + i].to_u32() * px[(y * 32 + 7) * 4 + 3].to_u32()
+            right[i] += px[(y * 32 + 28) * 4 + i].to_u32() * px[(y * 32 + 28) * 4 + 3].to_u32()
+        }
+    }
+    assert(left[2] > left[0] * 2 && right[0] > right[2] * 2)
+    let tile = mark(64, false, true)
+    assert(tile[3] == 0 && tile[(32 * 64 + 32) * 4 + 3] == 255)
+}
+
+fn read_menu(menu: u64) -> str needs { win.Win } {
+    let out = ""
+    for i in 0u32..win.Win.menu_len(menu).to_u32() {
+        let b: Vec<u16> = Vec.filled(128, 0)
+        let n = win.Win.menu_text(menu, i, mut b, 128, 0x400).to_u64()
+        let on = win.Win.menu_state(menu, i, 0x400)
+        let inner = win.Win.menu_inner(menu, i.to_i32())
+        let id = win.Win.menu_id(menu, i.to_i32()).to_i32()
+        out = "$out$id${win.text_of(b[0..n])}${if inner == 0 && on & 8 != 0 { "*" } else { "" }}${if inner == 0 { "" } else { "[${read_menu(inner)}]" }};"
+    }
+    out
+}
+
+test "the menu knows what was chosen" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let outputs: Vec<Line> = [Line { text: "Headset & co", act: .Some(.Output("a")), mark: true }, Line { text: "Speakers", act: .Some(.Output("b")) }]
+        let lines = [Line { text: "Open", act: .Some(.Open), main: true }, Line {}, Line { text: "Listen on", sub: outputs }, Line { text: "Quit", act: .Some(.Quit) }]
+        let menu = win.Win.menu_new()
+        let acts: Vec<Do> = []
+        fill(menu, lines, mut acts)
+        let read = read_menu(menu)
+        let _ = win.Win.menu_end(menu)
+        assert(read == "1Open;0;-1Listen on[2Headset && co*;3Speakers;];4Quit;")
+        assert(acts == [Do.Open, Do.Output("a"), Do.Output("b"), Do.Quit])
+    } }
+}
+
+test "long texts are cut to fit" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let to: Vec<u8> = Vec.filled(20, 7)
+        put_text(mut to, 2, 8, "Kulaklık DAC")
+        let back: Vec<u8> = [0xFF, 0xFE]
+        for i in 2u64..16 { back.push(to[i]) }
+        assert(text_from(back) == "Kulaklı")
+        assert(to[16] == 0 && to[17] == 0 && to[18] == 7 && to[1] == 7)
+        let icon = picture(16, true)
+        assert(icon != 0)
+        let _ = win.Win.icon_end(icon)
+    } }
+}
+
+test "reads text however it was written" {
+    assert(text_from(std.bytes.of_str("Preamp: -3 dB")) == "Preamp: -3 dB")
+    assert(text_from([0xEF, 0xBB, 0xBF, 'x']) == "x")
+    assert(text_from([0xFF, 0xFE, 'a', 0, 0x1F, 0x01]) == "ağ")
+    assert(text_from([0xFE, 0xFF, 0, 'a']) == "a")
+}
+
+test "a lost place goes back to the screen" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let a = place_for(.Some([-30000, -30000, 900, 700]))
+        assert(a[2] > 300 && a[3] > 200 && a[0] > -20000 && a[1] > -20000)
+        assert(key_of(0x5A) == .Some(.Letter('Z')) && key_of(0x90) is .None)
+    } }
+}

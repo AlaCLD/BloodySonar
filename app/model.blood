@@ -1,0 +1,415 @@
+/// What the window works on: the settings, the way back when something was changed by mistake, and
+/// the connection to the parts that make sound.
+namespace app
+
+/// Something with a history of its own.
+@derive(std.Eq, Show)
+pub enum Spot { Channel(u64), Mic, Output(str) }
+
+/// The settings of one spot, as they are kept for undo.
+@derive(std.Eq, Show)
+pub enum Part { Sound(Tune), Voice(VoiceTune), Output(OutputCfg) }
+
+pub struct Past {
+    key: str
+    base: Part
+    back: Vec<Part> = []
+    forward: Vec<Part> = []
+    /// When the change that isn't in the history yet happened.
+    changed: Option<f64> = .None
+}
+
+/// The other version in an A/B comparison, and whether B is the one being heard.
+priv struct Other { key: str, part: Part, b: bool }
+
+/// A short message at the bottom of the window.
+pub struct Toast {
+    pub text: str
+    pub bad: bool = false
+    pub undo: Option<Undo> = .None
+    pub age: f32 = 0.0
+}
+
+pub enum Undo { Last(Spot), Presets(Own) }
+
+/// Everything about saved presets.
+pub struct Own { sounds: Vec<SavedSound>, voices: Vec<SavedVoice>, favourites: Vec<str> }
+
+pub struct Model {
+    pub s: Settings
+    pub status: Status = Status {}
+    /// The language of the window.
+    pub lang: Lang = .En
+    pub toast: Option<Toast> = .None
+    brain: Brain
+    /// Where the settings go. Empty if they are not to be kept.
+    file: str = ""
+    /// The settings as the audio threads, the brain and the disk know them.
+    pushed: Settings = Settings {}
+    wired: Settings = Settings {}
+    saved: Settings = Settings {}
+    changed: Option<f64> = .None
+    clock: f64 = 0.0
+    pub past: Vec<Past> = []
+    other: Vec<Other> = []
+    eyes: Eyes = Eyes {}
+    /// The switch was pressed and the brain has not answered yet.
+    waiting: Option<bool> = .None
+}
+
+/// Changes closer together than this are undone together.
+const PAUSE: f64 = 0.45
+const SAVE_AFTER: f64 = 1.0
+const MOST_STEPS: u64 = 200
+
+/// Only what the brain needs to know, so that it isn't woken up for every move of a slider.
+fn wiring(s: Settings) -> Settings {
+    let w = Settings {
+        version: s.version,
+        latency: s.latency,
+        keep_awake: s.keep_awake,
+        order: s.order.clone(),
+        mic: MicCfg { volume: 1.0, muted: false, ..s.mic.clone() },
+        apps: s.apps.clone(),
+        channels: [],
+    }
+    for i in 0..s.outputs.ids.len() {
+        let o = s.outputs.v[i]
+        w.outputs.ids.push(s.outputs.ids[i].clone())
+        w.outputs.v.push(OutputCfg { windows_name: o.windows_name.clone(), auto: o.auto })
+    }
+    for c in s.channels { w.channels.push(ChannelCfg { shown: c.shown, sink: c.sink.clone(), output: c.output.clone() }) }
+    w
+}
+
+/// `brain` is to be started with the same settings.
+pub fn Model.new(move s: Settings, move brain: Brain, file: str) -> Model needs { win.Win } {
+    let lang = if s.lang is .Some(l) { l } else { system_language() }
+    let (pushed, wired, saved) = (s.clone(), wiring(s), s.clone())
+    let m = Model { s, status: brain.status(), lang, brain, file: file.clone(), pushed, wired, saved }
+    m.push(true)
+    m
+}
+
+pub fn Model.close(move m: Model) {
+    let Model { brain, .. } = m
+    brain.close()
+}
+
+pub fn Model.brain(m: Model) -> view Brain from { m } { m.brain }
+
+/// Does something with what the audio threads tell and are told.
+pub fn Model.hub<T>(m: Model, f: |audio.Hub| -> T) -> T { m.brain.hub.with { h => f(h) } }
+
+// ---- news from the brain ----
+
+/// Takes in what the brain has found out. Call this when it says there is something.
+pub fn Model.refresh(mut m: Model) needs { win.Win } {
+    m.status = m.brain.status()
+    if m.waiting == .Some(m.status.on) || m.status.problem is .Some(_) { m.waiting = .None }
+    let before = m.s.clone()
+    let l = m.lang
+    for n in m.brain.take_news() {
+        match n {
+            .Prefer(id) => m.s.prefer(id)
+            .Learn(id) => if !has(m.s.order, id) { m.s.order.push(id.clone()) }
+            .Input(id) => { m.s.mic.input = .Some(id.clone()) }
+            .Power(on) => {
+                m.s.power = on
+                m.waiting = .None
+            }
+            .Deaf(ids) => {
+                let names = ""
+                for d in m.status.devices { if has(ids, d.id) { names = "$names${if names == "" { "" } else { ", " }}${d.short()}" } }
+                m.warn(l.tf("Not used, because no sound comes through: {}", [names]))
+            }
+            .Own { add, trouble } => {
+                if add && trouble is .None | .Some(.NoMic) { m.s.forget_devices() }
+                match trouble {
+                    .None => m.say(if add { l.t("The devices are there. Any program can pick them while Tizbas is on.") } else { l.t("The devices are gone.") })
+                    .Some(.Refused) => m.say(l.t("Windows got a no, so nothing was changed."))
+                    .Some(.NoDriver) => m.warn(l.t("Steam's sound driver isn't on this PC."))
+                    .Some(.NoMic) => m.warn(l.t("The devices are there, except for the microphone. The log in the settings folder says why."))
+                    .Some(.Failed) => m.warn(l.t("That did not work. The log in the settings folder says why."))
+                }
+            }
+        }
+    }
+    m.meet()
+    if m.s != before { m.rebase() }
+}
+
+fn Model.meet(mut m: Model) {
+    let silent: Vec<str> = []
+    for x in m.status.sinks { if x is .Some(id) { silent.push(id.clone()) } }
+    m.s.meet(m.status.devices, silent)
+    if m.status.output is .Some(_) { m.s.now_output = m.status.output.clone() }
+    if m.status.input is .Some(_) { m.s.now_input = m.status.input.clone() }
+}
+
+/// Settings that changed by themselves are not something to undo.
+priv fn Model.rebase(mut m: Model) {
+    for i in 0..m.past.len() {
+        if m.past[i].changed is .Some(_) { continue }
+        if m.part_by_key(m.past[i].key) is .Some(now) { m.past[i].base = now.clone() }
+    }
+}
+
+// ---- power ----
+
+pub fn Model.power(mut m: Model, on: bool) needs { win.Win } {
+    m.s.power = on
+    m.waiting = .Some(on)
+    m.brain.send(.Power(on))
+}
+
+/// On, or about to be.
+pub fn Model.is_on(m: Model) -> bool { m.waiting ?? m.status.on }
+pub fn Model.is_switching(m: Model) -> bool { m.waiting is .Some(_) }
+
+pub fn Model.look(mut m: Model, e: Eyes) needs { win.Win } {
+    if e == m.eyes { return }
+    m.eyes = e
+    m.brain.send(.Eyes(e))
+}
+
+// ---- history ----
+
+fn Model.key(m: Model, spot: Spot) -> str {
+    match spot {
+        .Channel(i) => {
+            let own = m.s.output_at(i)
+            if own is .Some(at) {
+                let o = m.s.outputs.v[at]
+                if !o.profile().tunes.v.is_empty() { return "$i\n${m.s.outputs.ids[at]}\n${o.current}" }
+            }
+            "$i"
+        }
+        .Mic => "mic\n${m.s.now_input.clone() ?? ""}"
+        .Output(id) => "out\n$id"
+    }
+}
+
+priv fn Model.part_by_key(m: Model, key: str) -> Option<Part> {
+    let words = std.text.split(key, "\n")
+    if words[0] == "mic" {
+        let i = m.s.inputs.find(.Some(words[1].clone()))?
+        return .Some(.Voice(m.s.inputs.v[i].tune.clone()))
+    }
+    if words[0] == "out" {
+        let i = m.s.outputs.find(.Some(words[1].clone()))?
+        return .Some(.Output(m.s.outputs.v[i].clone()))
+    }
+    let n = std.text.parse_u64(words[0]) catch { _ => return .None }
+    if words.len() < 3 { return .Some(.Sound(m.s.channels[n].tune.clone())) }
+    let i = m.s.outputs.find(.Some(words[1].clone()))?
+    let at = std.text.parse_u64(words[2]) catch { _ => return .None }
+    if at >= m.s.outputs.v[i].profiles.len() { return .None }
+    if n < m.s.outputs.v[i].profiles[at].tunes.v.len() { return .Some(.Sound(m.s.outputs.v[i].profiles[at].tunes.v[n].clone())) }
+    .None
+}
+
+priv fn Model.set_part(mut m: Model, spot: Spot, part: Part) {
+    match (spot, part) {
+        (.Channel(i), .Sound(t)) => m.s.edit_tune(i, { mut to => to = t.clone() })
+        (.Mic, .Voice(t)) => m.s.edit_voice({ mut to => to = t.clone() })
+        (.Output(id), .Output(o)) => if m.s.outputs.find(.Some(id.clone())) is .Some(i) {
+            // the name Windows uses is not the user's doing
+            let name = m.s.outputs.v[i].windows_name.clone()
+            m.s.outputs.v[i] = OutputCfg { windows_name: name, ..o.clone() }
+        }
+        _ => {}
+    }
+}
+
+priv fn Model.past_of(m: Model, key: str) -> Option<u64> {
+    for i in 0..m.past.len() { if m.past[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Notices changes to what is being looked at. `busy` while something is still being dragged.
+priv fn Model.watch(mut m: Model, spot: Spot, busy: bool) {
+    let key = m.key(spot)
+    let .Some(now) = m.part_by_key(key) else { return }
+    let i = if m.past_of(key) is .Some(i) { i } else {
+        m.past.push(Past { key: key.clone(), base: now.clone() })
+        m.past.len() - 1
+    }
+    // choosing another profile is not a change to it
+    if m.past[i].changed is .None && m.past[i].base is .Output(b) && now is .Output(n) {
+        if b.current != n.current && b.profiles == n.profiles { m.past[i].base = .Output(OutputCfg { current: n.current, ..b.clone() }) }
+    }
+    if now == m.past[i].base {
+        m.past[i].changed = .None
+        return
+    }
+    if busy || m.past[i].changed is .None {
+        m.past[i].changed = .Some(m.clock)
+        return
+    }
+    if m.clock - (m.past[i].changed ?? m.clock) > PAUSE { m.past[i].commit(now) }
+}
+
+fn Past.commit(mut p: Past, now: Part) {
+    p.changed = .None
+    if now == p.base { return }
+    p.back.push(std.mem.replace(mut p.base, now.clone()))
+    p.forward.clear()
+    if p.back.len() > MOST_STEPS { let _ = p.back.try_remove(0) }
+}
+
+/// Finishes the steps on pages that are no longer being looked at.
+priv fn Model.leave_behind(mut m: Model, spot: Option<Spot>) {
+    let here = if spot is .Some(s) { m.key(s) } else { "" }
+    for i in 0..m.past.len() {
+        if m.past[i].changed is .None || m.past[i].key == here { continue }
+        if m.part_by_key(m.past[i].key) is .Some(now) { m.past[i].commit(now) } else { m.past[i].changed = .None }
+    }
+}
+
+/// The sounds of a device's profiles are told apart by the number of the profile.
+/// When one goes, or comes back, the others get new numbers, and the old steps would fit nothing.
+priv fn Model.forget_moved(mut m: Model) {
+    for i in 0..m.s.outputs.ids.len() {
+        let id = m.s.outputs.ids[i].clone()
+        let .Some(o) = m.pushed.outputs.find(.Some(id.clone())) else { continue }
+        let (new, old) = (m.s.outputs.v[i].profiles.len(), m.pushed.outputs.v[o].profiles.len())
+        if new == old { continue }
+        let same = new > old
+        if same { for k in 0..old { same = same && m.s.outputs.v[i].profiles[k] == m.pushed.outputs.v[o].profiles[k] } }
+        if same { continue }
+        let mark = "\n$id\n"
+        m.past.retain({ p => !std.text.contains(p.key, mark) })
+        m.other.retain({ p => !std.text.contains(p.key, mark) })
+    }
+}
+
+/// Puts a change into the history right away.
+pub fn Model.settle(mut m: Model, spot: Spot) {
+    let key = m.key(spot)
+    let .Some(i) = m.past_of(key) else { return }
+    if m.part_by_key(key) is .Some(now) { m.past[i].commit(now) }
+}
+
+pub fn Model.can_undo(m: Model, spot: Spot) -> bool {
+    let .Some(i) = m.past_of(m.key(spot)) else { return false }
+    !m.past[i].back.is_empty() || m.past[i].changed is .Some(_)
+}
+
+pub fn Model.can_redo(m: Model, spot: Spot) -> bool {
+    let .Some(i) = m.past_of(m.key(spot)) else { return false }
+    !m.past[i].forward.is_empty() && m.past[i].changed is .None
+}
+
+pub fn Model.undo(mut m: Model, spot: Spot) {
+    m.settle(spot)
+    m.go(spot, true)
+}
+
+pub fn Model.redo(mut m: Model, spot: Spot) {
+    m.settle(spot)
+    m.go(spot, false)
+}
+
+priv fn Model.go(mut m: Model, spot: Spot, back: bool) {
+    let .Some(i) = m.past_of(m.key(spot)) else { return }
+    let popped = if back { m.past[i].back.try_pop() } else { m.past[i].forward.try_pop() }
+    let .Some(part) = popped else { return }
+    let was = std.mem.replace(mut m.past[i].base, part.clone())
+    if back { m.past[i].forward.push(was) } else { m.past[i].back.push(was) }
+    m.set_part(spot, part)
+}
+
+// ---- comparing two versions ----
+
+pub fn Model.is_b(m: Model, spot: Spot) -> bool {
+    let key = m.key(spot)
+    m.other.view_of().any({ o => o.key == key && o.b })
+}
+
+/// Goes to the other version. The first time, B starts as a copy of A.
+pub fn Model.swap_ab(mut m: Model, spot: Spot) {
+    m.settle(spot)
+    let key = m.key(spot)
+    let .Some(now) = m.part_by_key(key) else { return }
+    for i in 0..m.other.len() {
+        if m.other[i].key != key { continue }
+        let part = std.mem.replace(mut m.other[i].part, now)
+        m.other[i].b = !m.other[i].b
+        m.set_part(spot, part)
+        m.settle(spot)
+        return
+    }
+    m.other.push(Other { key, part: now, b: true })
+}
+
+// ---- messages ----
+
+pub fn Model.say(mut m: Model, text: str) { m.toast = .Some(Toast { text: text.clone() }) }
+pub fn Model.warn(mut m: Model, text: str) { m.toast = .Some(Toast { text: text.clone(), bad: true }) }
+pub fn Model.say_undo(mut m: Model, text: str, undo: Undo) { m.toast = .Some(Toast { text: text.clone(), undo: .Some(undo.clone()) }) }
+
+pub fn Model.own_presets(m: Model) -> Undo { .Presets(Own { sounds: m.s.sounds.clone(), voices: m.s.voices.clone(), favourites: m.s.favourites.clone() }) }
+
+pub fn Model.take_back(mut m: Model, u: Undo) {
+    match u {
+        .Last(spot) => m.undo(spot)
+        .Presets(o) => {
+            m.s.sounds = o.sounds.clone()
+            m.s.voices = o.voices.clone()
+            m.s.favourites = o.favourites.clone()
+        }
+    }
+}
+
+// ---- passing it on ----
+
+/// Sends the settings to the audio threads. Only what changed, unless `all`.
+priv fn Model.push(m: Model, all: bool) needs { win.Win } {
+    m.brain.hub.with { h =>
+        for i in 0..CHANNELS {
+            let p = m.s.strip(i)
+            if all || p != m.pushed.strip(i) { h.set_chan(i, p) }
+            h.set_room(i, m.s.tune(i).sound.room())
+        }
+        let p = m.s.mic_params()
+        if all || p != m.pushed.mic_params() { h.set_mic(p) }
+    }
+    for i in 0..m.s.outputs.ids.len() {
+        let id = m.s.outputs.ids[i].clone()
+        let p = m.s.outputs.v[i].profile().params()
+        let same = if m.pushed.outputs.find(.Some(id.clone())) is .Some(o) { !all && m.pushed.outputs.v[o].profile().params() == p } else { false }
+        if !same { m.brain.send(.Profile(id, p)) }
+    }
+}
+
+/// Call this once per frame, after the user had a chance to change something.
+pub fn Model.after(mut m: Model, dt: f32, spot: Option<Spot>, busy: bool) needs { win.Win } {
+    m.clock += dt.to_f64()
+    m.forget_moved()
+    m.leave_behind(spot)
+    if spot is .Some(s) { m.watch(s, busy) }
+    if m.s != m.pushed {
+        m.push(false)
+        m.pushed = m.s.clone()
+        let w = wiring(m.s)
+        if w != m.wired {
+            m.brain.send(.Settings(w.clone()))
+            m.wired = w
+        }
+        m.changed = .Some(m.clock)
+    }
+    if !busy && m.changed is .Some(t) && m.clock - t > SAVE_AFTER { m.save() }
+}
+
+/// Something is waiting for time to pass, so frames have to go on.
+pub fn Model.is_pending(m: Model) -> bool { m.changed is .Some(_) || m.waiting is .Some(_) || m.past.view_of().any({ p => p.changed is .Some(_) }) }
+
+pub fn Model.save(mut m: Model) needs { win.Win } {
+    m.changed = .None
+    if m.file == "" || m.s == m.saved { return }
+    match try m.s.save(m.file) {
+        .Ok(_) => { m.saved = m.s.clone() }
+        .Err(e) => m.warn(m.lang.tf("Your settings could not be saved: {}", [e.message()]))
+    }
+}

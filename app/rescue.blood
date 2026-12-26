@@ -1,0 +1,353 @@
+/// Puts everything back the way it was, even if the program crashes or the power goes out.
+///
+/// While Tizbas is on, apps play into silent devices. If it died without cleaning up, the PC would
+/// stay silent. So before anything is changed, the old state is written to a file, and there are two
+/// helpers: a second small process that waits for this one to end, and an entry that Windows runs once
+/// at the next sign-in.
+namespace app
+
+/// A volume to put back.
+@derive(std.Eq, Show)
+pub struct Kept { pub id: str, pub level: f32, pub muted: bool }
+
+/// Something of Sonar's plugin that we have muted: the output and a number.
+@derive(std.Eq, Show)
+pub struct Hushed { pub output: str, pub number: u32 }
+
+/// A program that plays somewhere else because of us.
+@derive(std.Json, std.Eq, Show)
+pub struct Moved {
+    /// Where it was before.
+    pub from: audio.Route = audio.Route {}
+    /// Where it was sent. If it is on yet another device, then somebody else has put it there.
+    pub to: Vec<str> = []
+}
+
+/// Whether it is still where it was sent, or on the default device again.
+pub fn Moved.is_ours(m: Moved, at: audio.Route) -> bool { if at.media is .Some(id) { m.to.contains(id) } else { true } }
+
+/// How things were before Tizbas was switched on.
+@derive(std.Json, std.Eq, Show)
+pub struct Memory {
+    /// Something has been changed and has to be put back.
+    pub on: bool = false
+    /// What should be the default devices afterwards, one for each role.
+    pub outputs: Vec<Option<str>> = [.None, .None, .None]
+    pub inputs: Vec<Option<str>> = [.None, .None, .None]
+    /// Devices of ours that were made default ones. A default that is not among them was chosen by
+    /// somebody else and stays.
+    pub taken: Vec<str> = []
+    /// Where everything is heard and the microphone in use, in case the old default ones are gone.
+    pub listening: Option<str> = .None
+    pub speaking: Option<str> = .None
+    /// Devices to switch off again.
+    pub switched_on: Vec<str> = []
+    /// Volumes to put back.
+    pub volumes: Vec<Kept> = []
+    /// Programs that were sent to a channel, by path. Those that are closed before everything is put
+    /// back stay in here until they show up again.
+    pub routes: Shelf<Moved> = Shelf {}
+    /// Devices the user gave us as silent ones that were on before. They are kept off while Tizbas is
+    /// off, because a program that was sent there would play into nothing, and are switched on again
+    /// when they are not needed any more.
+    pub borrowed: Vec<str> = []
+    /// What Sonar's plugin plays by itself and was muted. What isn't there when everything is put back
+    /// stays in here until it is.
+    pub hushed: Vec<Hushed> = []
+}
+
+// The first version kept these as plain lists, so that is what they look like in the file.
+
+/// Reads one character and nothing else.
+priv fn expect(bytes: [u8], mut at: u64, c: u8) fails { std.json.Bad } {
+    while at < bytes.len() && (bytes[at] == ' ' || (bytes[at] >= 9 && bytes[at] <= 13)) { at += 1 }
+    if at >= bytes.len() || bytes[at] != c { fail std.json.Bad { at, expected: "a list", found: .Other } }
+    at += 1
+}
+
+impl std.Json for Kept {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        put(mut out, mut at, '[')
+        std.Json.to_json(x.id, mut out, mut at)
+        put(mut out, mut at, ',')
+        std.Json.to_json(x.level, mut out, mut at)
+        put(mut out, mut at, ',')
+        std.Json.to_json(x.muted, mut out, mut at)
+        put(mut out, mut at, ']')
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Kept fails { std.json.Bad } { std.Json.from_json_at<Kept>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Kept fails { std.json.Bad } {
+        expect(bytes, mut at, '[')?
+        let id: str = std.Json.from_json_at(bytes, mut at, depth)?
+        expect(bytes, mut at, ',')?
+        let level: f32 = std.Json.from_json_at(bytes, mut at, depth)?
+        expect(bytes, mut at, ',')?
+        let muted: bool = std.Json.from_json_at(bytes, mut at, depth)?
+        expect(bytes, mut at, ']')?
+        Kept { id, level, muted }
+    }
+    fn absent() -> Kept fails { std.json.Bad } { Kept { id: "", level: 1.0, muted: false } }
+}
+
+impl std.Json for Hushed {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        put(mut out, mut at, '[')
+        std.Json.to_json(x.output, mut out, mut at)
+        put(mut out, mut at, ',')
+        std.Json.to_json(x.number, mut out, mut at)
+        put(mut out, mut at, ']')
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Hushed fails { std.json.Bad } { std.Json.from_json_at<Hushed>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Hushed fails { std.json.Bad } {
+        expect(bytes, mut at, '[')?
+        let output: str = std.Json.from_json_at(bytes, mut at, depth)?
+        expect(bytes, mut at, ',')?
+        let number: u32 = std.Json.from_json_at(bytes, mut at, depth)?
+        expect(bytes, mut at, ']')?
+        Hushed { output, number }
+    }
+    fn absent() -> Hushed fails { std.json.Bad } { Hushed { output: "", number: 0 } }
+}
+
+impl std.Json for audio.Route {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let v: Vec<Option<str>> = [x.media.clone(), x.calls.clone()]
+        std.Json.to_json(v, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> audio.Route fails { std.json.Bad } { std.Json.from_json_at<audio.Route>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> audio.Route fails { std.json.Bad } {
+        let v: Vec<Option<str>> = std.Json.from_json_at(bytes, mut at, depth)?
+        if v.len() != 2 { fail std.json.Bad { at, expected: "two devices", found: .Other } }
+        audio.Route { media: v[0].clone(), calls: v[1].clone() }
+    }
+    fn absent() -> audio.Route fails { std.json.Bad } { audio.Route {} }
+}
+
+pub fn Memory.load() -> Memory needs { win.Win } {
+    let text = win.read_file("${win.folder()}\\state.json") catch { _ => return Memory {} }
+    let m = std.json.decode_bytes<Memory>(text) catch { _ => return Memory {} }
+    while m.outputs.len() < ROLES { m.outputs.push(.None) }
+    while m.inputs.len() < ROLES { m.inputs.push(.None) }
+    m
+}
+
+pub fn Memory.save(m: Memory) needs { win.Win } fails { win.Fault } {
+    let text = std.json.encode(m)
+    let pretty = std.json.format_pretty(text) catch { _ => text }
+    win.make_folder(win.folder())
+    win.write_file("${win.folder()}\\state.json", std.bytes.of_str(pretty))?
+}
+
+/// The devices as they are while everything is being put back.
+priv struct Fate {
+    devices: Vec<audio.Device>
+    /// Those that are switched off in a moment.
+    silent: Vec<str>
+    sonar: bool
+}
+
+/// What is played into Sonar's devices is only heard while Sonar is on, and then it needs them all.
+priv fn Fate.hers(f: Fate, id: str) -> bool { f.sonar && f.devices.view_of().any({ d => d.id == id && d.kind is .Sonar }) }
+
+/// A default device that leads nowhere has to be replaced no matter who has chosen it.
+priv fn Fate.dead(f: Fate, id: str) -> bool {
+    f.silent.contains(id) || f.devices.view_of().any({ d => d.id == id && (d.kind.is_own() || (d.kind is .Sonar && !f.sonar)) })
+}
+
+priv fn Fate.fine(f: Fate, d: audio.Device) -> bool {
+    d.active && !f.silent.contains(d.id) && (!(d.kind is .Sonar) || f.sonar) && !d.kind.is_own()
+}
+
+priv fn Fate.usable(f: Fate, id: str) -> bool { f.devices.view_of().any({ d => d.id == id && f.fine(d) }) }
+
+/// Undoes everything in `m`. Safe to call at any point, also twice.
+pub fn put_back(mut m: Memory) needs { World } {
+    if !m.on { return }
+    World.note("putting everything back")
+    let devices = World.devices()
+    let ids: Vec<str> = []
+    for d in devices { if d.output && d.active { ids.push(d.id.clone()) } }
+    let playing = World.sessions(ids)
+    let sonar = sonar_is_on(devices, playing, m.switched_on)
+    let f = Fate { devices, silent: [], sonar }
+    let silent: Vec<str> = []
+    for id in m.switched_on { if !f.hers(id) { silent.push(id.clone()) } }
+    for id in m.borrowed { if !f.hers(id) { silent.push(id.clone()) } }
+    f.silent = silent
+    for output in [true, false] {
+        let old = if output { m.outputs.clone() } else { m.inputs.clone() }
+        let used = if output { m.listening.clone() } else { m.speaking.clone() }
+        for i in 0..ROLES {
+            let now = World.default(output, i)
+            let ours = if now is .Some(id) { f.dead(id) || (m.taken.contains(id) && !f.hers(id)) } else { !m.taken.is_empty() }
+            if !ours { continue }
+            let to: Option<str> = .None
+            for x in way_back(f.devices, output, old, i, used) { if to is .None && x is .Some(id) && f.usable(id) { to = x.clone() } }
+            for d in f.devices { if to is .None && d.output == output && f.fine(d) && !m.taken.contains(d.id) { to = .Some(d.id.clone()) } }
+            if to is .Some(id) && !is_it(now, id) { World.set_default(id, i) catch { _ => () } }
+        }
+    }
+    let closed: Shelf<Moved> = Shelf {}
+    for i in 0..m.routes.ids.len() {
+        let exe = m.routes.ids[i].clone()
+        if !playing.view_of().any({ s => s.exe == exe }) { let _ = add(mut closed, exe, m.routes.v[i].clone()) }
+    }
+    // A device that was off is off again in a moment. Whoever was sent there before us goes back all the
+    // same: until it is switched on some day, Windows plays them on the default device.
+    let on: Vec<str> = []
+    for id in m.switched_on { if is_active(f.devices, id) { on.push(id.clone()) } }
+    let _ = send_home(mut m, playing) { id => if f.usable(id) || on.contains(id) { Way.Open } else { way_of(f.devices, id) } }
+    for i in 0..closed.ids.len() {
+        let r = closed.v[i].clone()
+        World.set_route_closed(closed.ids[i], r.to, audio.Route {
+            media: only(r.from.media) { id => f.usable(id) || on.contains(id) || way_of(f.devices, id) != .Nowhere },
+            calls: only(r.from.calls) { id => f.usable(id) || on.contains(id) || way_of(f.devices, id) != .Nowhere },
+        })
+    }
+    // give programs a moment to move over before their device disappears
+    World.pause(150)
+    for v in m.volumes { World.set_volume(v.id, Volume { level: v.level, muted: v.muted }) }
+    for id in f.silent { World.set_active(id, false) catch { _ => () } }
+    let _ = unhush(mut m)
+    m = Memory { borrowed: m.borrowed.clone(), routes: m.routes.clone(), hushed: m.hushed.clone() }
+    World.remember(m) catch { _ => () }
+}
+
+priv fn is_active(devices: [audio.Device], id: str) -> bool { devices.any({ d => d.id == id && d.active }) }
+
+/// Lets Sonar's plugin be heard again. True if that changed anything.
+pub fn unhush(mut m: Memory) -> bool needs { World } {
+    let left: Vec<Hushed> = []
+    for h in m.hushed { if !World.mute_copy(h.output, h.number, false) { left.push(h.clone()) } }
+    let changed = left.len() != m.hushed.len()
+    m.hushed = left
+    changed
+}
+
+/// The devices a default can go back to, best one first. The sound stays where it is heard now, so that
+/// switching off changes the sound and nothing else. Whatever had a device of its own before gets that
+/// back, and so do mixers that exist in software: what is behind them is not ours to know.
+pub fn way_back(devices: [audio.Device], output: bool, old: [Option<str>], i: u64, used: Option<str>) -> Vec<Option<str>> {
+    let main = old[if output { MEDIA_ROLE } else { CALLS_ROLE }].clone()
+    let mixer = if old[i] is .Some(id) { devices.any({ d => d.id == id && d.kind is .Virtual | .Sonar }) } else { false }
+    if old[i] != main || mixer { [old[i].clone(), used.clone()] } else { [used.clone(), old[i].clone()] }
+}
+
+/// Whether a program can go back to the device it was sent to before.
+@derive(Copy, std.Eq)
+pub enum Way {
+    Open
+    /// The device is off or gone, so nobody can be sent there now. Who already is plays on the default
+    /// device until it comes back.
+    Missing
+    /// Nobody would hear it.
+    Nowhere
+}
+
+/// For a device that is not `Open`.
+pub fn way_of(devices: [audio.Device], id: str) -> Way { if is_active(devices, id) { .Nowhere } else { .Missing } }
+
+/// Sends programs back to where they played before we came. What is done disappears from `m`, and the
+/// rest, because a program is closed or its old device is missing, stays there for the next time.
+/// True if anything is done.
+pub fn send_home(mut m: Memory, playing: [audio.Session], way: |str| -> Way) -> bool needs { World } {
+    let left: Shelf<Moved> = Shelf {}
+    for k in 0..m.routes.ids.len() {
+        let exe = m.routes.ids[k].clone()
+        let r = m.routes.v[k].clone()
+        let (seen, done) = (false, true)
+        for s in playing {
+            if s.exe != exe { continue }
+            seen = true
+            let now = World.route(s.pid)
+            // moved by somebody else in the meantime, and that counts
+            if !r.is_ours(now) { continue }
+            let to = audio.Route {
+                media: only(r.from.media) { id => match way(id) { .Open => true, .Missing => is_it(now.media, id), .Nowhere => false } },
+                calls: only(r.from.calls) { id => match way(id) { .Open => true, .Missing => is_it(now.calls, id), .Nowhere => false } },
+            }
+            let moved = now == to || (try World.set_route(s.pid, to)) is .Ok(_)
+            done = done && moved && to == r.from
+        }
+        if !seen || !done { let _ = add(mut left, exe, r) }
+    }
+    let changed = left.ids.len() != m.routes.ids.len()
+    m.routes = left
+    changed
+}
+
+// ---- the helpers ----
+
+const RUN: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const RUN_ONCE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+
+/// Has Windows start this program at sign-in, or stops that.
+priv fn set_entry(key: str, name: str, arg: str, on: bool) -> bool needs { win.Win } {
+    // with settings of its own this is a trial
+    if win.variable("TIZBAS_FOLDER") != "" { return true }
+    if on { return audio.set_registry_text(audio.USER, key, name, "\"${win.own_path()}\" $arg") }
+    let r = win.Win.reg_drop(audio.USER, win.wide(key), win.wide(name))
+    r == 0 || r == 2
+}
+
+/// Starts Tizbas together with Windows, or stops doing so.
+pub fn start_with_windows(on: bool) -> bool needs { win.Win } { set_entry(RUN, "Tizbas", "--tray", on) }
+
+/// Cleans up at the next sign-in in case the PC goes down while Tizbas is on.
+pub fn clean_up_at_sign_in(on: bool) -> bool needs { win.Win } { set_entry(RUN_ONCE, "TizbasCleanUp", "--recover", on) }
+
+/// Held by the one process that may touch the devices.
+@derive(Copy)
+pub struct Only { h: u64 }
+
+/// Waits this long for another process to let go.
+pub fn Only.take(ms: u32) -> Option<Only> needs { win.Win } {
+    let h = win.Win.mutex_new(0, 0, win.wide(if win.variable("TIZBAS_FOLDER") == "" { "Local\\Tizbas" } else { "Local\\TizbasOther" }))
+    if h == 0 { return .None }
+    let r = win.Win.wait(h, ms)
+    // abandoned means the one before has crashed
+    if r == 0 || r == 0x80 { return .Some(Only { h }) }
+    let _ = win.Win.close(h)
+    .None
+}
+
+pub fn Only.close(o: Only) needs { win.Win } {
+    let _ = win.Win.mutex_free(o.h)
+    let _ = win.Win.close(o.h)
+}
+
+/// Cleans up after a run that ended badly. False if that has to be tried again: right after signing in,
+/// the sound service may still be starting.
+pub fn clean_up(mut m: Memory) -> bool needs { World } {
+    if World.devices().is_empty() { return false }
+    put_back(mut m)
+    true
+}
+
+/// Waits for the main program to end.
+pub fn wait_for(pid: u32) needs { win.Win } {
+    let h = win.Win.process_open(0x00100000, 0, pid)
+    if h == 0 { return }
+    let _ = win.Win.wait(h, win.FOREVER)
+    let _ = win.Win.close(h)
+}
+
+/// The helper process that watches over this one.
+@derive(Copy)
+pub struct Guard { h: u64 }
+
+pub fn Guard.start() -> Option<Guard> needs { win.Win } {
+    let line = win.wide("\"${win.own_path()}\" --guard ${win.Win.own_pid()}")
+    let start: [u64; 13] = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let out: [u64; 3] = [0; 3]
+    // without a window
+    if win.Win.process_start(0, mut line, 0, 0, 0, 0x08000000, 0, 0, start, mut out) == 0 { return .None }
+    let _ = win.Win.close(out[1])
+    .Some(Guard { h: out[0] })
+}
+
+pub fn Guard.close(g: Guard) needs { win.Win } {
+    let _ = win.Win.process_end(g.h, 0)
+    let _ = win.Win.wait(g.h, 2000)
+    let _ = win.Win.close(g.h)
+}

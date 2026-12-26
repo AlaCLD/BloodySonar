@@ -1,0 +1,240 @@
+/// Lock-free buffer between one capturing thread and one playing thread. Times are nanoseconds.
+namespace dsp
+
+pub struct Ring {
+    data: Vec<std.sync.Atomic<u32>>
+    /// Sample rate, channels, and how many frames fit in, see `Shape`.
+    shape: std.sync.Atomic<u64>
+    written: std.sync.Atomic<u64>
+    /// Where sound started after the last stretch of silence.
+    awake_at: std.sync.Atomic<u64>
+    /// When something audible was last written.
+    heard: std.sync.Atomic<u64>
+    /// When packets started to come in after the last break.
+    whole: std.sync.Atomic<u64>
+    /// Frames that come in at a time. The largest packets count.
+    lump: std.sync.Atomic<u32>
+    /// The longest time between two packets lately, nanoseconds: in this stretch of time, and in the one
+    /// before. Some drivers limp, so that one packet in five comes half a step late.
+    gap_new: std.sync.Atomic<u32>
+    gap_old: std.sync.Atomic<u32>
+    gaps_from: std.sync.Atomic<u64>
+    /// Lets the reader see `written` together with the time it was updated.
+    stamp: std.sync.Atomic<u32>
+    stamp_frames: std.sync.Atomic<u64>
+    stamp_time: std.sync.Atomic<u64>
+}
+
+/// What a buffer holds at the moment.
+@derive(Copy, std.Eq)
+pub struct Shape { pub rate: f64, pub chans: u64, pub frames: u64 }
+
+/// Quieter than this is treated as silence (-100 dB).
+pub const SILENCE: f32 = 1e-5
+const NAP: u64 = 1000000000
+/// Packets this far apart may have a hole between them: whatever they come from had stopped.
+const BREAK: u64 = 18000000
+/// How long the longest time between two packets is remembered, at least.
+const LATELY: u64 = 20000000000
+/// What we expect a new device to be late by, until we know better.
+const CAREFUL: f64 = 0.006
+
+/// `a - b`, but never below 0.
+@inline
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn frames_for(rate: f64) -> u64 {
+    let frames: u64 = 1
+    while frames < (rate * 0.6).to_u64() { frames = frames * 2 }
+    frames
+}
+
+/// The rate has to be a whole number.
+pub fn Ring.new(rate: f64, chans: u64) -> Ring {
+    let r = with_room(frames_for(rate) * chans)
+    r.reset(rate, chans)
+    r
+}
+
+/// Has room for whatever a device may deliver. Memory is only used up as far as something is written.
+pub fn Ring.largest() -> Ring { with_room(frames_for(MAX_RATE) * MAX_CH) }
+
+const MAX_RATE: f64 = 192000.0
+
+priv fn with_room(samples: u64) -> Ring {
+    Ring {
+        data: Vec.zeroed_atomic_u32(samples)
+        shape: std.sync.Atomic.new(0)
+        written: std.sync.Atomic.new(0)
+        awake_at: std.sync.Atomic.new(0)
+        heard: std.sync.Atomic.new(0)
+        whole: std.sync.Atomic.new(0)
+        lump: std.sync.Atomic.new(0)
+        gap_new: std.sync.Atomic.new(0)
+        gap_old: std.sync.Atomic.new(0)
+        gaps_from: std.sync.Atomic.new(0)
+        stamp: std.sync.Atomic.new(0)
+        stamp_frames: std.sync.Atomic.new(0)
+        stamp_time: std.sync.Atomic.new(0)
+    }
+}
+
+/// Empties it and prepares it for another kind of sound. Only while nobody else uses it.
+pub fn Ring.reset(r: Ring, rate: f64, chans: u64) {
+    r.shape.store((rate.to_u64() << 32) | (chans << 24) | frames_for(rate), .Release)
+    r.written.store(0, .Relaxed)
+    r.awake_at.store(0, .Relaxed)
+    r.heard.store(0, .Relaxed)
+    r.whole.store(0, .Relaxed)
+    r.lump.store(0, .Relaxed)
+    r.gap_new.store(0, .Relaxed)
+    r.gap_old.store(0, .Relaxed)
+    r.gaps_from.store(0, .Relaxed)
+    r.stamp.store(0, .Relaxed)
+    r.stamp_frames.store(0, .Relaxed)
+    r.stamp_time.store(0, .Release)
+}
+
+pub fn Ring.shape(r: Ring) -> Shape {
+    let s = r.shape.load(.Acquire)
+    Shape { rate: (s >> 32).to_f64(), chans: (s >> 24) & 0xFF, frames: s & 0xFFFFFF }
+}
+pub fn Ring.chans(r: Ring) -> u64 { r.shape().chans }
+pub fn Ring.rate(r: Ring) -> f64 { r.shape().rate }
+/// When something audible last came in.
+pub fn Ring.last_heard(r: Ring) -> u64 { r.heard.load(.Acquire) }
+/// Something audible came in during the last second.
+pub fn Ring.sounds(r: Ring, now: u64) -> bool {
+    let at = r.last_heard()
+    at != 0 && less(now, at) < NAP
+}
+/// When anything at all last came in.
+pub fn Ring.last_packet(r: Ring) -> u64 { r.stamp_time.load(.Acquire) }
+
+/// Adds interleaved samples. Returns true if this ended a second or more of silence.
+pub fn Ring.push(r: Ring, samples: [f32], now: u64) -> bool {
+    let is = r.shape()
+    let n = samples.len() / is.chans
+    let start = r.written.load(.Relaxed)
+    let first_sound = NONE
+    let data: [std.sync.Atomic<u32>] = r.data.view_of()
+    for i in 0..n {
+        let at = ((start + i) & (is.frames - 1)) * is.chans
+        let loud = false
+        for c in 0..is.chans {
+            // a broken sample from an app must not poison the filters
+            let x = samples[i * is.chans + c]
+            if !x.is_finite() { x = 0.0 }
+            loud = loud || x.abs() > SILENCE
+            data[at + c].store(x.to_bits(), .Relaxed)
+        }
+        if loud && first_sound == NONE { first_sound = start + i }
+    }
+    finish(r, start, n, first_sound, now)
+}
+
+const NONE: u64 = 18446744073709551615
+
+pub fn Ring.push_silence(r: Ring, n: u64, now: u64) {
+    let is = r.shape()
+    let start = r.written.load(.Relaxed)
+    let data: [std.sync.Atomic<u32>] = r.data.view_of()
+    for i in 0..n {
+        let at = ((start + i) & (is.frames - 1)) * is.chans
+        for c in 0..is.chans { data[at + c].store(0, .Relaxed) }
+    }
+    let _ = finish(r, start, n, NONE, now)
+}
+
+priv fn finish(r: Ring, start: u64, n: u64, first_sound: u64, now: u64) -> bool {
+    let end = start + n
+    let woke = false
+    let gap = less(now, r.stamp_time.load(.Relaxed))
+    if gap > std.num.max(BREAK, (n.to_f64() / r.rate() * 1.8e9).to_u64()) {
+        r.whole.store(now, .Relaxed)
+    } else {
+        if less(now, r.gaps_from.load(.Relaxed)) > LATELY {
+            r.gap_old.store(r.gap_new.swap(0, .Relaxed), .Relaxed)
+            r.gaps_from.store(now, .Relaxed)
+        }
+        if gap.to_u32() > r.gap_new.load(.Relaxed) { r.gap_new.store(gap.to_u32(), .Relaxed) }
+    }
+    let lump = r.lump.load(.Relaxed)
+    r.lump.store(std.num.max(lump - (lump + 63) / 64, n.to_u32()), .Relaxed)
+    if first_sound != NONE {
+        let heard = r.heard.load(.Relaxed)
+        if heard == 0 || less(now, heard) > NAP {
+            r.awake_at.store(first_sound, .Relaxed)
+            woke = true
+        }
+        r.heard.store(now, .Release)
+    }
+    r.written.store(end, .Release)
+    let s = r.stamp.load(.Relaxed)
+    r.stamp.store(s.wrapping_add(1), .Relaxed)
+    std.sync.fence(.Release)
+    r.stamp_frames.store(end, .Relaxed)
+    r.stamp_time.store(now, .Relaxed)
+    r.stamp.store(s.wrapping_add(2), .Release)
+    woke
+}
+
+/// Copies the newest samples of the first channel, oldest first. For drawing, not for playing.
+pub fn Ring.tail(r: Ring, mut out: [f32]) {
+    let end = r.written.load(.Acquire)
+    let most = std.num.min(std.num.min(out.len(), r.shape().frames / 2), end)
+    let quiet = out.len() - most
+    for i in 0..quiet { out[i] = 0.0 }
+    for i in quiet..out.len() { out[i] = r.get(end + i - out.len(), 0) }
+}
+
+/// Copies what came in from frame `from` on, all channels in one. What isn't there is silence.
+pub fn Ring.mono(r: Ring, from: i64, mut out: [f32]) {
+    let is = r.shape()
+    let end = r.written.load(.Acquire).to_i64()
+    let oldest = std.num.max(end - is.frames.to_i64(), 0)
+    for i in 0..out.len() {
+        let at = from + i.to_i64()
+        let s: f32 = 0.0
+        if at >= oldest && at < end {
+            // not the same for all, so that opposite channels don't cancel out
+            for c in 0..is.chans { s += r.sample(is, at.to_u64(), c) * (1.0 - 0.09 * c.to_f32()) }
+        }
+        out[i] = s
+    }
+}
+
+/// Seconds from one packet to the next.
+priv fn packet_time(r: Ring) -> f64 { (r.lump.load(.Relaxed).to_f64() / r.rate()).clamp(0.001, 0.05) }
+
+/// The longest time to expect from one packet to the next, seconds.
+priv fn gap_time(r: Ring) -> f64 {
+    let seen = std.num.max(r.gap_new.load(.Relaxed), r.gap_old.load(.Relaxed)).to_f64() * 1e-9
+    let known = r.written.load(.Relaxed).to_f64() > r.rate()
+    seen.max(packet_time(r) + (if known { 0.0 } else { CAREFUL }))
+}
+
+/// The time since when packets have been coming without a break.
+pub fn Ring.whole_since(r: Ring) -> u64 { r.whole.load(.Acquire) }
+
+/// How many frames have come in so far, and when the last of them did.
+pub fn Ring.stamp(r: Ring) -> (u64, u64) {
+    let out: (u64, u64) = (0, 0)
+    while true {
+        let a = r.stamp.load(.Acquire)
+        out = (r.stamp_frames.load(.Relaxed), r.stamp_time.load(.Relaxed))
+        std.sync.fence(.Acquire)
+        if a % 2 == 0 && r.stamp.load(.Relaxed) == a { break }
+    }
+    out
+}
+
+@inline
+pub fn Ring.get(r: Ring, frame: u64, ch: u64) -> f32 { r.sample(r.shape(), frame, ch) }
+
+/// The same for somebody who has already looked at the shape.
+@inline
+pub fn Ring.sample(r: Ring, is: Shape, frame: u64, ch: u64) -> f32 {
+    let data: [std.sync.Atomic<u32>] = r.data.view_of()
+    std.f32.from_bits(data[(frame & (is.frames - 1)) * is.chans + ch].load(.Relaxed))
+}

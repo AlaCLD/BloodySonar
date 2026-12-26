@@ -1,0 +1,277 @@
+/// Things that react to how loud the sound is: smart volume, compressor and noise gate.
+namespace dsp
+
+/// One stage of a filter with its memory, for all channels.
+priv struct Stage2 {
+    b0: f64
+    b1: f64
+    b2: f64
+    a1: f64
+    a2: f64
+    s: [[f64; 2]; 8]
+}
+
+@inline(always)
+priv fn tick2(mut f: Stage2, ch: u64, x: f64) -> f64 {
+    let y = f.b0 * x + f.s[ch][0]
+    f.s[ch][0] = f.b1 * x - f.a1 * y + f.s[ch][1]
+    f.s[ch][1] = f.b2 * x - f.a2 * y
+    y
+}
+
+/// The ear's own weighting from the broadcast loudness standard (ITU-R BS.1770).
+priv struct KWeight { shelf: Stage2, high: Stage2 }
+
+priv fn k_weight(rate: f64) -> KWeight {
+    let k = (PI * 1681.974450955533 / rate).tan()
+    let q = 0.7071752369554196
+    let vh = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / q + k * k
+    let shelf = Stage2 {
+        b0: (vh + vb * k / q + k * k) / a0
+        b1: 2.0 * (k * k - vh) / a0
+        b2: (vh - vb * k / q + k * k) / a0
+        a1: 2.0 * (k * k - 1.0) / a0
+        a2: (1.0 - k / q + k * k) / a0
+        s: [[0.0; 2]; 8]
+    }
+    let j = (PI * 38.13547087602444 / rate).tan()
+    let p = 0.5003270373238773
+    let c0 = 1.0 + j / p + j * j
+    let high = Stage2 { b0: 1.0, b1: -2.0, b2: 1.0, a1: 2.0 * (j * j - 1.0) / c0, a2: (1.0 - j / p + j * j) / c0, s: [[0.0; 2]; 8] }
+    KWeight { shelf: move shelf, high: move high }
+}
+
+/// Mean square of the weighted sound, summed over channels.
+priv fn energy(mut k: KWeight, b: Block) -> f64 {
+    let sum: f64 = 0.0
+    for ch in 0..b.chans {
+        // the subwoofer channel does not count
+        if b.chans >= 6 && ch == 3 { continue }
+        for i in 0..b.len {
+            let v = tick2(mut k.high, ch, tick2(mut k.shelf, ch, b.data[ch][i].to_f64()))
+            sum += v * v
+        }
+    }
+    sum / std.num.max(b.len, 1).to_f64()
+}
+
+priv fn lufs(energy: f64) -> f32 { (-0.691 + 10.0 * energy.max(1e-12).log10()).to_f32() }
+
+/// Brings quiet parts up and loud parts down toward one comfortable loudness.
+pub struct SmartVolume {
+    rate: f64
+    k: KWeight
+    fast: f64
+    slow: f64
+    on: bool
+    amount: f32
+    goal: f32
+    /// Current correction in dB.
+    pub gain: f32
+    lin: f32
+    /// Loudness going in, in LUFS.
+    pub loudness: f32
+}
+
+pub fn SmartVolume.new(rate: f64) -> SmartVolume {
+    SmartVolume { rate, k: k_weight(rate), fast: 0.0, slow: 0.0, on: false, amount: 0.5, goal: -20.0, gain: 0.0, lin: 1.0, loudness: -70.0 }
+}
+
+pub fn SmartVolume.set(mut s: SmartVolume, on: bool, amount: f32, goal: f32) {
+    s.on = on
+    s.amount = amount.clamp(0.0, 1.0)
+    s.goal = goal
+}
+
+pub fn SmartVolume.process(mut s: SmartVolume, mut b: Block) {
+    if !s.on && s.gain == 0.0 { return }
+    let e = energy(mut s.k, b)
+    let len = std.num.max(b.len, 1)
+    let per_block = s.rate / len.to_f64()
+    s.fast += (e - s.fast) * one_pole(0.1, per_block)
+    s.slow += (e - s.slow) * one_pole(1.5, per_block)
+    s.loudness = lufs(s.slow).max(lufs(s.fast) - 3.0)
+
+    let want = s.gain
+    if !s.on {
+        want = 0.0
+    } else if s.loudness > -55.0 && lufs(e) > -60.0 {
+        // in pauses the gain is left alone, or it would pull up hiss
+        want = ((s.goal - s.loudness) * s.amount).clamp(-24.0, 14.0)
+    }
+    let speed: f64 = if !s.on { 0.05 } else if want < s.gain { 0.06 } else { 1.2 }
+    s.gain += (want - s.gain) * one_pole(speed, per_block).to_f32()
+    if !s.on && s.gain.abs() < 0.01 { s.gain = 0.0 }
+    let to = db_to_lin(s.gain)
+    let step = (to - s.lin) / len.to_f32()
+    for c in 0..b.chans {
+        let g = s.lin
+        for i in 0..b.len {
+            g += step
+            b.data[c][i] *= g
+        }
+    }
+    s.lin = to
+}
+
+/// Evens out a voice: one knob, sensible settings behind it.
+pub struct Compressor {
+    amount: f32
+    env: f32
+    up: f32
+    down: f32
+    mix: f32
+    on: bool
+    fade: f32
+    /// How much it is holding back right now, in dB.
+    pub reduction: f32
+}
+
+pub fn Compressor.new(rate: f64) -> Compressor {
+    Compressor {
+        amount: 0.5
+        env: 0.0
+        up: one_pole(0.004, rate).to_f32()
+        down: one_pole(0.11, rate).to_f32()
+        mix: 0.0
+        on: false
+        fade: 1.0 / (0.02 * rate.to_f32())
+        reduction: 0.0
+    }
+}
+
+pub fn Compressor.set(mut c: Compressor, on: bool, amount: f32) {
+    c.on = on
+    c.amount = amount.clamp(0.0, 1.0)
+}
+
+/// Reduction in dB for a level in dB.
+priv fn curve(amount: f32, level: f32) -> f32 {
+    let threshold = -12.0 - 22.0 * amount
+    let slope = 1.0 - 1.0 / (1.5 + 4.5 * amount)
+    let over = level - threshold
+    let knee: f32 = 10.0
+    if over <= -knee / 2.0 { return 0.0 }
+    if over >= knee / 2.0 { return over * slope }
+    let x = over + knee / 2.0
+    slope * x * x / (2.0 * knee)
+}
+
+pub fn Compressor.process(mut c: Compressor, mut x: [f32]) {
+    let goal: f32 = if c.on { 1.0 } else { 0.0 }
+    if c.mix == goal && goal == 0.0 {
+        c.reduction = 0.0
+        return
+    }
+    // speech around -14 dB keeps its level, quieter speech comes up
+    let makeup = curve(c.amount, -14.0)
+    let most: f32 = 0.0
+    for i in 0..x.len() {
+        let want = curve(c.amount, lin_to_db(x[i].abs()))
+        c.env += (want - c.env) * (if want > c.env { c.up } else { c.down })
+        most = most.max(c.env)
+        c.mix += (goal - c.mix).clamp(-c.fade, c.fade)
+        x[i] *= 1.0 + (db_to_lin(makeup - c.env) - 1.0) * c.mix
+    }
+    c.reduction = most
+}
+
+/// Mutes the microphone between words.
+pub struct Gate {
+    rate: f64
+    on: bool
+    auto: bool
+    threshold: f32
+    env: f32
+    k_env_up: f32
+    k_env: f32
+    open: bool
+    hold: u32
+    gain: f32
+    k_open: f32
+    k_close: f32
+    // noise floor finder
+    level: f32
+    count: u32
+    lows: [f32; 8]
+    low_at: u64
+    low: f32
+    low_frames: u32
+    /// The threshold in use, in dB.
+    pub active_threshold: f32
+}
+
+pub fn Gate.new(rate: f64) -> Gate {
+    Gate {
+        rate
+        on: false
+        auto: false
+        threshold: -50.0
+        env: 0.0
+        k_env_up: one_pole(0.0007, rate).to_f32()
+        k_env: one_pole(0.03, rate).to_f32()
+        open: false
+        hold: 0
+        gain: 1.0
+        k_open: one_pole(0.0012, rate).to_f32()
+        k_close: one_pole(0.06, rate).to_f32()
+        level: 0.0
+        count: 0
+        lows: [-60.0; 8]
+        low_at: 0
+        low: 0.0
+        low_frames: 0
+        active_threshold: -50.0
+    }
+}
+
+pub fn Gate.set(mut g: Gate, on: bool, auto: bool, threshold: f32) {
+    g.on = on
+    g.auto = auto
+    g.threshold = threshold.clamp(-90.0, 0.0)
+}
+
+pub fn Gate.is_open(g: Gate) -> bool { !g.on || g.open }
+
+/// The quietest the room has been in the last few seconds.
+priv fn find_floor(mut g: Gate, x: f32) {
+    g.level += x * x
+    g.count += 1
+    if g.count.to_f64() < g.rate * 0.03 { return }
+    let db = 10.0 * (g.level / g.count.to_f32()).max(1e-10).log10()
+    g.low = if g.low_frames == 0 { db } else { g.low.min(db) }
+    g.low_frames += 1
+    g.level = 0.0
+    g.count = 0
+    if g.low_frames >= 17 {
+        g.lows[g.low_at] = g.low
+        g.low_at = (g.low_at + 1) % 8
+        g.low_frames = 0
+    }
+}
+
+pub fn Gate.process(mut g: Gate, mut x: [f32]) {
+    let floor = g.lows[0]
+    for i in 1..8 { floor = floor.min(g.lows[i]) }
+    g.active_threshold = if g.auto { (floor + 11.0).clamp(-70.0, -28.0) } else { g.threshold }
+    let open_at = db_to_lin(g.active_threshold)
+    let close_at = open_at * 0.56
+    for i in 0..x.len() {
+        let v = x[i]
+        find_floor(mut g, v)
+        let a = v.abs()
+        g.env += (a - g.env) * (if a > g.env { g.k_env_up } else { g.k_env })
+        if g.env > open_at {
+            g.open = true
+            g.hold = (g.rate * 0.18).to_u32()
+        } else if g.env < close_at {
+            if g.hold > 0 { g.hold -= 1 } else { g.open = false }
+        }
+        let goal: f32 = if g.open || !g.on { 1.0 } else { 0.0 }
+        g.gain += (goal - g.gain) * (if goal > g.gain { g.k_open } else { g.k_close })
+        if g.gain > 0.9999 && goal == 1.0 { g.gain = 1.0 }
+        x[i] = v * g.gain
+    }
+}

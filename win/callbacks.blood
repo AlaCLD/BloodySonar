@@ -1,0 +1,57 @@
+/// Things Windows calls when something happens. Each of them only raises an event.
+namespace win
+
+pub const IID_UNKNOWN: Guid = guid(0, 0, 0, 0xC000000000000046)
+const IID_AGILE: Guid = guid(0x94EA2B94, 0xE9CC, 0x49E0, 0xC0FFEE64CA8F5B90)
+
+/// An object of ours: a list of methods, the event it raises and one more event, and its interface.
+const OBJECT: u64 = 40
+
+/// Makes an object that raises an event when Windows calls one of its methods. `methods` says for each
+/// one after the first three which of the two events that is, or 2 for none. It is never freed: Windows may
+/// hold on to it for longer than we do, and there are only a handful.
+pub fn listener(id: Guid, methods: [u8], first: u64, second: u64) -> u64 needs { Win } {
+    let table: Vec<u64> = [std.ffi.CFn.raw(Win.own_query()), std.ffi.CFn.raw(Win.own_count()), std.ffi.CFn.raw(Win.own_count())]
+    for m in methods { table.push(if m == 0 { std.ffi.CFn.raw(Win.own_raise()) } else if m == 1 { std.ffi.CFn.raw(Win.own_raise_other()) } else { std.ffi.CFn.raw(Win.own_quiet()) }) }
+    let heap = Win.heap()
+    let at = Win.alloc(heap, 8, OBJECT + table.len() * 8)
+    let _ = Win.put_longs(at, [at + OBJECT, first, second, id.lo, id.hi], OBJECT)
+    let _ = Win.put_longs(at + OBJECT, table, table.len() * 8)
+    at
+}
+
+@c_fn("tizbas_query")
+pub fn on_query(this: u64, id: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Win } {
+        let (asked, own) = (guid_at(id), guid_at(this + 24))
+        let known = asked == own || asked == IID_UNKNOWN || asked == IID_AGILE
+        let _ = Win.put_longs(out, [if known { this } else { 0 }], 8)
+        if known { 0 } else { -2147467262 }
+    } }
+}
+
+priv fn guid_at(from: u64) -> Guid needs { Win } {
+    let g = Guid { lo: 0, hi: 0 }
+    let _ = Win.word(mut g.lo, from, 8)
+    let _ = Win.word(mut g.hi, from + 8, 8)
+    g
+}
+
+@c_fn("tizbas_count")
+pub fn on_count(_this: u64) -> u32 { 1 }
+
+@c_fn("tizbas_quiet")
+pub fn on_quiet(_this: u64) -> i32 { 0 }
+
+@c_fn("tizbas_raise")
+pub fn on_raise(this: u64) -> i32 { provide { std.Unsafe } { provide { Win } { raise_at(this + 8) } } }
+
+@c_fn("tizbas_raise_other")
+pub fn on_raise_other(this: u64) -> i32 { provide { std.Unsafe } { provide { Win } { raise_at(this + 16) } } }
+
+priv fn raise_at(at: u64) -> i32 needs { Win } {
+    let h: u64 = 0
+    let _ = Win.word(mut h, at, 8)
+    let _ = Win.event_set(h)
+    0
+}

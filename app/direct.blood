@@ -1,0 +1,382 @@
+/// Finds the programs that Windows leaves out of what can be picked up on a silent device.
+///
+/// A program can ask Windows for shorter steps than usual, to be quicker. From then on it has to be
+/// listened to by itself. That brings along everything it plays, on whatever device, and everything the
+/// programs it has started play. So it is only done for those that can't be heard otherwise, and the way
+/// to find out is to listen and compare.
+///
+/// Such a program has a side effect. As soon as it plays, the volume of its device stays the way it was
+/// for all the others, as far as we can hear them, no matter where the slider goes. This lasts until
+/// nobody uses the device any more, so in practice for as long as we do. It may have happened before we
+/// came, or too quickly for us to notice. So whenever the slider has moved, the volume is measured, too.
+namespace app
+
+/// What is being played into the silent devices.
+pub struct Scene {
+    pub sinks: Vec<Option<str>>
+    /// Programs on outputs. `fresh` if this list has just been made.
+    pub sessions: Vec<audio.Session>
+    pub fresh: bool
+}
+
+/// How much is left at most of a sound that we make up for without having measured it, dB.
+const TRUSTED: f32 = -40.0
+/// Programs to find out about at the same time.
+const MANY: u64 = 8
+/// A slider has to stay where it is for this long before the volume can be measured, ms. This is a
+/// little more than the sound that is compared.
+const REST: u64 = 450
+/// Volumes that are closer than this are the same, dB.
+const SAME: f32 = 0.5
+
+priv fn same(a: f32, b: f32) -> bool { (a - b).abs() < SAME }
+
+/// A volume as one of 128 steps.
+priv fn step(db: f32) -> u64 { (20.0 - db).round().clamp(0.0, 127.0).to_u64() }
+
+/// A volume at which everything arrives.
+@derive(Copy, std.Eq)
+priv struct Stuck { db: f32, measured: bool }
+
+/// A volume that was measured, and where the slider was then.
+@derive(Copy)
+priv struct Measured { db: f32, slider: f32 }
+
+/// The silent device of a channel.
+priv struct Place {
+    id: Option<str> = .None
+    /// Programs can be in a hurry there.
+    can_be_fast: bool = false
+    /// Then it can get stuck as well, because it is Windows that turns the sound down.
+    can_stick: bool = false
+    /// Somebody is in a hurry there.
+    fast: bool = false
+    /// Windows lets nothing through to us.
+    muted: bool = false
+    /// Where the slider is, in dB, and since when.
+    slider: f32 = 0.0
+    since: u64 = 0
+    /// The volume at which everything arrives if it doesn't follow the slider.
+    stuck: Option<Stuck> = .None
+    /// It may be stuck anywhere since before we came. Until then we wait for the first measurement.
+    maybe: Option<u64> = .None
+    /// Where the slider has been since the volume was known to be right. It can only be stuck at one of
+    /// these places.
+    been: [bool; 128] = [false; 128]
+    last: Option<Measured> = .None
+    /// All programs have been asked about the volume since the slider moved.
+    asked: bool = false
+}
+
+@derive(Copy, std.Eq)
+priv enum State {
+    /// Counts how often it could not be found.
+    Unsure(u32)
+    /// Arrives on the silent device like everything else.
+    Usual
+    /// Has to be heard by itself. Counts how often it seemed to arrive after all.
+    Missing(u32)
+}
+
+priv struct Found {
+    pid: u32
+    channel: u64
+    state: State = .Unsure(0)
+    since: u64
+    next: u64
+    above: Option<Vec<u32>> = .None
+}
+
+pub struct Direct {
+    places: Vec<Place>
+    found: Vec<Found> = []
+    known: Vec<(u32, str)> = []
+    asked: u64 = 0
+    /// Until then something is about to change.
+    alert: u64 = 0
+    hurry: u64 = 0
+    /// Our own process and everything it was started by. Listening to those would bring back what we play.
+    above_us: Vec<u32> = []
+}
+
+pub fn Direct.new() -> Direct { Direct { places: [Place {}, Place {}, Place {}, Place {}] } }
+
+priv fn new_place(s: Scene, channel: u64, now: u64) -> Place needs { World } {
+    let .Some(id) = s.sinks[channel].clone() else { return Place {} }
+    let can_be_fast = World.can_be_fast(id)
+    let can_stick = can_be_fast && !World.own_volume(id).0
+    let p = Place { can_be_fast, can_stick, since: now }
+    if can_stick { p.slider = World.volume_db(id) }
+    p.been[step(p.slider)] = true
+    // nobody there, nobody to blame
+    if can_stick && s.sessions.view_of().any({ x => x.pid != 0 && x.device == id }) {
+        p.maybe = .Some(now + 3000)
+        p.been = [true; 128]
+    }
+    p.id = .Some(id)
+    p
+}
+
+priv fn see_slider(mut p: Place, now: u64) needs { World } {
+    if !p.can_be_fast { return }
+    let id = p.id.clone() ?? ""
+    p.muted = !World.own_volume(id).1 && (World.volume(id) ?? Volume {}).muted
+    let slider = if p.can_stick { World.volume_db(id) } else { 0.0 }
+    if slider != p.slider {
+        p.slider = slider
+        p.since = now
+        p.asked = false
+        p.been[step(slider)] = true
+    }
+    if p.maybe is .Some(until) && now >= until { p.maybe = .None }
+}
+
+priv fn see_pace(mut p: Place) needs { World } {
+    p.fast = if p.id.clone() is .Some(id) { World.is_fast(id) } else { false }
+    if p.fast && p.can_stick && p.stuck is .None {
+        p.stuck = .Some(Stuck { db: p.slider, measured: false })
+        p.last = .None
+    }
+}
+
+priv fn rests(p: Place, now: u64) -> bool { now >= p.since + REST }
+
+/// Nobody knows yet whether the sound has followed the slider to where it is.
+priv fn unproven(p: Place, now: u64) -> bool {
+    if !p.can_stick || !rests(p, now) { return false }
+    if p.last is .Some(m) { m.slider != p.slider } else { true }
+}
+
+/// Not everything may arrive as it should.
+priv fn doubtful(p: Place, now: u64) -> bool { p.fast || (!p.muted && (p.stuck is .Some(_) || unproven(p, now))) }
+
+priv fn assumed(p: Place) -> f32 { if p.stuck is .Some(x) { x.db } else { p.slider } }
+
+/// A program has just been found to arrive with the volume `is_at`.
+priv fn learn(mut p: Place, is_at: f32) {
+    if !p.can_stick { return }
+    let before = p.last
+    p.last = .Some(Measured { db: is_at, slider: p.slider })
+    p.maybe = .None
+    // there may be an effect that makes everything a little louder on top
+    let went_along = if before is .Some(b) { !same(b.slider, p.slider) && same(b.db - b.slider, is_at - p.slider) } else { false }
+    if !p.fast && (went_along || (same(is_at, p.slider) && !same(is_at, assumed(p)))) {
+        p.stuck = .None
+    } else if same(is_at, assumed(p)) {
+        if p.stuck is .Some(x) { p.stuck = .Some(Stuck { db: x.db, measured: true }) }
+    } else if p.been[step(is_at - SAME)] || p.been[step(is_at + SAME)] {
+        p.stuck = .Some(Stuck { db: is_at, measured: true })
+    }
+    if p.stuck is .None {
+        p.been = [false; 128]
+        p.been[step(p.slider)] = true
+    }
+}
+
+/// The channel a device belongs to.
+priv fn on_channel(d: Direct, device: str) -> Option<u64> {
+    for i in 0..CHANNELS { if is_it(d.places[i].id, device) { return .Some(i) } }
+    .None
+}
+
+priv fn volumes(d: Direct) -> Vec<(Option<Stuck>, Option<u64>)> {
+    let v: Vec<(Option<Stuck>, Option<u64>)> = []
+    for p in d.places { v.push((p.stuck, p.maybe)) }
+    v
+}
+
+/// Finds out more, if there is anything to find out. True if a volume we make up for has changed.
+pub fn Direct.look(mut d: Direct, s: Scene) -> bool needs { World } {
+    let before = volumes(d)
+    update(mut d, s)
+    volumes(d) != before
+}
+
+priv fn update(mut d: Direct, s: Scene) needs { World } {
+    let now = World.now_ms()
+    for i in 0..CHANNELS {
+        if d.places[i].id != s.sinks[i] {
+            d.places[i] = new_place(s, i, now)
+            d.found.retain({ f => f.channel != i })
+        }
+        see_slider(mut d.places[i], now)
+    }
+    if s.fresh {
+        let list: Vec<(u32, str)> = []
+        for x in s.sessions { if on_channel(d, x.device) is .Some(_) { list.push((x.pid, x.device.clone())) } }
+        // it is about to play, or has just begun
+        if list.view_of().any({ x => !d.known.contains(x) }) { d.alert = now + 4000 }
+        d.known = list
+    }
+    if s.fresh || now < d.alert || (d.places.view_of().any({ p => p.fast }) && now - d.asked >= 1000) {
+        d.asked = now
+        for i in 0..CHANNELS {
+            let before = d.places[i].fast
+            see_pace(mut d.places[i])
+            if d.places[i].fast != before { d.found.retain({ f => f.channel != i }) }
+        }
+    }
+    if d.places.view_of().any({ p => doubtful(p, now) }) {
+        gather(mut d, s, now)
+        compare(mut d, s, now)
+    } else {
+        d.found.clear()
+    }
+}
+
+priv fn is_missing(f: Found) -> bool { f.state is .Missing(_) }
+
+priv fn count_missing(all: [Found]) -> u64 {
+    let n: u64 = 0
+    for f in all { if is_missing(f) { n += 1 } }
+    n
+}
+
+/// Everybody who plays where not everything arrives has to be looked at.
+priv fn gather(mut d: Direct, s: Scene, now: u64) needs { World } {
+    let before = count_missing(d.found)
+    let doubt: Vec<bool> = []
+    let waits: Vec<bool> = []
+    for p in d.places {
+        doubt.push(doubtful(p, now))
+        waits.push(doubtful(p, now) && now < d.alert && (p.fast || p.stuck is .Some(_)))
+    }
+    let ids: Vec<Option<str>> = []
+    for p in d.places { ids.push(p.id.clone()) }
+    d.found.retain({ f => doubt[f.channel] && s.sessions.view_of().any({ x => x.pid == f.pid && is_it(ids[f.channel], x.device) }) })
+    if count_missing(d.found) < before {
+        // if the device is still fast, it is because of somebody else
+        for i in 0..d.found.len() { d.found[i].next = now }
+    }
+    // Those that aren't playing have nothing to tell, unless they are about to start and may be missed.
+    // The ones that are playing first, because a program is only listened to in one place.
+    let list: Vec<(u32, u64)> = []
+    for turn in 0u64..2 {
+        for x in s.sessions {
+            if x.active != (turn == 0) { continue }
+            if on_channel(d, x.device) is .Some(c) && doubt[c] && (x.active || waits[c]) { list.push((x.pid, c)) }
+        }
+    }
+    d.found.retain({ f => is_missing(f) || list.view_of().any({ x => x.0 == f.pid }) })
+    for (pid, channel) in list {
+        // what it plays past us would be heard twice
+        let past = s.sessions.view_of().any({ o => o.pid == pid && o.active && on_channel(d, o.device) is .None })
+        if pid == 0 || past || d.found.view_of().any({ f => f.pid == pid }) { continue }
+        if d.above_us.is_empty() {
+            let us = World.own_pid()
+            d.above_us = World.origins(us)
+            d.above_us.push(us)
+        }
+        if !d.above_us.contains(pid) { d.found.push(Found { pid, channel, since: now, next: now }) }
+    }
+}
+
+/// What to think of a program after asking once more, and how long to wait until the next time.
+priv fn ask(mut d: Direct, s: Scene, now: u64, i: u64, mut measured: [Option<f32>]) -> (State, u64) needs { World } {
+    let pid = d.found[i].pid
+    let age = now - d.found[i].since
+    match d.found[i].state {
+        // it may have changed its mind
+        .Usual => (State.Unsure(0), 0),
+        .Unsure(times) => {
+            // it may also play on others of our devices, and arrive there
+            let (fast, all_missing) = (false, true)
+            for c in 0..CHANNELS {
+                if !s.sessions.view_of().any({ x => x.pid == pid && is_it(d.places[c].id, x.device) }) { continue }
+                fast = fast || d.places[c].fast
+                match World.arrives(c, pid, dsp.db_to_lin(assumed(d.places[c]))) {
+                    .Some(.There(level)) => {
+                        let only_here = s.sessions.view_of().all({ x => x.pid != pid || !x.active || is_it(d.places[c].id, x.device) })
+                        if only_here && rests(d.places[c], now) && measured[c] is .None { measured[c] = level }
+                        return (State.Usual, 20000)
+                    }
+                    .Some(.Missing) => {}
+                    .None => { all_missing = false }
+                }
+            }
+            if fast && all_missing {
+                if times > 0 { return (State.Missing(0), 5000) }
+                // a hitch may be to blame, so look twice
+                d.hurry = std.num.max(d.hurry, now + 200)
+                return (State.Unsure(1), 40)
+            }
+            // nobody can be missed there, and this one doesn't tell the volume
+            if !fast && age > 3000 { return (State.Usual, 20000) }
+            // something that stays quiet for long doesn't have to be asked all the time
+            (State.Unsure(times), if now < d.hurry { 0 } else { std.num.min(age / 8, 2000) })
+        }
+        .Missing(n) => {
+            let c = d.found[i].channel
+            match World.arrives(c, pid, dsp.db_to_lin(assumed(d.places[c]))) {
+                .Some(.There(_)) => if n > 0 { (State.Unsure(0), 0) } else { (State.Missing(n + 1), 1000) },
+                .Some(.Missing) => (State.Missing(0), 5000),
+                .None => (State.Missing(n), 5000),
+            }
+        }
+    }
+}
+
+priv fn same_kind(a: State, b: State) -> bool {
+    match a {
+        .Unsure(_) => b is .Unsure(_),
+        .Usual => b is .Usual,
+        .Missing(_) => b is .Missing(_),
+    }
+}
+
+priv fn compare(mut d: Direct, s: Scene, now: u64) needs { World } {
+    for c in 0..CHANNELS {
+        if d.places[c].muted || !unproven(d.places[c], now) || d.places[c].asked { continue }
+        d.places[c].asked = true
+        for i in 0..d.found.len() { if d.found[i].channel == c && !is_missing(d.found[i]) { d.found[i].next = now } }
+    }
+    let measured: Vec<Option<f32>> = [.None, .None, .None, .None]
+    for i in 0..d.found.len() {
+        if now < d.found[i].next || d.places[d.found[i].channel].muted { continue }
+        let (state, wait) = ask(mut d, s, now, i, mut measured)
+        if !same_kind(state, d.found[i].state) { d.found[i].since = now }
+        d.found[i].state = state
+        d.found[i].next = now + wait
+    }
+    leave_out_starters(mut d)
+    for c in 0..CHANNELS { if measured[c] is .Some(level) { learn(mut d.places[c], dsp.lin_to_db(level)) } }
+}
+
+/// Whoever has started another one brings that one along. So the one it has started is enough.
+priv fn leave_out_starters(mut d: Direct) needs { World } {
+    if count_missing(d.found) < 2 { return }
+    let above: Vec<u32> = []
+    for i in 0..d.found.len() {
+        if !is_missing(d.found[i]) { continue }
+        if d.found[i].above is .None { d.found[i].above = .Some(World.origins(d.found[i].pid)) }
+        if d.found[i].above.clone() is .Some(line) { for p in line { above.push(p) } }
+    }
+    // its own turn comes when the other one is gone
+    for i in 0..d.found.len() { if is_missing(d.found[i]) && above.contains(d.found[i].pid) { d.found[i].state = .Unsure(0) } }
+}
+
+/// Programs of a channel that are to be listened to by themselves, and whether they are heard that way.
+pub fn Direct.programs(d: Direct, channel: u64) -> Vec<(u32, bool)> {
+    let v: Vec<(u32, bool)> = []
+    for f in d.found { if f.channel == channel && !(f.state is .Usual) && v.len() < MANY { v.push((f.pid, is_missing(f))) } }
+    v
+}
+
+/// The volume in dB at which sound arrives from the device of a channel, if it doesn't follow its slider.
+pub fn Direct.stuck(d: Direct, channel: u64) -> Option<f32> { if d.places[channel].stuck is .Some(x) { .Some(x.db) } else { .None } }
+
+/// How much quieter than it was played sound arrives from the device of a channel while its slider is
+/// at `slider`, dB. As long as nobody knows, not at all, because too quiet for a moment is better than
+/// too loud.
+pub fn Direct.volume(d: Direct, channel: u64, slider: f32) -> f32 {
+    let stuck = d.places[channel].stuck
+    if stuck is .Some(x) && x.measured { return x.db }
+    if d.places[channel].maybe is .Some(_) { return 0.0 }
+    if stuck is .Some(x) { x.db.max(TRUSTED) } else { slider }
+}
+
+/// Somebody we listen to has started to make sound.
+pub fn Direct.hear(mut d: Direct, now: u64) { d.hurry = now + 500 }
+
+/// It would be good to look again very soon.
+pub fn Direct.hurries(d: Direct, now: u64) -> bool { now < d.hurry && d.found.view_of().any({ f => f.state is .Unsure(_) }) }

@@ -1,0 +1,243 @@
+namespace dsp
+
+/// Best-fitting tone removed; what's left is noise and distortion. Returns dB below the tone.
+priv fn purity(x: [f32], w: f64) -> f64 {
+    let cc: f64 = 0.0
+    let ss: f64 = 0.0
+    let cs: f64 = 0.0
+    let xc: f64 = 0.0
+    let xs: f64 = 0.0
+    for i in 0..x.len() {
+        let (s, c) = (w * i.to_f64()).sin_cos()
+        let v = x[i].to_f64()
+        cc += c * c
+        ss += s * s
+        cs += c * s
+        xc += v * c
+        xs += v * s
+    }
+    let det = cc * ss - cs * cs
+    let a = (xc * ss - xs * cs) / det
+    let b = (xs * cc - xc * cs) / det
+    let sig: f64 = 0.0
+    let err: f64 = 0.0
+    for i in 0..x.len() {
+        let (s, c) = (w * i.to_f64()).sin_cos()
+        let fit = a * c + b * s
+        sig += fit * fit
+        err += sq(x[i].to_f64() - fit)
+    }
+    10.0 * (sig / err).log10()
+}
+
+test "converting rates keeps tones clean" {
+    for (src, dst) in [(48000.0f64, 48000.0f64), (44100.0, 48000.0), (96000.0, 48000.0), (48000.0, 44100.0)] {
+        for hz in [100.0f64, 1000.0, 15000.0, 19000.0] {
+            let ring = Ring.new(src, 1)
+            let r = Reader.new(ring, dst, 0.002)
+            let sound: Vec<f32> = []
+            for i in 0..(src * 0.5).to_u64() { sound.push(tone(i, hz, src).to_f32() * 0.5) }
+            let _ = ring.push(sound, 1)
+            // read straight from the filter, without the clock steering, a hair off speed
+            r.step = r.ratio * 1.000037
+            r.state = .Playing
+            let out: Vec<f32> = []
+            let b = Block.new(1)
+            while out.len() < (dst * 0.3).to_u64() {
+                let need = span(r, CHUNK) - r.have
+                fetch(mut r, ring, need, need)
+                let _ = r.read(mut b, CHUNK)
+                for i in 0..CHUNK { out.push(b.data[0][i]) }
+            }
+            let steady = out.view_of()[600..]
+            assert(purity(steady, hz / src * r.step * TAU) > 95.0)
+            assert((rms_db(steady) - rms_db(sound)).abs() < 0.17)
+        }
+    }
+}
+
+priv struct Sim {
+    drops: u32
+    /// The sharpest corner in the sound, compared with the sharpest one of the tone itself.
+    corner: f64
+    /// The last second of the sound.
+    end: Vec<f32>
+    delay: f64
+    delay_max: f64
+}
+
+/// Two devices with clocks `ppm` apart, uneven packets and a player that wakes up at uneven times. The
+/// player starts at another moment, and every packet can be late by something of its own.
+priv fn simulate(ppm: f64, jitter_ms: f64, packet: u64, period: u64, src: f64, seconds: f64, safety: f64, start: f64, late_ms: u64 -> f64) -> Sim {
+    let ring = Ring.new(src, 1)
+    let dst: f64 = 48000.0
+    let r = Reader.new(ring, dst, safety)
+    let rng = Rng.new(0x9E3779B9)
+    let hz: f64 = 1000.0
+    let real_src = src * (1.0 + ppm * 1e-6)
+    let in_n: u64 = 0
+    let next_in: f64 = 1.0
+    let next_out = 1.0 + start
+    let out: Vec<f32> = Vec.with_capacity((seconds * dst).to_u64() + 9600)
+    let b = Block.new(1)
+    let delay: f64 = 0.0
+    let count: f64 = 0.0
+    let delay_max: f64 = 0.0
+    let push_t = next_in
+    let pull_t = next_out
+    let p: Vec<f32> = Vec.filled(packet, 0.0)
+    while next_out < seconds + 1.0 {
+        if push_t <= pull_t {
+            for i in 0..packet { p[i] = (((in_n + i).to_f64() * hz / src) % 1.0 * TAU).sin().to_f32() * 0.25 }
+            let _ = ring.push(p, (push_t * 1e9).to_u64())
+            in_n += packet
+            next_in += packet.to_f64() / real_src
+            push_t = next_in + ((rng.next().to_f64() * 0.5 + 0.5) * jitter_ms + late_ms(in_n / packet)) * 1e-3
+        } else {
+            r.begin(ring, period, (pull_t * 1e9).to_u64())
+            let left = period
+            while left > 0 {
+                let n = std.num.min(left, CHUNK)
+                let _ = r.read(mut b, n)
+                for i in 0..n { out.push(b.data[0][i]) }
+                left -= n
+            }
+            r.end()
+            next_out += period.to_f64() / dst
+            pull_t = next_out + (rng.next().to_f64() * 0.5 + 0.5) * jitter_ms * 1e-3
+            if next_out > 1.0 + seconds / 2.0 {
+                delay += r.delay()
+                count += 1.0
+                delay_max = delay_max.max(r.delay())
+            }
+        }
+    }
+    // the tone starts with a corner of its own
+    let from: u64 = 0
+    while out[from] <= 0.24 { from += 1 }
+    let corner: f64 = 0.0
+    for i in from + 202..out.len() { corner = corner.max((out[i - 2].to_f64() - 2.0 * out[i - 1].to_f64() + out[i].to_f64()).abs()) }
+    Sim { drops: r.drops, corner: corner / (0.25 * sq(hz / dst * TAU)), end: out.slice(out.len() - 48000, out.len()), delay: delay / count, delay_max }
+}
+
+/// The worst purity in pieces of a tenth of a second, because the speed keeps being nudged.
+priv fn worst_purity(end: [f32], ppm: f64) -> f64 {
+    let worst: f64 = 1e9
+    for n in 0u64..10 {
+        let best: f64 = -1e9
+        for k in 0u64..81 {
+            let w = 1000.0 / 48000.0 * (1.0 + ppm * 1e-6 + (k.to_f64() - 40.0) * 1e-5) * TAU
+            best = best.max(purity(end[n * 4800..(n + 1) * 4800], w))
+        }
+        worst = worst.min(best)
+    }
+    worst
+}
+
+priv fn check_clocks(ppm: f64, jitter: f64, packet: u64, period: u64, src: f64) {
+    let s = simulate(ppm, jitter, packet, period, src, 240.0, 0.002, 0.0034) { _ => 0.0 }
+    assert(s.drops == 0)
+    assert(s.corner < 1.02)
+    assert(worst_purity(s.end, ppm) > 60.0)
+    assert(s.delay_max < period.to_f64() / 48000.0 + packet.to_f64() / src + 0.009)
+}
+
+test "clocks that agree never drop sound" { check_clocks(0.0, 0.3, 480, 480, 48000.0) }
+test "a faster clock never drops sound" { check_clocks(150.0, 0.3, 480, 480, 48000.0) }
+test "a slower clock never drops sound" { check_clocks(-150.0, 0.3, 480, 480, 48000.0) }
+test "clocks far apart never drop sound" { check_clocks(300.0, 1.0, 480, 480, 48000.0) }
+test "44.1 kHz on a far slower clock never drops sound" { check_clocks(-300.0, 1.0, 441, 480, 44100.0) }
+test "96 kHz on a quick device never drops sound" { check_clocks(80.0, 0.2, 960, 128, 96000.0) }
+test "a quick device never drops sound" { check_clocks(-80.0, 0.5, 480, 144, 48000.0) }
+
+/// Every fourth or fifth packet comes half a step late, like on the devices of SteelSeries Sonar.
+priv fn check_limping(ppm: f64, period: u64, from: u64) {
+    for start in from..from + 5 {
+        let s = simulate(ppm, 0.4, 480, period, 48000.0, 90.0, 0.001, start.to_f64() * 1e-3 + 0.0004) { i =>
+            if i % 9 == 3 || i % 9 == 8 { 4.8 } else { 0.0 }
+        }
+        assert(s.drops == 0)
+        assert(s.corner < 1.02)
+        assert(s.delay_max < (period + 480).to_f64() / 48000.0 + 0.0048 + 0.006)
+    }
+}
+
+test "devices that limp never drop sound" { check_limping(35.0, 480, 0) }
+test "devices that limp and start later never drop sound" { check_limping(35.0, 480, 5) }
+test "slow devices that limp never drop sound" { check_limping(-60.0, 480, 0) }
+test "slow devices that limp and start later never drop sound" { check_limping(-60.0, 480, 5) }
+test "quick devices that limp never drop sound" { check_limping(120.0, 144, 0) }
+test "quick devices that limp and start later never drop sound" { check_limping(120.0, 144, 5) }
+
+test "rare hitches get rarer" {
+    // every minute and a half something keeps a packet from coming for another 9 ms
+    let s = simulate(40.0, 0.4, 480, 480, 48000.0, 1800.0, 0.001, 0.003) { i => if i % 9000 == 8000 { 9.0 } else { 0.0 } }
+    assert(s.drops <= 8)
+}
+
+test "a busy minute is forgotten after a while" {
+    let s = simulate(40.0, 0.4, 480, 480, 48000.0, 2400.0, 0.001, 0.003) { i =>
+        if i >= 3000 && i < 9000 && i % 400 == 0 { 14.0 } else { 0.0 }
+    }
+    assert(s.drops <= 7 && s.delay < 0.0265)
+}
+
+test "short sounds come through whole" {
+    // a 5 ms blip that ends before the buffer is full must still be played, all of it
+    let ring = Ring.new(48000.0, 1)
+    let r = Reader.new(ring, 48000.0, 0.002)
+    let b = Block.new(1)
+    let blip: Vec<f32> = Vec.filled(240, 0.5)
+    let energy: f64 = 0.0
+    for i in 0u64..40 {
+        let now = 1000000000 + i * 5000000
+        if i == 4 { let _ = ring.push(blip, now) }
+        r.begin(ring, 240, now)
+        let _ = r.read(mut b, 240)
+        r.end()
+        for k in 0u64..240 { energy += b.data[0][k].to_f64() }
+    }
+    assert((energy / 120.0 - 1.0).abs() < 0.25)
+    assert(r.drops == 0)
+    assert(r.is_idle())
+}
+
+test "wakes up without losing the start" {
+    let ring = Ring.new(48000.0, 1)
+    let r = Reader.new(ring, 48000.0, 0.002)
+    let now: u64 = 1000000000
+    // 20 s of an app playing pure silence while the output is stopped
+    let p: Vec<f32> = Vec.filled(480, 0.0)
+    for _ in 0u64..2000 {
+        assert(!ring.push(p, now))
+        now += 10000000
+    }
+    for i in 100u64..480 { p[i] = 0.3 }
+    assert(ring.push(p, now))
+    r.resume(ring)
+    let b = Block.new(1)
+    let out: Vec<f32> = []
+    let full: Vec<f32> = Vec.filled(480, 0.3)
+    for i in 0u64..20 {
+        now += 5000000
+        if i % 2 == 1 { let _ = ring.push(full, now) }
+        r.begin(ring, 240, now)
+        let _ = r.read(mut b, 240)
+        r.end()
+        for k in 0u64..240 { out.push(b.data[0][k]) }
+    }
+    let first: u64 = 0
+    while out[first] <= 0.15 { first += 1 }
+    assert(first < 48 * 45)
+    for i in first + 200..out.len() { assert((out[i] - 0.3).abs() < 0.01) }
+    assert(r.drops == 0)
+}
+
+test "surround folds down to stereo" {
+    let m = mix_matrix(8, 2)
+    assert(m[0][0] == 1.0 && m[1][0] == 0.0)
+    assert(m[0][2] == m[1][2] && m[0][2] > 0.7)
+    assert(m[0][4] > 0.7 && m[0][5] == 0.0 && m[1][7] > 0.7)
+    let same = mix_matrix(2, 2)
+    assert(same[0][0] == 1.0 && same[0][1] == 0.0 && same[1][1] == 1.0)
+}

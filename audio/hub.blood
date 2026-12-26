@@ -1,0 +1,345 @@
+/// Everything the threads share: what the window sets, what the meters show, and the buffers sound goes
+/// through. It is made once and lives as long as the program.
+namespace audio
+
+/// The channels of the mixer.
+pub const CHANNELS: u64 = 4
+/// Buffers for sound on its way from one thread to another.
+const RINGS: u64 = 28
+/// Real outputs we remember the profile and the meters of.
+const OUTLETS: u64 = 16
+/// Threads that can run at the same time.
+const POSTS: u64 = 40
+/// How many programs that are listened to by themselves a channel can play at a time.
+const SEATS: u64 = 4
+
+/// A channel as the rest of the program sees it.
+pub struct Chan {
+    params: Board
+    pub left: Level
+    pub right: Level
+    /// Limiter and smart volume at work, dB.
+    pub limited: Level
+    pub smart: Level
+    /// What the EQ's boosts asked for beyond the room there is, dB.
+    pub held: Level
+    /// Time from an app playing a sound to it reaching the device, ms.
+    pub delay: Level
+    pub drops: Count
+    /// Makes up for a silent device that Windows turns down before the sound gets to us, dB.
+    pub lift: Level
+    /// When an app last made a sound here.
+    pub heard: std.sync.Atomic<u64>
+    /// Someone is looking at the spectrum.
+    pub watched: Flag
+    pub taps: dsp.Taps
+    pub rate: Count
+    width: Level
+    room: Level
+    distance: Level
+    /// The settings ask for a headphone room.
+    wants_room: Flag
+    /// What the running strip needs a room for: run number, channels, rate. Zero while nothing runs.
+    room_for: std.sync.Atomic<u64>
+    runs: std.sync.Atomic<u64>
+    testing: Flag
+    /// The thread that has to wake up when sound arrives, plus 1.
+    player: Count
+    seats: Vec<Seat>
+}
+
+/// A place for a program that is listened to by itself. They come and go while the channel plays on.
+priv struct Seat {
+    taken: Flag
+    /// Whoever sits here may stay. Otherwise they are faded out and handed back.
+    stay: Flag
+}
+
+/// A real output as the rest of the program sees it: its profile, and meters for everything on it.
+pub struct Outlet {
+    params: Board
+    pub left: Level
+    pub right: Level
+    pub limited: Level
+    pub held: Level
+    pub watched: Flag
+    pub taps: dsp.Taps
+    pub rate: Count
+    /// Times the output came too late.
+    pub late: Count
+    /// Stopped because there is nothing to play.
+    pub asleep: Flag
+}
+
+/// The microphone as the rest of the program sees it.
+pub struct Mic {
+    params: Board
+    pub input: Level
+    pub output: Level
+    pub gate_input: Level
+    pub gate_threshold: Level
+    pub gate_open: Flag
+    pub voice: Level
+    pub compressed: Level
+    pub limited: Level
+    pub held: Level
+    /// Dropouts on the way into the cable, and packets that Windows says came after a hole.
+    pub drops: Count
+    pub holes: Count
+    pub watched: Flag
+    pub taps: dsp.Taps
+    trial: Count
+    /// How far the test recording or playback has come, 0 to 1.
+    pub test_at: Level
+    has_tape: Flag
+}
+
+/// A thread's place, with everything needed to talk to it.
+priv struct Post {
+    stop: Flag
+    nudge: u64
+    /// Raised when the thread is running, or has given up.
+    answered: u64
+    ready: Flag
+    /// What it found out by then: sample rate, channels, and which speakers they are.
+    rate: Count
+    chans: Count
+    mask: Count
+    /// For somebody who listens to a program: it is heard that way.
+    heard: Flag
+}
+
+/// Things that are made on one thread and used on another.
+priv enum Parcel {
+    /// For the run with this number.
+    Room(u64, dsp.Brir)
+    Conv(u64, dsp.Convolver)
+    Sound(Vec<f32>)
+    /// The seat, the buffer and what reads it.
+    Guest(u64, u64, dsp.Reader)
+}
+
+pub struct Hub {
+    rings: Vec<dsp.Ring>
+    /// How many threads use a buffer, and for the engine whether it still does.
+    users: Vec<Count>
+    pub chans: Vec<Chan>
+    pub outlets: Vec<Outlet>
+    pub mic: Mic
+    posts: Vec<Post>
+    /// Channels that need a new headphone room, one bit each, and the call that there are some.
+    rooms: std.sync.Atomic<u32>
+    rooms_call: u64
+    pub news: News
+    /// One for each channel, and one for what is no longer needed.
+    mail: Vec<std.sync.Channel<Parcel>>
+    back: std.sync.Channel<Parcel>
+}
+
+priv fn new_outlet() -> Outlet {
+    Outlet {
+        params: Board.new(EQ_WORDS)
+        left: Level.new(0.0)
+        right: Level.new(0.0)
+        limited: Level.new(0.0)
+        held: Level.new(0.0)
+        watched: Flag.new(false)
+        taps: dsp.Taps.new(48000.0)
+        rate: Count.new()
+        late: Count.new()
+        asleep: Flag.new(false)
+    }
+}
+
+priv fn new_chan() -> Chan {
+    let seats: Vec<Seat> = []
+    for _ in 0..SEATS { seats.push(Seat { taken: Flag.new(false), stay: Flag.new(false) }) }
+    let c = Chan {
+        params: Board.new(STRIP_WORDS)
+        left: Level.new(0.0)
+        right: Level.new(0.0)
+        limited: Level.new(0.0)
+        smart: Level.new(0.0)
+        held: Level.new(0.0)
+        delay: Level.new(0.0)
+        drops: Count.new()
+        lift: Level.new(0.0)
+        heard: std.sync.Atomic.new(0)
+        watched: Flag.new(false)
+        taps: dsp.Taps.new(48000.0)
+        rate: Count.new()
+        width: Level.new(30.0)
+        room: Level.new(0.4)
+        distance: Level.new(0.4)
+        wants_room: Flag.new(false)
+        room_for: std.sync.Atomic.new(0)
+        runs: std.sync.Atomic.new(0)
+        testing: Flag.new(false)
+        player: Count.new()
+        seats: move seats
+    }
+    c.rate.set(48000)
+    put_strip(c.params, dsp.StripParams {})
+    c
+}
+
+priv fn new_mic() -> Mic {
+    let m = Mic {
+        params: Board.new(MIC_WORDS)
+        input: Level.new(0.0)
+        output: Level.new(0.0)
+        gate_input: Level.new(0.0)
+        gate_threshold: Level.new(-60.0)
+        gate_open: Flag.new(true)
+        voice: Level.new(-15.0)
+        compressed: Level.new(0.0)
+        limited: Level.new(0.0)
+        held: Level.new(0.0)
+        drops: Count.new()
+        holes: Count.new()
+        watched: Flag.new(false)
+        taps: dsp.Taps.new(dsp.MIC_RATE)
+        trial: Count.new()
+        test_at: Level.new(0.0)
+        has_tape: Flag.new(false)
+    }
+    put_mic(m.params, dsp.MicParams {})
+    m
+}
+
+pub fn Hub.new() -> Hub needs { win.Win } fails { win.Fault } {
+    let news = News.new()?
+    let rings: Vec<dsp.Ring> = []
+    let users: Vec<Count> = []
+    for _ in 0..RINGS {
+        rings.push(dsp.Ring.largest())
+        users.push(Count.new())
+    }
+    let posts: Vec<Post> = []
+    for _ in 0..POSTS {
+        posts.push(Post { stop: Flag.new(false), nudge: win.event()?, answered: win.event()?, ready: Flag.new(false), rate: Count.new(), chans: Count.new(), mask: Count.new(), heard: Flag.new(false) })
+    }
+    let outlets: Vec<Outlet> = []
+    for _ in 0..OUTLETS {
+        let o = new_outlet()
+        o.rate.set(48000)
+        put_eq(o.params, dsp.EqParams {})
+        outlets.push(move o)
+    }
+    let rooms_call = win.event()?
+    let chans: Vec<Chan> = []
+    let mail: Vec<std.sync.Channel<Parcel>> = Vec.new_linear()
+    for _ in 0..CHANNELS {
+        chans.push(new_chan())
+        mail.push_linear(std.sync.Channel.new(16))
+    }
+    Hub { rings: move rings, users: move users, chans: move chans, outlets: move outlets, mic: new_mic(), posts: move posts, rooms: std.sync.Atomic.new(0), rooms_call, news, mail: move mail, back: std.sync.Channel.new(64) }
+}
+
+/// The end of it, once no thread uses it any more.
+pub fn Hub.close(move h: Hub) {
+    let Hub { rings: _, users: _, chans: _, outlets: _, mic: _, posts: _, rooms: _, rooms_call: _, news: _, mail, back } = h
+    mail.drain_with { move m => m.close_drain { move p => { let _ = p } } }
+    back.close_drain { move p => { let _ = p } }
+}
+
+/// Frees what the audio threads have handed back.
+pub fn Hub.sweep(h: Hub) {
+    while h.back.try_recv() is .Ok(p) { let _ = p }
+}
+
+fn Hub.send(h: Hub, chan: u64, move p: Parcel) {
+    // a full box means that nobody has looked for a long time
+    let _ = h.mail[chan].try_send(move p)
+}
+
+fn Hub.give_back(h: Hub, move p: Parcel) { let _ = h.back.try_send(move p) }
+
+// ---- buffers ----
+
+/// A buffer nobody uses, prepared for this kind of sound. The one who asked counts as its first user.
+fn Hub.take_ring(h: Hub, rate: f64, chans: u64) -> Option<u64> {
+    for i in 0..RINGS {
+        if h.users[i].claim() {
+            h.rings[i].reset(rate, chans)
+            return .Some(i)
+        }
+    }
+    .None
+}
+fn Hub.share_ring(h: Hub, i: u64) { h.users[i].add(1) }
+fn Hub.drop_ring(h: Hub, i: u64) { h.users[i].less() }
+
+// ---- channels ----
+
+/// New settings, heard within a few milliseconds.
+pub fn Hub.set_chan(h: Hub, i: u64, p: dsp.StripParams) needs { win.Win } {
+    if h.chans[i].take_params(p) { h.request_room(i) }
+}
+
+/// True if this needs a headphone room and didn't before.
+fn Chan.take_params(c: Chan, p: dsp.StripParams) -> bool {
+    put_strip(c.params, p)
+    let wants = p.spatial_on && p.headphones
+    let before = c.wants_room.get()
+    c.wants_room.set(wants)
+    wants && !before
+}
+
+pub fn Hub.set_room(h: Hub, i: u64, to: dsp.RoomShape) needs { win.Win } {
+    if h.chans[i].take_shape(to) { h.request_room(i) }
+}
+
+fn Chan.shape(c: Chan) -> dsp.RoomShape { dsp.RoomShape { width: c.width.get(), room: c.room.get(), distance: c.distance.get() } }
+
+/// True if that is another room than before.
+fn Chan.take_shape(c: Chan, to: dsp.RoomShape) -> bool {
+    if c.shape() == to { return false }
+    c.width.set(to.width)
+    c.room.set(to.room)
+    c.distance.set(to.distance)
+    true
+}
+
+fn Hub.request_room(h: Hub, i: u64) needs { win.Win } {
+    let _ = h.rooms.fetch_or(1u32 << i.to_u32(), .AcqRel)
+    let _ = win.Win.event_set(h.rooms_call)
+}
+
+pub fn Hub.is_testing(h: Hub, i: u64) -> bool { h.chans[i].testing.get() }
+
+/// Wakes the output of a channel.
+fn Hub.wake(h: Hub, i: u64) needs { win.Win } {
+    let p = h.chans[i].player.get()
+    if p > 0 { let _ = win.Win.event_set(h.posts[p.to_u64() - 1].nudge) }
+}
+
+pub fn Hub.set_outlet(h: Hub, i: u64, p: dsp.EqParams) { put_eq(h.outlets[i].params, p) }
+
+// ---- the microphone ----
+
+/// Longest test recording in seconds.
+pub const TAPE: u64 = 8
+
+@derive(Copy, std.Eq)
+pub enum MicTest {
+    Off
+    Record
+    /// Plays the recording over and over through the current settings, to your ears only.
+    Play
+}
+
+pub fn Hub.set_mic(h: Hub, p: dsp.MicParams) { put_mic(h.mic.params, p) }
+
+pub fn Hub.mic_test(h: Hub) -> MicTest {
+    match h.mic.trial.get() {
+        1 => .Record
+        2 => .Play
+        _ => .Off
+    }
+}
+pub fn Hub.set_mic_test(h: Hub, t: MicTest) {
+    h.mic.trial.set(match t { .Off => 0, .Record => 1, .Play => 2 })
+}
+/// There is a recording to play.
+pub fn Hub.has_tape(h: Hub) -> bool { h.mic.has_tape.get() }

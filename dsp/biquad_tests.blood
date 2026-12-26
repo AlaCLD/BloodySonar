@@ -1,0 +1,102 @@
+namespace dsp
+
+/// What an analog circuit with this setting would do.
+priv fn analog_db(b: Band, f: f64) -> f64 {
+    let a = std.f64.pow(10.0, b.gain.to_f64() / 40.0)
+    let q = b.q.to_f64()
+    let r = a.sqrt() / q
+    let (n, d) = match b.kind {
+        .Peak => (poly(1.0, a / q, 1.0), poly(1.0, 1.0 / (a * q), 1.0))
+        .LowShelf => (poly(a, a * r, a * a), poly(a, r, 1.0))
+        .HighShelf => (poly(a * a, a * r, a), poly(1.0, r, a))
+        .HighCut => (poly(0.0, 0.0, 1.0), poly(1.0, 1.0 / q, 1.0))
+        .LowCut => (poly(1.0, 0.0, 0.0), poly(1.0, 1.0 / q, 1.0))
+        .Notch => (poly(1.0, 0.0, 1.0), poly(1.0, 1.0 / q, 1.0))
+    }
+    let s = f / b.freq.to_f64()
+    10.0 * (n.mag2(s) / d.mag2(s)).max(1e-30).log10()
+}
+
+priv fn worst_error(b: Band, rate: f64) -> f64 {
+    let freqs: Vec<f32> = []
+    for i in 0..300 { freqs.push((20.0 * std.f64.pow(1000.0, i.to_f64() / 299.0)).to_f32()) }
+    let got: Vec<f32> = Vec.filled(300, 0.0)
+    response_db([b], rate, freqs, mut got)
+    let worst: f64 = 0.0
+    for i in 0..300 {
+        let want = analog_db(b, freqs[i].to_f64())
+        if want > -40.0 { worst = worst.max((got[i].to_f64() - want).abs()) }
+    }
+    worst
+}
+
+test "follows the analog curve everywhere" {
+    for rate in [44100.0f64, 48000.0, 96000.0, 192000.0] {
+        for freq in [20.0f32, 60.0, 1000.0, 5000.0, 12000.0, 16000.0, 20000.0] {
+            // 20 kHz sits right below what 44.1 and 48 kHz sound can hold at all, so the last bit of
+            // the curve has to bend there
+            let squeezed = freq > 16000.0 && rate < 50000.0
+            for kind in [Kind.Peak, Kind.LowShelf, Kind.HighShelf] {
+                for gain in [-24.0f32, -6.0, 3.0, 12.0, 24.0] {
+                    for q in [0.5f32, 0.7071, 1.4] {
+                        let e = worst_error(Band.new(kind, freq, gain, q), rate)
+                        let allowed = if squeezed { 2.8 } else if gain.abs() > 12.0 { 1.35 } else { 1.0 }
+                        assert(e < allowed)
+                    }
+                }
+            }
+            for kind in [Kind.LowCut, Kind.HighCut] {
+                assert(worst_error(Band.new(kind, freq, 0.0, 0.7071), rate) < (if squeezed { 2.8 } else { 1.7 }))
+            }
+        }
+    }
+}
+
+test "every filter is stable" {
+    let s: [Biquad; 4] = [Biquad {}; 4]
+    for rate in [16000.0f64, 44100.0, 48000.0, 192000.0] {
+        for kind in KINDS {
+            for freq in [20.0f32, 200.0, 7000.0, 15000.0, 20000.0] {
+                for gain in [-24.0f32, -0.1, 0.0, 0.1, 24.0] {
+                    for q in [MIN_Q, 0.7, 4.0, MAX_Q] {
+                        for slope in [12u8, 24, 48] {
+                            let n = design(Band { on: true, kind, freq, gain, q, slope }, rate, mut s)
+                            for i in 0..n {
+                                let b = s[i]
+                                assert(b.a2.abs() < 1.0 && b.a1.abs() < 1.0 + b.a2)
+                                assert(b.b0.is_finite() && b.b1.is_finite() && b.b2.is_finite())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "boost and cut cancel out" {
+    let freqs: Vec<f32> = []
+    for i in 1..200 { freqs.push(i.to_f32() * 100.0) }
+    let db: Vec<f32> = Vec.filled(freqs.len(), 0.0)
+    for kind in [Kind.Peak, Kind.LowShelf, Kind.HighShelf] {
+        let up = Band.new(kind, 3000.0, 9.0, 1.1)
+        response_db([up, Band { gain: -9.0, ..up }], 48000.0, freqs, mut db)
+        for d in db { assert(d.abs() < 1e-3) }
+    }
+}
+
+test "steep cuts are steep" {
+    let db: [f32; 3] = [0.0; 3]
+    for (slope, want) in [(12u8, 24.0f32), (24, 48.0), (48, 96.0)] {
+        response_db([Band { slope, ..Band.new(.LowCut, 400.0, 0.0, BUTTERWORTH) }], 48000.0, [100.0, 400.0, 4000.0], mut db)
+        assert((db[0] + want).abs() < 0.6)
+        assert((db[1] + 3.01).abs() < 0.05)
+        assert(db[2].abs() < 0.05)
+    }
+}
+
+test "finds the top of the curve" {
+    let b = [Band.new(.Peak, 60.0, 6.0, 5.0), Band.new(.Peak, 3000.0, 4.0, 1.0)]
+    assert((peak_gain_db(b, 48000.0) - 6.0).abs() < 0.1)
+    assert(peak_gain_db([Band.new(.Peak, 60.0, -6.0, 1.0)], 48000.0) == 0.0)
+}

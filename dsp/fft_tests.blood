@@ -1,0 +1,39 @@
+namespace dsp
+
+priv fn noise(n: u64) -> Vec<f32> {
+    let r = Rng.new(0x12345678)
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(r.next() * 0.5) }
+    v
+}
+
+test "matches the textbook formula" {
+    for n in [2u64, 6, 10, 16, 30, 60, 128, 480, 960] {
+        let x = noise(n)
+        let out: Vec<C32> = Vec.filled(n / 2 + 1, C32 {})
+        let f = RealFft.new(n)
+        f.forward(x, mut out)
+        for k in 0..out.len() {
+            let re: f64 = 0.0
+            let im: f64 = 0.0
+            for i in 0..n {
+                let a = -2.0 * PI * ((k * i) % n).to_f64() / n.to_f64()
+                re += x[i].to_f64() * a.cos()
+                im += x[i].to_f64() * a.sin()
+            }
+            assert((out[k].re.to_f64() - re).abs() < 1e-4 && (out[k].im.to_f64() - im).abs() < 1e-4)
+        }
+    }
+}
+
+test "inverse undoes forward" {
+    for n in [8u64, 512, 960, 8192] {
+        let x = noise(n)
+        let f = RealFft.new(n)
+        let bins: Vec<C32> = Vec.filled(f.bins(), C32 {})
+        let y: Vec<f32> = Vec.filled(n, 0.0)
+        f.forward(x, mut bins)
+        f.inverse(bins, mut y)
+        for i in 0..n { assert((x[i] - y[i]).abs() < 2e-6) }
+    }
+}

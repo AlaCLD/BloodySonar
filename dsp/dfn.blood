@@ -1,0 +1,616 @@
+/// DeepFilterNet3: takes everything out of a recording that isn't a voice.
+///
+/// The network and its weights are by Hendrik Schröter and the DeepFilterNet authors
+/// (https://github.com/Rikorose/DeepFilterNet, MIT or Apache-2.0). This is a native version of it that
+/// needs no neural network runtime. A test compares the result with the original.
+///
+/// How it works: sound is cut into 20 ms pieces, 10 ms apart, and turned into frequencies. An encoder
+/// looks at the loudness of 32 bands and at the lowest 96 frequencies. One decoder then answers with a
+/// volume for every band. The other makes a tiny filter for each of the low frequencies, which can
+/// rebuild the tones of a voice from the 50 ms around them.
+namespace dsp
+
+/// Samples per step, 10 ms. The network only knows 48 kHz.
+pub const HOP: u64 = 480
+/// How much later the sound comes out: 30 ms.
+pub const DFN_DELAY: u64 = 1440
+
+const SIZE: u64 = 960
+const BINS: u64 = 481
+const BANDS: u64 = 32
+/// Frequencies that get their own filter.
+const LOW: u64 = 96
+/// Frames that filter reaches over.
+const ORDER: u64 = 5
+/// Frames the network may look ahead.
+const AHEAD: u64 = 2
+/// How many frequencies each band covers.
+const WIDTHS: [u64; 32] = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 5, 5, 7, 7, 8, 10, 12, 13, 15, 18, 20, 24, 28, 31, 37, 42, 50, 56, 67]
+/// How slowly the network's idea of "normal loudness" adapts.
+const ADAPT: f32 = 0.99
+
+// ---- the small set of steps everything is made of ----
+
+/// All layers are 64 numbers wide, so everything runs over rows of 64.
+const C: u64 = 64
+
+/// Adds `x * w` to the 64 numbers of `y` from `yo` on. `w` has one row of 64 for each of the `n` inputs.
+priv fn mat64(mut y: [f32], yo: u64, x: [f32], xo: u64, n: u64, w: [f32], wo: u64) {
+    let from = y[yo..yo + 64]
+    let a0 = std.simd.f32x8.load_slice(from, 0)
+    let a1 = std.simd.f32x8.load_slice(from, 8)
+    let a2 = std.simd.f32x8.load_slice(from, 16)
+    let a3 = std.simd.f32x8.load_slice(from, 24)
+    let a4 = std.simd.f32x8.load_slice(from, 32)
+    let a5 = std.simd.f32x8.load_slice(from, 40)
+    let a6 = std.simd.f32x8.load_slice(from, 48)
+    let a7 = std.simd.f32x8.load_slice(from, 56)
+    let input = x[xo..xo + n]
+    for k in 0..n {
+        let v = std.simd.f32x8.splat(input[k])
+        let row = w[wo + k * 64..wo + k * 64 + 64]
+        a0 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 0), a0)
+        a1 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 8), a1)
+        a2 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 16), a2)
+        a3 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 24), a3)
+        a4 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 32), a4)
+        a5 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 40), a5)
+        a6 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 48), a6)
+        a7 = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(row, 56), a7)
+    }
+    std.simd.f32x8.store_slice(a0, mut y, yo)
+    std.simd.f32x8.store_slice(a1, mut y, yo + 8)
+    std.simd.f32x8.store_slice(a2, mut y, yo + 16)
+    std.simd.f32x8.store_slice(a3, mut y, yo + 24)
+    std.simd.f32x8.store_slice(a4, mut y, yo + 32)
+    std.simd.f32x8.store_slice(a5, mut y, yo + 40)
+    std.simd.f32x8.store_slice(a6, mut y, yo + 48)
+    std.simd.f32x8.store_slice(a7, mut y, yo + 56)
+}
+
+/// Adds `x * w`, number by number, to the `n` numbers of `y` from `yo` on.
+@inline
+priv fn mul_row(mut y: [f32], yo: u64, x: [f32], xo: u64, n: u64, w: [f32], wo: u64) {
+    let i: u64 = 0
+    while i < n {
+        let s = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, xo + i), std.simd.f32x8.load_slice(w, wo + i), std.simd.f32x8.load_slice(y, yo + i))
+        std.simd.f32x8.store_slice(s, mut y, yo + i)
+        i += 8
+    }
+}
+
+priv fn relu(mut y: [f32], from: u64, n: u64) {
+    for i in from..from + n { y[i] = y[i].max(0.0) }
+}
+
+@inline
+priv fn copy_row(mut y: [f32], yo: u64, x: [f32], xo: u64, n: u64) {
+    for i in 0..n { y[yo + i] = x[xo + i] }
+}
+
+@inline
+@overflow(wrap)
+priv fn quick_exp(v: f32) -> f32 {
+    // adding this rounds to a whole number and leaves that number in the lowest bits
+    let round: f32 = 12582912.0
+    let x = v.max(-87.0).min(87.0)
+    let m = std.f32.fma(x, 1.4426950408889634, round)
+    let power = std.f32.from_bits((m.to_bits() << 23) + (127u32 << 23))
+    let n = m - round
+    let r = std.f32.fma(n, 2.1219444e-4, std.f32.fma(n, -0.6933594, x))
+    let p = std.f32.fma(1.9875691e-4, r, 1.3981999e-3)
+    p = std.f32.fma(p, r, 8.333452e-3)
+    p = std.f32.fma(p, r, 4.1665796e-2)
+    p = std.f32.fma(p, r, 0.16666665)
+    p = std.f32.fma(p, r, 0.5)
+    p = std.f32.fma(p, r, 1.0)
+    p = std.f32.fma(p, r, 1.0)
+    p * power
+}
+
+@inline
+priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + quick_exp(-x)) }
+
+@inline
+priv fn quick_tanh(x: f32) -> f32 { 1.0 - 2.0 / (1.0 + quick_exp(2.0 * x)) }
+
+/// Dense layer split into groups that don't see each other.
+@derive(Copy)
+priv struct Grouped { at: u64, groups: u64, input: u64, output: u64 }
+
+priv fn run_grouped(w: [f32], l: Grouped, x: [f32], mut y: [f32]) {
+    for g in 0..l.groups {
+        let yo = g * l.output
+        for i in 0..l.output { y[yo + i] = 0.0 }
+        for k in 0..l.input {
+            let v = x[g * l.input + k]
+            let row = l.at + (g * l.input + k) * l.output
+            for i in 0..l.output { y[yo + i] += v * w[row + i] }
+        }
+    }
+}
+
+/// Convolution over three neighbouring frequencies, then a mix of all channels.
+@derive(Copy)
+priv struct Conv { side: u64, mix: u64, bias: u64 }
+
+/// One output row: the mix of all channels of `t`.
+@inline
+priv fn mix_row(w: [f32], l: Conv, t: [f32], mut y: [f32], yo: u64) {
+    copy_row(mut y, yo, w, l.bias, C)
+    mat64(mut y, yo, t, 0, C, w, l.mix)
+    relu(mut y, yo, C)
+}
+
+/// `stride` 2 keeps every other frequency. `n` and `m` are how many go in and come out.
+priv fn run_conv(w: [f32], l: Conv, x: [f32], n: u64, mut y: [f32], m: u64, stride: u64) {
+    for f in 0..m {
+        let t: [f32; 64] = [0.0; 64]
+        for k in 0u64..3 {
+            let at = f * stride + k
+            if at >= 1 && at <= n { mul_row(mut t, 0, x, (at - 1) * C, C, w, l.side + k * C) }
+        }
+        mix_row(w, l, t, mut y, f * C)
+    }
+}
+
+/// The way back up: twice as many frequencies come out.
+priv fn widen_conv(w: [f32], l: Conv, x: [f32], n: u64, mut y: [f32]) {
+    for f in 0..n * 2 {
+        let t: [f32; 64] = [0.0; 64]
+        // input i reaches outputs 2i-1, 2i and 2i+1
+        for k in 0u64..3 {
+            let up = f + 1
+            if up >= k && (up - k) % 2 == 0 && (up - k) / 2 < n { mul_row(mut t, 0, x, (up - k) / 2 * C, C, w, l.side + k * C) }
+        }
+        mix_row(w, l, t, mut y, f * C)
+    }
+}
+
+/// Shortcut from the encoder: a volume and an offset per channel, added to what came from below.
+priv fn run_link(w: [f32], at: u64, x: [f32], mut y: [f32], n: u64) {
+    for f in 0..n {
+        for i in 0..C { y[f * C + i] += std.f32.fma(x[f * C + i], w[at + i], w[at + C + i]).max(0.0) }
+    }
+}
+
+const NOTES: u64 = 256
+
+/// The network's memory: decides at every step how much of its 256 notes `h` to keep. The weights are slices
+/// of 64 outputs: four for "keep", four for "use", four for the new notes.
+priv fn run_gru(w: [f32], at: u64, x: [f32], mut h: [f32]) {
+    let slice = NOTES * C
+    let memory = at + 12 * slice
+    let bias = at + 24 * slice
+    let gates: [f32; 512] = [0.0; 512]
+    for i in 0u64..8 {
+        for c in 0..C { gates[i * C + c] = w[bias + i * C + c] + w[bias + (12 + i) * C + c] }
+        mat64(mut gates, i * C, x, 0, NOTES, w, at + i * slice)
+        mat64(mut gates, i * C, h, 0, NOTES, w, memory + i * slice)
+    }
+    for i in 0u64..512 { gates[i] = sigmoid(gates[i]) }
+    let new: [f32; 256] = [0.0; 256]
+    let old: [f32; 256] = [0.0; 256]
+    for i in 0u64..4 {
+        copy_row(mut old, i * C, w, bias + (20 + i) * C, C)
+        mat64(mut old, i * C, h, 0, NOTES, w, memory + (8 + i) * slice)
+        copy_row(mut new, i * C, w, bias + (8 + i) * C, C)
+        mat64(mut new, i * C, x, 0, NOTES, w, at + (8 + i) * slice)
+    }
+    for i in 0..NOTES {
+        let n = quick_tanh(std.f32.fma(gates[NOTES + i], old[i], new[i]))
+        h[i] = n + gates[i] * (h[i] - n)
+    }
+}
+
+/// Where each layer's numbers start.
+priv struct Layers {
+    erb0: u64
+    erb0_bias: u64
+    erb: [Conv; 3]
+    df0: u64
+    df0_mix: Conv
+    df1: Conv
+    emb: Grouped
+    enc_in: Grouped
+    enc_gru: u64
+    enc_out: Grouped
+    snr: u64
+    erb_in: Grouped
+    erb_gru: [u64; 2]
+    erb_out: Grouped
+    links: [u64; 4]
+    ups: [Conv; 3]
+    mask: u64
+    df_in: Grouped
+    df_gru: [u64; 2]
+    df_skip: Grouped
+    past: u64
+    past_mix: u64
+    past_bias: u64
+    df_out: Grouped
+}
+
+/// Hands out places in the row of numbers.
+priv struct Places { at: u64 }
+
+priv fn take(mut p: Places, n: u64) -> u64 {
+    let at = p.at
+    p.at += n
+    at
+}
+priv fn conv_at(mut p: Places) -> Conv {
+    let side = take(mut p, 3 * C)
+    let mix = take(mut p, C * C)
+    Conv { side, mix, bias: take(mut p, C) }
+}
+priv fn mixer_at(mut p: Places) -> Conv {
+    let mix = take(mut p, C * C)
+    Conv { side: 0, mix, bias: take(mut p, C) }
+}
+priv fn grouped_at(mut p: Places, groups: u64, input: u64, output: u64) -> Grouped {
+    Grouped { at: take(mut p, groups * input * output), groups, input, output }
+}
+priv fn gru_at(mut p: Places) -> u64 { take(mut p, 24 * NOTES * C + 24 * C) }
+
+/// How many numbers the network is made of.
+const WEIGHTS: u64 = 2134384
+
+/// In the order of the weight file.
+priv fn layers() -> Layers {
+    let p = Places { at: 0 }
+    let erb0 = take(mut p, 9 * C)
+    let erb0_bias = take(mut p, C)
+    let e0 = conv_at(mut p)
+    let e1 = conv_at(mut p)
+    let e2 = conv_at(mut p)
+    let df0 = take(mut p, 9 * C)
+    let df0_mix = mixer_at(mut p)
+    let df1 = conv_at(mut p)
+    let emb = grouped_at(mut p, 32, 96, 16)
+    let enc_in = grouped_at(mut p, 16, 32, 16)
+    let enc_gru = gru_at(mut p)
+    let enc_out = grouped_at(mut p, 16, 16, 32)
+    let snr = take(mut p, 513)
+    let erb_in = grouped_at(mut p, 16, 32, 16)
+    let eg0 = gru_at(mut p)
+    let eg1 = gru_at(mut p)
+    let erb_out = grouped_at(mut p, 16, 16, 32)
+    let l3 = take(mut p, 2 * C)
+    let u3 = conv_at(mut p)
+    let l2 = take(mut p, 2 * C)
+    let u2 = conv_at(mut p)
+    let l1 = take(mut p, 2 * C)
+    let u1 = conv_at(mut p)
+    let l0 = take(mut p, 2 * C)
+    let mask = take(mut p, 3 * C + 1)
+    let df_in = grouped_at(mut p, 8, 64, 32)
+    let dg0 = gru_at(mut p)
+    let dg1 = gru_at(mut p)
+    let df_skip = grouped_at(mut p, 16, 32, 16)
+    let past = take(mut p, 5 * 10 * 32)
+    let past_mix = take(mut p, 100)
+    let past_bias = take(mut p, 10)
+    let df_out = grouped_at(mut p, 16, 16, 60)
+    assert(p.at == WEIGHTS)
+    Layers {
+        erb0, erb0_bias, erb: [e0, e1, e2], df0, df0_mix, df1, emb, enc_in, enc_gru, enc_out, snr,
+        erb_in, erb_gru: [eg0, eg1], erb_out, links: [l0, l1, l2, l3], ups: [u1, u2, u3], mask,
+        df_in, df_gru: [dg0, dg1], df_skip, past, past_mix, past_bias, df_out,
+    }
+}
+
+/// Weight files hold half-precision numbers.
+priv fn half(h: u32) -> f32 {
+    let sign = (h & 0x8000) << 16
+    let exponent = (h >> 10) & 31
+    let rest = h & 1023
+    if exponent == 0 {
+        let v = rest.to_f32() / 16777216.0
+        return if sign != 0 { -v } else { v }
+    }
+    std.f32.from_bits(sign | ((exponent + 112) << 23) | (rest << 13))
+}
+
+/// The numbers of a weight file, or nothing at all if it isn't one.
+pub fn dfn_weights(file: [u8]) -> Vec<f32> {
+    if file.len() != 8 + 2 * WEIGHTS || file[0] != 68 || file[1] != 70 || file[2] != 78 || file[3] != 51 { return [] }
+    let w: Vec<f32> = Vec.with_capacity(WEIGHTS)
+    for i in 0..WEIGHTS { w.push(half(file[8 + 2 * i].to_u32() | (file[9 + 2 * i].to_u32() << 8))) }
+    w
+}
+
+/// Everything the network remembers from one step to the next, its latest answer, and room to work in.
+priv struct Net {
+    w: Vec<f32>
+    l: Layers
+    /// Three rows, the newest frame last, one empty frequency on either side.
+    loud: Vec<f32>
+    /// Three frames of real parts and imaginary parts, the same way.
+    low: Vec<f32>
+    /// The last five frames of low frequencies, `at` being the newest.
+    seen: Vec<f32>
+    at: u64
+    enc: Vec<f32>
+    erb0: Vec<f32>
+    erb1: Vec<f32>
+    df0: Vec<f32>
+    df1: Vec<f32>
+    mask: Vec<f32>
+    /// Two numbers for each frame of each low frequency.
+    filter: Vec<f32>
+    snr: f32
+    // working space
+    e0: Vec<f32>
+    e1: Vec<f32>
+    e2: Vec<f32>
+    e3: Vec<f32>
+    c1: Vec<f32>
+    emb: Vec<f32>
+    x: Vec<f32>
+    d3: Vec<f32>
+    t3: Vec<f32>
+    t2: Vec<f32>
+    t1: Vec<f32>
+    out: Vec<f32>
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+priv fn net_new(move w: Vec<f32>) -> Net {
+    assert(w.len() == WEIGHTS)
+    Net {
+        w: move w
+        l: layers()
+        loud: zeros(3 * (BANDS + 2))
+        low: zeros(6 * (LOW + 2))
+        seen: zeros(ORDER * LOW * C)
+        at: 0
+        enc: zeros(NOTES)
+        erb0: zeros(NOTES)
+        erb1: zeros(NOTES)
+        df0: zeros(NOTES)
+        df1: zeros(NOTES)
+        mask: zeros(BANDS)
+        filter: zeros(LOW * ORDER * 2)
+        snr: -15.0
+        e0: zeros(32 * C)
+        e1: zeros(16 * C)
+        e2: zeros(8 * C)
+        e3: zeros(8 * C)
+        c1: zeros(LOW / 2 * C)
+        emb: zeros(512)
+        x: zeros(NOTES)
+        d3: zeros(8 * C)
+        t3: zeros(8 * C)
+        t2: zeros(16 * C)
+        t1: zeros(32 * C)
+        out: zeros(LOW * ORDER * 2)
+    }
+}
+
+/// Needs the newest features in the last row of `loud` and `low`.
+priv fn think(mut n: Net) {
+    encode(mut n)
+    volumes(mut n)
+    filters(mut n)
+}
+
+priv fn encode(mut n: Net) {
+    for f in 0..BANDS {
+        copy_row(mut n.e0, f * C, n.w, n.l.erb0_bias, C)
+        for t in 0u64..3 { mat64(mut n.e0, f * C, n.loud, t * (BANDS + 2) + f, 3, n.w, n.l.erb0 + t * 3 * C) }
+        relu(mut n.e0, f * C, C)
+    }
+    run_conv(n.w, n.l.erb[0], n.e0, 32, mut n.e1, 16, 2)
+    run_conv(n.w, n.l.erb[1], n.e1, 16, mut n.e2, 8, 2)
+    run_conv(n.w, n.l.erb[2], n.e2, 8, mut n.e3, 8, 1)
+
+    n.at = (n.at + 1) % ORDER
+    let base = n.at * LOW * C
+    for f in 0..LOW {
+        let t: [f32; 64] = [0.0; 64]
+        for k in 0u64..9 {
+            // the first half of the channels sees the real parts, the second the imaginary
+            let from = k / 3 * 2 * (LOW + 2) + f + k % 3
+            let re = std.simd.f32x8.splat(n.low[from])
+            let im = std.simd.f32x8.splat(n.low[from + LOW + 2])
+            for i in 0u64..8 {
+                let w = std.simd.f32x8.load_slice(n.w, n.l.df0 + k * C + i * 8)
+                let s = std.simd.f32x8.fma(if i < 4 { re } else { im }, w, std.simd.f32x8.load_slice(t, i * 8))
+                std.simd.f32x8.store_slice(s, mut t, i * 8)
+            }
+        }
+        mix_row(n.w, n.l.df0_mix, t, mut n.seen, base + f * C)
+    }
+    run_conv(n.w, n.l.df1, n.seen.view_of()[base..base + LOW * C], LOW, mut n.c1, LOW / 2, 2)
+
+    run_grouped(n.w, n.l.emb, n.c1, mut n.emb)
+    for i in 0u64..512 { n.emb[i] = n.emb[i].max(0.0) + n.e3[i] }
+    run_grouped(n.w, n.l.enc_in, n.emb, mut n.x)
+    relu(mut n.x, 0, NOTES)
+    run_gru(n.w, n.l.enc_gru, n.x, mut n.enc)
+    run_grouped(n.w, n.l.enc_out, n.enc, mut n.emb)
+    relu(mut n.emb, 0, 512)
+    n.snr = sigmoid(dot(n.emb, 0, n.w, n.l.snr, 512) + n.w[n.l.snr + 512]) * 50.0 - 15.0
+}
+
+/// Volumes for the 32 bands.
+priv fn volumes(mut n: Net) {
+    run_grouped(n.w, n.l.erb_in, n.emb, mut n.x)
+    relu(mut n.x, 0, NOTES)
+    run_gru(n.w, n.l.erb_gru[0], n.x, mut n.erb0)
+    run_gru(n.w, n.l.erb_gru[1], n.erb0, mut n.erb1)
+    run_grouped(n.w, n.l.erb_out, n.erb1, mut n.d3)
+    relu(mut n.d3, 0, 512)
+    run_link(n.w, n.l.links[3], n.e3, mut n.d3, 8)
+    run_conv(n.w, n.l.ups[2], n.d3, 8, mut n.t3, 8, 1)
+    run_link(n.w, n.l.links[2], n.e2, mut n.t3, 8)
+    widen_conv(n.w, n.l.ups[1], n.t3, 8, mut n.t2)
+    run_link(n.w, n.l.links[1], n.e1, mut n.t2, 16)
+    widen_conv(n.w, n.l.ups[0], n.t2, 16, mut n.t1)
+    run_link(n.w, n.l.links[0], n.e0, mut n.t1, 32)
+    for f in 0..BANDS {
+        let s = n.w[n.l.mask + 3 * C]
+        for k in 0u64..3 {
+            if f + k >= 1 && f + k <= BANDS { s += dot(n.t1, (f + k - 1) * C, n.w, n.l.mask + k * C, C) }
+        }
+        n.mask[f] = sigmoid(s)
+    }
+}
+
+/// Filters for the 96 lowest frequencies.
+priv fn filters(mut n: Net) {
+    run_grouped(n.w, n.l.df_in, n.emb, mut n.x)
+    relu(mut n.x, 0, NOTES)
+    run_gru(n.w, n.l.df_gru[0], n.x, mut n.df0)
+    run_gru(n.w, n.l.df_gru[1], n.df0, mut n.df1)
+    run_grouped(n.w, n.l.df_skip, n.emb, mut n.x)
+    for i in 0..NOTES { n.x[i] += n.df1[i] }
+    run_grouped(n.w, n.l.df_out, n.x, mut n.out)
+    for f in 0..LOW {
+        let t: [f32; 10] = [0.0; 10]
+        for o in 0u64..10 {
+            // the first five outputs look at the first half of the channels, the rest at the second
+            let part: u64 = if o < ORDER { 0 } else { 32 }
+            let s: f32 = 0.0
+            for ago in 0..ORDER {
+                let row = ((n.at + ORDER - ago) % ORDER * LOW + f) * C + part
+                s += dot(n.seen, row, n.w, n.l.past + ((ORDER - 1 - ago) * 10 + o) * 32, 32)
+            }
+            t[o] = s
+        }
+        for i in 0u64..10 {
+            let m = n.w[n.l.past_bias + i]
+            for k in 0u64..10 { m += t[k] * n.w[n.l.past_mix + k * 10 + i] }
+            n.filter[f * 10 + i] = quick_tanh(n.out[f * 10 + i]) + m.max(0.0)
+        }
+    }
+}
+
+pub struct DeepFilter {
+    net: Net
+    fft: RealFft
+    window: Vec<f32>
+    /// Usual level of each band in dB, and usual strength of each low frequency.
+    normal: Vec<f32>
+    normal_low: Vec<f32>
+    before: Vec<f32>
+    tail: Vec<f32>
+    /// The last few frames, `at` being the newest.
+    frames: Vec<Vec<C32>>
+    at: u64
+    out: Vec<C32>
+    buf: Vec<f32>
+    quiet: u32
+}
+
+/// `w` comes from [[dfn_weights]].
+pub fn DeepFilter.new(move w: Vec<f32>) -> DeepFilter {
+    let window: Vec<f32> = []
+    for i in 0..SIZE {
+        let s = (0.5 * PI * (i.to_f64() + 0.5) / HOP.to_f64()).sin()
+        window.push((0.5 * PI * s * s).sin().to_f32())
+    }
+    let normal: Vec<f32> = []
+    for i in 0..BANDS { normal.push(-60.0 - 30.0 * i.to_f32() / (BANDS - 1).to_f32()) }
+    let normal_low: Vec<f32> = []
+    for i in 0..LOW { normal_low.push(1e-3 - 9e-4 * i.to_f32() / (LOW - 1).to_f32()) }
+    let frames: Vec<Vec<C32>> = []
+    for _ in 0..ORDER { frames.push(Vec.filled(BINS, C32 {})) }
+    DeepFilter {
+        net: net_new(move w)
+        fft: RealFft.new(SIZE)
+        window: move window
+        normal: move normal
+        normal_low: move normal_low
+        before: zeros(HOP)
+        tail: zeros(HOP)
+        frames: move frames
+        at: 0
+        out: Vec.filled(BINS, C32 {})
+        buf: zeros(SIZE)
+        quiet: 0
+    }
+}
+
+/// Cleans 10 ms of sound in place; what comes out went in `DFN_DELAY` samples ago.
+/// `keep` is how much of the original to leave in: 0 for none, 1 for all of it.
+/// Returns how far the voice stands out from the noise in dB (-15 to 35).
+pub fn DeepFilter.process(mut d: DeepFilter, mut x: [f32], keep: f32) -> f32 {
+    assert(x.len() == HOP)
+    // a muted microphone sends pure zeros: nothing to learn from those, and nothing to do
+    let power: f32 = 0.0
+    for v in x { power += v * v }
+    d.quiet = if power / HOP.to_f32() < 1e-7 { std.num.min(d.quiet, 100) + 1 } else { 0 }
+    if d.quiet > 6 {
+        for i in 0..HOP {
+            x[i] = 0.0
+            d.tail[i] = 0.0
+        }
+        d.net.snr = -15.0
+        return -15.0
+    }
+
+    for i in 0..HOP {
+        d.buf[i] = d.before[i] * d.window[i]
+        d.buf[HOP + i] = x[i] * d.window[HOP + i]
+        d.before[i] = x[i]
+    }
+    d.at = (d.at + 1) % ORDER
+    let now = d.at
+    d.fft.forward(d.buf, mut d.frames[now])
+    for i in 0..BINS { d.frames[now][i] = d.frames[now][i].scale(1.0 / SIZE.to_f32()) }
+    listen(mut d)
+    think(mut d.net)
+
+    // the answer is for the frame two steps back, so both sides of it are known
+    let target = (d.at + ORDER - AHEAD) % ORDER
+    let from: u64 = 0
+    for b in 0..BANDS {
+        for i in from..from + WIDTHS[b] { d.out[i] = d.frames[target][i].scale(d.net.mask[b]) }
+        from += WIDTHS[b]
+    }
+    for f in 0..LOW {
+        let s = C32 {}
+        for n in 0..ORDER {
+            s = s.add(d.frames[(d.at + 1 + n) % ORDER][f].mul(C32 { re: d.net.filter[f * 10 + 2 * n], im: d.net.filter[f * 10 + 2 * n + 1] }))
+        }
+        d.out[f] = s
+    }
+    if keep > 0.0 {
+        for i in 0..BINS { d.out[i] = d.out[i].add(d.frames[target][i].sub(d.out[i]).scale(keep)) }
+    }
+
+    d.fft.inverse(d.out, mut d.buf)
+    let k = SIZE.to_f32()
+    for i in 0..HOP {
+        x[i] = d.tail[i] + d.buf[i] * d.window[i] * k
+        d.tail[i] = d.buf[HOP + i] * d.window[HOP + i] * k
+    }
+    d.net.snr
+}
+
+/// Turns the newest frame into what the network looks at.
+priv fn listen(mut d: DeepFilter) {
+    let row = BANDS + 2
+    for i in 0..2 * row { d.net.loud[i] = d.net.loud[row + i] }
+    let from: u64 = 0
+    for b in 0..BANDS {
+        let power: f32 = 0.0
+        for i in from..from + WIDTHS[b] { power += d.frames[d.at][i].norm2() }
+        from += WIDTHS[b]
+        let db = (power / WIDTHS[b].to_f32() + 1e-10).log10() * 10.0
+        d.normal[b] = db * (1.0 - ADAPT) + d.normal[b] * ADAPT
+        d.net.loud[2 * row + b + 1] = (db - d.normal[b]) / 40.0
+    }
+    let wide = LOW + 2
+    for i in 0..4 * wide { d.net.low[i] = d.net.low[2 * wide + i] }
+    for f in 0..LOW {
+        let c = d.frames[d.at][f]
+        d.normal_low[f] = c.norm2().sqrt() * (1.0 - ADAPT) + d.normal_low[f] * ADAPT
+        let k = 1.0 / d.normal_low[f].sqrt()
+        d.net.low[4 * wide + f + 1] = c.re * k
+        d.net.low[5 * wide + f + 1] = c.im * k
+    }
+}

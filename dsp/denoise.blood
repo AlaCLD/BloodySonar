@@ -1,0 +1,127 @@
+/// The microphone's noise filter: feeds DeepFilterNet and fades it in and out cleanly.
+namespace dsp
+
+/// Steps the network listens along before it takes over, so it already knows the room.
+const WARM_UP: u32 = 30
+const FADE: f32 = 1.0 / 960.0
+/// How loud the network likes a voice, dBFS over 10 ms, and the most a quiet one is lifted to get there.
+const TARGET: f32 = -26.0
+const LIFT: f32 = 40.0
+/// How fast the lift comes back after something loud, dB per step.
+const RECOVER: f32 = 0.02
+
+/// Turns quiet voices up on their way into the network, and down again behind it. The network takes
+/// everything below -70 dBFS for silence, and a quiet microphone has half of its words down there: they
+/// came out in shreds, or not at all. Loud voices go through as they are, they would get worse.
+priv struct Lift {
+    level: f32
+    /// Gain between the last steps, oldest first. What comes out went in three steps ago.
+    gains: [f32; 5]
+}
+
+priv fn lift_up(mut l: Lift, mut x: [f32]) {
+    let power: f32 = 0.0
+    for v in x { power += v * v }
+    l.level = (10.0 * (power / x.len().to_f32()).max(1e-12).log10()).max(l.level - RECOVER)
+    for i in 0u64..4 { l.gains[i] = l.gains[i + 1] }
+    l.gains[4] = db_to_lin((TARGET - l.level).clamp(0.0, LIFT))
+    let n = x.len().to_f32()
+    for i in 0..x.len() { x[i] *= l.gains[3] + (l.gains[4] - l.gains[3]) * (i + 1).to_f32() / n }
+}
+
+priv fn lift_down(l: Lift, mut x: [f32]) {
+    let n = x.len().to_f32()
+    for i in 0..x.len() { x[i] /= l.gains[0] + (l.gains[1] - l.gains[0]) * (i + 1).to_f32() / n }
+}
+
+/// Room for the sound that waits to go out. Never more than two steps are left over.
+const QUEUE: u64 = 8192
+
+pub struct Denoiser {
+    net: DeepFilter
+    lift: Lift
+    input: Vec<f32>
+    fed: u64
+    queue: Vec<f32>
+    head: u64
+    count: u64
+    on: bool
+    keep: f32
+    asleep: bool
+    warm: u32
+    mix: f32
+    /// How far the voice stands out from the noise in dB, -15 to 35.
+    pub voice: f32
+}
+
+/// `w` comes from [[dfn_weights]].
+pub fn Denoiser.new(move w: Vec<f32>) -> Denoiser {
+    Denoiser {
+        net: DeepFilter.new(move w)
+        lift: Lift { level: TARGET - LIFT, gains: [db_to_lin(LIFT); 5] }
+        input: zeros(HOP)
+        fed: 0
+        queue: zeros(QUEUE)
+        head: 0
+        count: 0
+        on: false
+        keep: 0.0
+        asleep: true
+        warm: 0
+        mix: 0.0
+        voice: -15.0
+    }
+}
+
+/// 0 leaves the sound alone, 1 removes everything that isn't voice, and in between noise is turned down by
+/// up to 40 dB.
+pub fn Denoiser.set(mut d: Denoiser, on: bool, amount: f32) {
+    d.on = on && amount > 0.0
+    d.keep = if amount < 0.995 { db_to_lin(-40.0 * amount.max(0.0)) } else { 0.0 }
+}
+
+/// Works in place on up to 4096 samples. While on, sound comes out 30 ms later (40 ms unless fed whole 10 ms
+/// pieces); while off it costs neither time nor work.
+pub fn Denoiser.process(mut d: Denoiser, mut x: [f32]) {
+    if !d.on && d.mix == 0.0 {
+        d.asleep = true
+        return
+    }
+    if d.asleep {
+        d.asleep = false
+        d.warm = WARM_UP
+        d.fed = 0
+        d.count = 0
+    }
+    // Pieces that don't line up with the network's steps need one step in reserve. Some microphones
+    // start out even and turn odd later; without this they would run dry again and again.
+    if (d.fed + x.len()) / HOP * HOP + d.count < x.len() {
+        d.head = (d.head + QUEUE - HOP) % QUEUE
+        d.count += HOP
+        for i in 0..HOP { d.queue[(d.head + i) % QUEUE] = 0.0 }
+    }
+    for i in 0..x.len() {
+        d.input[d.fed] = x[i]
+        d.fed += 1
+        if d.fed == HOP {
+            d.fed = 0
+            lift_up(mut d.lift, mut d.input)
+            d.voice = d.net.process(mut d.input, d.keep)
+            lift_down(d.lift, mut d.input)
+            for k in 0..HOP { d.queue[(d.head + d.count + k) % QUEUE] = d.input[k] }
+            d.count += HOP
+            if d.warm > 0 { d.warm -= 1 }
+        }
+    }
+    let goal: f32 = if d.on && d.warm == 0 { 1.0 } else { 0.0 }
+    for i in 0..x.len() {
+        let clean: f32 = 0.0
+        if d.count > 0 {
+            clean = d.queue[d.head]
+            d.head = (d.head + 1) % QUEUE
+            d.count -= 1
+        }
+        d.mix += (goal - d.mix).clamp(-FADE, FADE)
+        x[i] += (clean - x[i]) * d.mix
+    }
+}

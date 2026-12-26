@@ -1,0 +1,117 @@
+/// Sounds that come with the program.
+namespace app
+
+/// A built-in preset. The name is looked up in the current language; `key` never changes.
+pub struct BuiltIn {
+    pub key: str
+    pub en: str
+    pub tr: str
+    pub sound: Sound
+}
+
+pub struct BuiltInVoice {
+    pub key: str
+    pub en: str
+    pub tr: str
+    pub sound: Voice
+}
+
+pub fn BuiltIn.name(b: BuiltIn, l: Lang) -> str { if l == .Tr { b.tr.clone() } else { b.en.clone() } }
+pub fn BuiltInVoice.name(b: BuiltInVoice, l: Lang) -> str { if l == .Tr { b.tr.clone() } else { b.en.clone() } }
+
+priv fn peak_at(freq: f32, gain: f32, q: f32) -> dsp.Band { dsp.Band.new(.Peak, freq, gain, q) }
+priv fn low(freq: f32, gain: f32, q: f32) -> dsp.Band { dsp.Band.new(.LowShelf, freq, gain, q) }
+priv fn high(freq: f32, gain: f32, q: f32) -> dsp.Band { dsp.Band.new(.HighShelf, freq, gain, q) }
+priv fn steep(kind: dsp.Kind, freq: f32) -> dsp.Band { dsp.Band { slope: 24, ..dsp.Band.new(kind, freq, 0.0, dsp.BUTTERWORTH) } }
+
+priv fn plain(key: str, en: str, tr: str, move bands: Vec<dsp.Band>) -> BuiltIn {
+    BuiltIn { key: key.clone(), en: en.clone(), tr: tr.clone(), sound: Sound { bands } }
+}
+
+pub fn sounds() -> Vec<BuiltIn> {
+    [
+        plain("flat", "Flat", "Düz", []),
+        plain("bass", "Bass", "Bas", [low(95.0, 6.0, 0.7), peak_at(45.0, 2.0, 0.9), peak_at(260.0, -2.0, 0.9)]),
+        plain("deep", "Deep bass", "Derin bas", [low(58.0, 8.0, 0.75), peak_at(170.0, -2.5, 0.8), high(9000.0, 1.5, 0.7)]),
+        plain("treble", "Treble", "Tiz", [high(6500.0, 5.0, 0.65), peak_at(3000.0, 1.0, 1.0)]),
+        plain("bright", "Bright and lean", "Parlak ve sıkı", [low(130.0, -3.0, 0.7), peak_at(2800.0, 2.0, 0.9), peak_at(7800.0, 2.5, 1.3), high(11000.0, 3.0, 0.7)]),
+        plain("v", "V shape", "V şekli", [low(90.0, 5.0, 0.7), peak_at(700.0, -2.5, 0.5), high(7500.0, 4.5, 0.65)]),
+        plain("steps", "Footsteps", "Ayak sesleri", [low(110.0, -6.0, 0.7), peak_at(260.0, -2.5, 1.0), peak_at(1900.0, 3.0, 0.9), peak_at(3600.0, 4.5, 1.1), high(9500.0, -2.0, 0.7)]),
+        plain("speech", "Clear speech", "Net konuşma", [steep(.LowCut, 80.0), peak_at(280.0, -3.0, 0.8), peak_at(2800.0, 4.0, 0.8), high(9000.0, 1.0, 0.7)]),
+        BuiltIn {
+            key: "cinema",
+            en: "Cinema",
+            tr: "Sinema",
+            sound: Sound {
+                bands: [low(75.0, 5.0, 0.7), peak_at(420.0, -2.0, 0.7), peak_at(3000.0, 2.0, 0.8), high(10000.0, 2.0, 0.7)],
+                spatial: Spatial { on: true, room: 0.6, distance: 0.55 },
+            },
+        },
+        BuiltIn {
+            key: "night",
+            en: "Night",
+            tr: "Gece",
+            sound: Sound { bands: [low(130.0, -8.0, 0.7), peak_at(2500.0, 2.0, 0.8)], smart: Smart { on: true, amount: 0.9 } },
+        },
+        plain("quiet", "Quiet listening", "Kısık ses", [low(105.0, 7.0, 0.6), high(9000.0, 3.5, 0.6)]),
+        plain("small", "Small speakers", "Küçük hoparlör", [steep(.LowCut, 65.0), peak_at(130.0, 4.0, 0.9), peak_at(380.0, -2.0, 0.9), high(9000.0, 2.5, 0.7)]),
+    ]
+}
+
+pub fn voices() -> Vec<BuiltInVoice> {
+    [
+        BuiltInVoice { key: "natural", en: "Natural", tr: "Doğal", sound: Voice {} },
+        BuiltInVoice {
+            key: "clear",
+            en: "Clear",
+            tr: "Net",
+            sound: Voice { bands: [peak_at(260.0, -3.0, 0.8), peak_at(3200.0, 3.5, 0.8), high(9000.0, 2.0, 0.7)], comp_on: true, comp: 0.35 },
+        },
+        BuiltInVoice {
+            key: "radio",
+            en: "Radio host",
+            tr: "Radyocu",
+            sound: Voice { bands: [low(130.0, 4.0, 0.7), peak_at(350.0, -3.5, 0.9), peak_at(4200.0, 3.0, 0.8), high(10000.0, 3.0, 0.7)], comp_on: true, comp: 0.65, clean: 1.0 },
+        },
+        BuiltInVoice {
+            key: "warm",
+            en: "Warm",
+            tr: "Sıcak",
+            sound: Voice { bands: [low(180.0, 3.0, 0.7), peak_at(3500.0, -1.5, 0.8), high(8000.0, -1.0, 0.7)], comp_on: true, comp: 0.4 },
+        },
+        BuiltInVoice {
+            key: "loud",
+            en: "Loud room",
+            tr: "Gürültülü oda",
+            sound: Voice { bands: [peak_at(280.0, -2.0, 0.8), peak_at(3000.0, 2.5, 0.8)], clean: 1.0, gate_on: true, comp_on: true, comp: 0.5 },
+        },
+        BuiltInVoice {
+            key: "phone",
+            en: "Old telephone",
+            tr: "Eski telefon",
+            sound: Voice { bands: [steep(.LowCut, 380.0), peak_at(1500.0, 6.0, 0.9), steep(.HighCut, 3300.0)], comp_on: true, comp: 0.8 },
+        },
+    ]
+}
+
+/// A name for one's own preset. The keys of the built-in ones are taken: a preset called "natural" would
+/// be found instead of the real one, and shown under its name.
+pub fn own_name(name: str) -> str {
+    let taken = sounds().view_of().any({ p => p.key == name }) || voices().view_of().any({ p => p.key == name })
+    if !taken { return name.clone() }
+    let all = std.text.ascii_upper_str(name)
+    "${all[0..1]}${name[1..name.len()]}"
+}
+
+/// Finds a saved or built-in sound by name or key.
+pub fn find_sound(own: [SavedSound], name: str) -> Option<Sound> {
+    for s in own { if s.name == name { return .Some(s.sound.clone()) } }
+    for p in sounds() { if p.key == name { return .Some(p.sound.clone()) } }
+    .None
+}
+
+pub fn find_voice(own: [SavedVoice], name: str) -> Option<Voice> {
+    for s in own { if s.name == name { return .Some(s.sound.clone()) } }
+    for p in voices() { if p.key == name { return .Some(p.sound.clone()) } }
+    .None
+}

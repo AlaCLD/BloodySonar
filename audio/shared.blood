@@ -1,0 +1,178 @@
+/// Small things that several threads use at the same time without ever waiting for each other.
+namespace audio
+
+/// A number everybody can look at and change at any time.
+pub struct Level { bits: std.sync.Atomic<u32> }
+
+pub fn Level.new(v: f32) -> Level { Level { bits: std.sync.Atomic.new(v.to_bits()) } }
+pub fn Level.get(l: Level) -> f32 { std.f32.from_bits(l.bits.load(.Relaxed)) }
+pub fn Level.set(l: Level, v: f32) { l.bits.store(v.to_bits(), .Relaxed) }
+/// Keeps the larger of the two.
+pub fn Level.raise(l: Level, v: f32) {
+    let old = l.bits.load(.Relaxed)
+    while v > std.f32.from_bits(old) {
+        let (seen, done) = l.bits.compare_exchange(old, v.to_bits(), .Relaxed, .Relaxed)
+        if done { return () }
+        old = seen
+    }
+}
+/// Reads the value and resets it to zero.
+pub fn Level.take(l: Level) -> f32 { std.f32.from_bits(l.bits.swap(0, .Relaxed)) }
+
+/// A yes or no of the same kind.
+pub struct Flag { bits: std.sync.Atomic<u32> }
+
+pub fn Flag.new(on: bool) -> Flag { Flag { bits: std.sync.Atomic.new(if on { 1 } else { 0 }) } }
+pub fn Flag.get(f: Flag) -> bool { f.bits.load(.Acquire) != 0 }
+pub fn Flag.set(f: Flag, on: bool) { f.bits.store(if on { 1 } else { 0 }, .Release) }
+
+pub struct Count { n: std.sync.Atomic<u32> }
+
+pub fn Count.new() -> Count { Count { n: std.sync.Atomic.new(0) } }
+pub fn Count.get(c: Count) -> u32 { c.n.load(.Relaxed) }
+pub fn Count.set(c: Count, n: u32) { c.n.store(n, .Relaxed) }
+pub fn Count.add(c: Count, n: u32) { let _ = c.n.fetch_add(n, .AcqRel) }
+/// One less than before.
+pub fn Count.less(c: Count) { let _ = c.n.fetch_sub(1, .AcqRel) }
+/// Goes from 0 to 1. False if it wasn't 0.
+pub fn Count.claim(c: Count) -> bool {
+    let (_, done) = c.n.compare_exchange(0, 1, .AcqRel, .Relaxed)
+    done
+}
+
+/// Settings that any number of audio threads follow, as a row of numbers. Whoever looks while they are
+/// being written looks again later instead of waiting.
+pub struct Board { version: std.sync.Atomic<u32>, words: Vec<std.sync.Atomic<u32>> }
+
+pub fn Board.new(size: u64) -> Board { Board { version: std.sync.Atomic.new(0), words: Vec.zeroed_atomic_u32(size) } }
+
+@overflow(wrap)
+pub fn Board.put(b: Board, words: [u32]) {
+    // an odd number means that somebody is writing
+    let v = b.version.load(.Relaxed)
+    while true {
+        if v % 2 == 1 {
+            v = b.version.load(.Relaxed)
+            continue
+        }
+        let (seen, done) = b.version.compare_exchange(v, v + 1, .Acquire, .Relaxed)
+        if done { break }
+        v = seen
+    }
+    std.sync.fence(.Release)
+    let to: [std.sync.Atomic<u32>] = b.words.view_of()
+    for i in 0..words.len() { to[i].store(words[i], .Relaxed) }
+    b.version.store(v + 2, .Release)
+}
+
+/// Copies the settings if they have changed since version `seen`, and updates that. A first look with a
+/// `seen` of 0 gets them if there are any.
+pub fn Board.news(b: Board, mut seen: u32, mut out: [u32]) -> bool {
+    let v = b.version.load(.Acquire)
+    if v == seen || v % 2 == 1 { return false }
+    let from: [std.sync.Atomic<u32>] = b.words.view_of()
+    for i in 0..out.len() { out[i] = from[i].load(.Relaxed) }
+    std.sync.fence(.Acquire)
+    if b.version.load(.Relaxed) != v { return false }
+    seen = v
+    true
+}
+
+// ---- settings as numbers ----
+
+priv struct Pen { out: Vec<u32> }
+fn Pen.f(mut p: Pen, v: f32) { p.out.push(v.to_bits()) }
+fn Pen.b(mut p: Pen, v: bool) { p.out.push(if v { 1 } else { 0 }) }
+
+priv struct Eye { at: u64 }
+fn Eye.u(mut e: Eye, w: [u32]) -> u32 {
+    e.at += 1
+    w[e.at - 1]
+}
+fn Eye.f(mut e: Eye, w: [u32]) -> f32 { std.f32.from_bits(e.u(w)) }
+fn Eye.b(mut e: Eye, w: [u32]) -> bool { e.u(w) != 0 }
+
+const EQ_WORDS: u64 = 127
+const STRIP_WORDS: u64 = 134
+const MIC_WORDS: u64 = 136
+
+fn Pen.eq(mut p: Pen, e: dsp.EqParams) {
+    p.b(e.on)
+    for b in e.bands {
+        p.b(b.on)
+        p.out.push(kind_number(b.kind))
+        p.f(b.freq)
+        p.f(b.gain)
+        p.f(b.q)
+        p.out.push(b.slope.to_u32())
+    }
+    p.out.push(e.count.to_u32())
+    for t in e.tone { p.f(t) }
+    p.f(e.headroom)
+    p.f(e.preamp)
+}
+
+priv fn kind_number(k: dsp.Kind) -> u32 {
+    for i in 0..dsp.KINDS.len() {
+        if dsp.KINDS[i] == k { return i.to_u32() }
+    }
+    0
+}
+
+fn Eye.eq(mut e: Eye, w: [u32]) -> dsp.EqParams {
+    let x = dsp.EqParams { on: e.b(w) }
+    for i in 0u64..20 {
+        x.bands[i] = dsp.Band { on: e.b(w), kind: dsp.KINDS[e.u(w).to_u64() % 6], freq: e.f(w), gain: e.f(w), q: e.f(w), slope: e.u(w).to_u8() }
+    }
+    x.count = e.u(w).to_u64()
+    for i in 0u64..3 { x.tone[i] = e.f(w) }
+    x.headroom = e.f(w)
+    x.preamp = e.f(w)
+    x
+}
+
+pub fn put_eq(b: Board, e: dsp.EqParams) {
+    let p = Pen { out: Vec.with_capacity(EQ_WORDS) }
+    p.eq(e)
+    b.put(p.out)
+}
+pub fn read_eq(w: [u32]) -> dsp.EqParams {
+    let e = Eye { at: 0 }
+    e.eq(w)
+}
+
+pub fn put_strip(b: Board, s: dsp.StripParams) {
+    let p = Pen { out: Vec.with_capacity(STRIP_WORDS) }
+    p.eq(s.eq)
+    p.b(s.smart_on)
+    p.f(s.smart_amount)
+    p.f(s.smart_goal)
+    p.b(s.spatial_on)
+    p.b(s.headphones)
+    p.f(s.widen)
+    p.f(s.volume)
+    b.put(p.out)
+}
+pub fn read_strip(w: [u32]) -> dsp.StripParams {
+    let e = Eye { at: 0 }
+    dsp.StripParams { eq: e.eq(w), smart_on: e.b(w), smart_amount: e.f(w), smart_goal: e.f(w), spatial_on: e.b(w), headphones: e.b(w), widen: e.f(w), volume: e.f(w) }
+}
+
+pub fn put_mic(b: Board, m: dsp.MicParams) {
+    let p = Pen { out: Vec.with_capacity(MIC_WORDS) }
+    p.eq(m.eq)
+    p.b(m.rumble)
+    p.b(m.clean_on)
+    p.f(m.clean)
+    p.b(m.gate_on)
+    p.b(m.gate_auto)
+    p.f(m.gate_threshold)
+    p.b(m.comp_on)
+    p.f(m.comp)
+    p.f(m.volume)
+    b.put(p.out)
+}
+pub fn read_mic(w: [u32]) -> dsp.MicParams {
+    let e = Eye { at: 0 }
+    dsp.MicParams { eq: e.eq(w), rumble: e.b(w), clean_on: e.b(w), clean: e.f(w), gate_on: e.b(w), gate_auto: e.b(w), gate_threshold: e.f(w), comp_on: e.b(w), comp: e.f(w), volume: e.f(w) }
+}

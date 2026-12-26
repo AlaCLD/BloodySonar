@@ -1,0 +1,83 @@
+/// Turns recent sound into the moving picture behind the EQ curve.
+namespace dsp
+
+pub const SPECTRUM_SIZE: u64 = 8192
+/// Points across the picture, evenly spread over the octaves from 20 Hz to 20 kHz.
+pub const POINTS: u64 = 256
+pub const SPECTRUM_FLOOR: f32 = -100.0
+
+pub struct Analyzer {
+    fft: RealFft
+    window: Vec<f32>
+    buf: Vec<f32>
+    bins: Vec<C32>
+    power: Vec<f32>
+    /// Level of each point in dB, with music's natural slope evened out.
+    pub db: Vec<f32>
+}
+
+pub fn Analyzer.new() -> Analyzer {
+    let window: Vec<f32> = Vec.with_capacity(SPECTRUM_SIZE)
+    for i in 0..SPECTRUM_SIZE { window.push(0.5 - 0.5 * (i.to_f32() / SPECTRUM_SIZE.to_f32() * TAU32).cos()) }
+    Analyzer {
+        fft: RealFft.new(SPECTRUM_SIZE)
+        window: move window
+        buf: Vec.filled(SPECTRUM_SIZE, 0.0)
+        bins: Vec.filled(SPECTRUM_SIZE / 2 + 1, C32 {})
+        power: Vec.filled(SPECTRUM_SIZE / 2 + 1, 0.0)
+        db: Vec.filled(POINTS, SPECTRUM_FLOOR)
+    }
+}
+
+pub fn point_freq(point: f32) -> f32 { 20.0 * std.f32.pow(1000.0, point / (POINTS - 1).to_f32()) }
+
+priv fn log_power(a: Analyzer, i: u64) -> f32 { a.power[std.num.min(i, SPECTRUM_SIZE / 2)].max(1e-14).ln() }
+
+/// `recent` holds the newest `SPECTRUM_SIZE` samples; `dt` is the time since the last call.
+pub fn Analyzer.update(mut a: Analyzer, recent: [f32], rate: f32, dt: f32) {
+    for i in 0..SPECTRUM_SIZE { a.buf[i] = recent[i] * a.window[i] }
+    a.fft.forward(a.buf, mut a.bins)
+    // a full-scale tone reads 0 dB
+    let k = 4.0 / SPECTRUM_SIZE.to_f32()
+    for i in 0..a.bins.len() { a.power[i] = a.bins[i].norm2() * k * k }
+    let hz = rate / SPECTRUM_SIZE.to_f32()
+    let calls = 1.0 / dt.max(0.001).to_f64()
+    let up = one_pole(0.025, calls).to_f32()
+    let down = one_pole(0.22, calls).to_f32()
+    for i in 0..POINTS {
+        let at = i.to_f32()
+        let lo = point_freq(at - 0.5) / hz
+        let hi = point_freq(at + 0.5) / hz
+        let p: f32 = 0.0
+        if hi - lo < 1.5 {
+            // between two bins: draw a smooth line through them
+            let c = (lo * hi).sqrt()
+            let n = c.to_u64()
+            let t = c - n.to_f32()
+            let p0 = log_power(a, std.num.max(n, 1) - 1)
+            let p1 = log_power(a, n)
+            let p2 = log_power(a, n + 1)
+            let p3 = log_power(a, n + 2)
+            p = (0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t)).exp()
+        } else {
+            for n in lo.ceil().to_u64()..std.num.min(hi.ceil().to_u64(), SPECTRUM_SIZE / 2 + 1) { p = p.max(a.power[n]) }
+        }
+        // music falls about 4 dB per octave; tilting it back uses the whole picture
+        let tilt = 4.0 * (point_freq(at) / 1000.0).log2()
+        let level = (10.0 * p.max(1e-14).log10() + tilt).max(SPECTRUM_FLOOR)
+        a.db[i] += (level - a.db[i]) * (if level > a.db[i] { up } else { down })
+    }
+}
+
+/// Lets the picture sink when there is nothing to show.
+pub fn Analyzer.fade(mut a: Analyzer, dt: f32) {
+    let k = one_pole(0.18, 1.0 / dt.max(0.001).to_f64()).to_f32()
+    for i in 0..POINTS { a.db[i] += (SPECTRUM_FLOOR - a.db[i]) * k }
+}
+
+pub fn Analyzer.is_blank(a: Analyzer) -> bool {
+    for d in a.db {
+        if d >= SPECTRUM_FLOOR + 1.0 { return false }
+    }
+    true
+}

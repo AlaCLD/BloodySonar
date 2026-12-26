@@ -1,0 +1,180 @@
+/// The two undocumented Windows interfaces every audio switcher relies on: one sets default devices and
+/// switches devices on or off, the other sends single programs to a device of their own.
+namespace audio
+
+priv fn config() -> u64 needs { win.Win } fails { win.Fault } {
+    let u: u64 = 0
+    win.sure(win.Win.com_new(win.guid(0x870AF99C, 0x171D, 0x4F9E, 0xAF0DE63DF40C2BC9), 0, ALL, win.IID_UNKNOWN, mut u))?
+    defer win.release(u)
+    win.ask(u, win.guid(0xF8679F50, 0x850A, 0x41CF, 0x9C72430F290290C8))?
+}
+
+/// Makes a device the one Windows uses for programs in general (0), media (1) or calls (2).
+pub fn set_default(id: str, role: u32) needs { win.Win } fails { win.Fault } {
+    let c = config()?
+    defer win.release(c)
+    win.sure(win.Win.m_wi(win.slot(c, 13), c, win.wide(id), role.to_i32()))?
+}
+
+/// Switches a device on or off in Windows' sound settings.
+pub fn set_visible(id: str, on: bool) needs { win.Win } fails { win.Fault } {
+    let c = config()?
+    defer win.release(c)
+    win.sure(win.Win.m_wi(win.slot(c, 14), c, win.wide(id), if on { 1 } else { 0 }))?
+}
+
+/// Sets the "default format" of a device, and the one Windows mixes in.
+pub fn set_format(id: str, device: [u8], mix: [u8]) needs { win.Win } fails { win.Fault } {
+    let c = config()?
+    defer win.release(c)
+    win.sure(win.Win.m_w2(win.slot(c, 6), c, win.wide(id), device, mix))?
+}
+
+/// Sample rate, channels and bits of the "default format".
+pub fn device_format(id: str) -> (u32, u64, u64) needs { win.Win } fails { win.Fault } {
+    let c = config()?
+    defer win.release(c)
+    let p: u64 = 0
+    win.sure(win.Win.m_wio(win.slot(c, 4), c, win.wide(id), 0, mut p))?
+    let b: [u8; 18] = [0; 18]
+    let _ = win.Win.get_bytes(mut b, p, 18)
+    win.Win.com_free(p)
+    (win.get32(b, 4), win.get16(b, 2).to_u64(), win.get16(b, 14).to_u64())
+}
+
+/// Changes something Windows knows about a device, such as its name.
+pub fn set_property(id: str, key: [u32], value: [u64]) needs { win.Win } fails { win.Fault } {
+    let c = config()?
+    defer win.release(c)
+    win.sure(win.Win.m_wset(win.slot(c, 12), c, win.wide(id), 0, key, value))?
+}
+
+/// Where a program plays: its sound in general, and its calls. None is the default device.
+@derive(std.Eq, Show)
+pub struct Route { pub media: Option<str> = .None, pub calls: Option<str> = .None }
+
+/// Sends single programs to devices of their own, like "Volume mixer" in the Windows 11 settings.
+@derive(Copy)
+pub struct Routes { at: u64 }
+
+const PREFIX: str = "\\\\?\\SWD#MMDEVAPI#"
+const SUFFIX: str = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}"
+
+/// A text in the form of the newer parts of Windows. Has to be freed.
+priv fn hstring(s: str) -> u64 needs { win.Win } {
+    let w = win.wide(s)
+    let out: u64 = 0
+    let _ = win.Win.hstring(w, (w.len() - 1).to_u32(), mut out)
+    out
+}
+
+pub fn Routes.new() -> Routes needs { win.Win } fails { win.Fault } {
+    let name = hstring("Windows.Media.Internal.AudioPolicyConfig")
+    defer { let _ = win.Win.hstring_free(name) }
+    // Windows 11 and newer builds of 10, then older ones
+    let at: u64 = 0
+    if win.Win.factory(name, win.guid(0xAB3D4648, 0xE242, 0x459F, 0xB02F541C70306324), mut at) >= 0 { return Routes { at } }
+    win.sure(win.Win.factory(name, win.guid(0x2A59116D, 0x6C4F, 0x45E0, 0xA74F707E3FEF9258), mut at))?
+    Routes { at }
+}
+
+pub fn Routes.close(r: Routes) needs { win.Win } { win.release(r.at) }
+
+/// Only works once the program has opened a sound device. Windows remembers it for the next time the
+/// program starts.
+pub fn Routes.set(r: Routes, pid: u32, to: Route) needs { win.Win } fails { win.Fault } {
+    for role in 0u32..3 {
+        let device = if role == 2 { to.calls.clone() } else { to.media.clone() }
+        // a device that is off cannot be chosen, but it can stay chosen
+        if r.sent(pid, role) == device { continue }
+        // an empty text clears the route
+        let name = match device { .Some(id) => hstring("$PREFIX$id$SUFFIX"), .None => 0 }
+        let hr = win.Win.m_uuup(win.slot(r.at, 25), r.at, pid, 0, role, name)
+        let _ = win.Win.hstring_free(name)
+        win.sure(hr)?
+    }
+}
+
+/// The devices a program has been sent to.
+pub fn Routes.get(r: Routes, pid: u32) -> Route needs { win.Win } { Route { media: r.sent(pid, 1), calls: r.sent(pid, 2) } }
+
+fn Routes.sent(r: Routes, pid: u32, role: u32) -> Option<str> needs { win.Win } {
+    let h: u64 = 0
+    if win.Win.m_uuuo(win.slot(r.at, 26), r.at, pid, 0, role, mut h) < 0 || h == 0 { return .None }
+    let n: u32 = 0
+    let s = win.text_at(win.Win.hstring_text(h, mut n))
+    let _ = win.Win.hstring_free(h)
+    device_id(s)
+}
+
+/// Cuts the plain device id out of the long name routes are stored under.
+priv fn device_id(route: str) -> Option<str> {
+    if !route.starts_with(PREFIX) || !route.ends_with(SUFFIX) || route.len() < PREFIX.len() + SUFFIX.len() { return .None }
+    .Some(route[PREFIX.len()..route.len() - SUFFIX.len()].clone())
+}
+
+pub const USER: u64 = 0x80000001
+/// The list of programs and their devices that Windows keeps, one key each.
+const BOOK: str = "Software\\Microsoft\\Multimedia\\Audio\\DefaultEndpoint"
+
+/// A text in the registry, or nothing.
+pub fn registry_text(root: u64, key: str, value: str) -> Option<str> needs { win.Win } {
+    let b: Vec<u16> = Vec.filled(1024, 0)
+    let n: u32 = 2048
+    if win.Win.reg_text(root, win.wide(key), win.wide(value), 2, 0, mut b, mut n) != 0 { return .None }
+    .Some(win.text_of(b))
+}
+
+pub fn set_registry_text(root: u64, key: str, value: str, text: str) -> bool needs { win.Win } {
+    let w = win.wide(text)
+    win.Win.reg_set(root, win.wide(key), win.wide(value), 1, w, (w.len() * 2).to_u32()) == 0
+}
+
+/// Like `Routes.set`, for a program that isn't running and was sent to one of `from`. Windows has read the
+/// list already, so it only notices when it starts the next time.
+pub fn set_closed(exe: str, from: [str], to: Route) needs { win.Win } fails { win.Fault } {
+    let book: u64 = 0
+    let r = win.Win.reg_open(USER, win.wide(BOOK), 0, 0x2001F, mut book)
+    if r != 0 { fail win.Fault { code: (0x80070000 | r.to_u32()).to_i32() } }
+    defer { let _ = win.Win.reg_close(book) }
+    let i: u32 = 0
+    while true {
+        let b: Vec<u16> = Vec.filled(256, 0)
+        let n: u32 = 256
+        if win.Win.reg_key(book, i, mut b, mut n, 0, 0, 0, 0) != 0 { break }
+        i += 1
+        let key = win.text_of(b)
+        let entry = registry_text(book, key, "") ?? ""
+        if !is_same(entry, exe) { continue }
+        // the first number is the role, the second one the direction
+        for role in 0u64..3 {
+            let value = "00${role}_000"
+            let is = registry_text(book, key, value) ?? ""
+            let sent = device_id(is) ?? ""
+            if !from.any({ x => x == sent }) { continue }
+            match if role == 2 { to.calls.clone() } else { to.media.clone() } {
+                .Some(id) => { let _ = set_registry_text(book, key, value, "$PREFIX$id$SUFFIX") }
+                .None => {
+                    let _ = win.Win.reg_drop(book, win.wide(key), win.wide(value))
+                    let _ = win.Win.reg_drop(book, win.wide(key), win.wide("${value}_p"))
+                }
+            }
+        }
+    }
+}
+
+/// Whether an entry in the list is about this program. It says `\Device\HarddiskVolume2\...` instead of
+/// `C:\...`, and store apps go by the name of their package.
+fn is_same(entry: str, exe: str) -> bool {
+    let e = std.text.ascii_lower_str(entry)
+    let x = std.text.ascii_lower_str(exe)
+    if e.starts_with("\\device\\") {
+        let volume = e.find_from("\\", 8) catch { _ => return false }
+        let drive = x.find(":\\") catch { _ => return false }
+        return e[volume + 1..] == x[drive + 2..]
+    }
+    let family = e.clone()
+    if (try e.find("!")) is .Ok(at) { family = e[0..at].clone() }
+    let cut = family.rfind("_") catch { _ => return false }
+    x.contains("\\${family[0..cut]}_") && x.contains("_${family[cut + 1..]}\\")
+}

@@ -1,0 +1,91 @@
+/// A make-believe PC: devices, programs and settings for pictures and tests.
+namespace app
+
+priv fn thing_of(id: str, name: str, output: bool, active: bool, kind: audio.Kind) -> audio.Device {
+    let maker = name.split_once("(") catch { _ => return audio.Device { id: id.clone(), name: name.clone(), output, active, kind } }
+    audio.Device { id: id.clone(), name: name.clone(), maker: maker.after[0..maker.after.len() - 1].clone(), output, active, kind }
+}
+
+priv fn program(name: str, exe: str, channel: u64, active: bool, past: Option<str>) -> App {
+    App { key: "${std.text.ascii_lower_str(name)}.exe", exe: exe.clone(), name: name.clone(), channel, active, past: past.clone(), stays: false, movable: name != "System sounds", direct: false }
+}
+
+/// What the brain might say on a PC with a lot plugged in.
+pub fn demo_status() -> Status {
+    let devices: Vec<audio.Device> = [
+        thing_of("dac", "Speakers (USB DAC)", true, true, .Speakers)
+        thing_of("headset", "Headphones (Wireless Headset)", true, true, .Headphones)
+        thing_of("jack", "Speakers (Desk Microphone)", true, true, .Speakers)
+        thing_of("monitor", "Monitor 27 (NVIDIA High Definition Audio)", true, true, .Display)
+        thing_of("steam", "Speakers (Steam Streaming Speakers)", true, false, .Virtual)
+        thing_of("spdif", "Realtek Digital Output (Realtek(R) Audio)", true, false, .Digital)
+        thing_of("cable-in", "CABLE Input (VB-Audio Virtual Cable)", true, true, .Virtual)
+        thing_of("mic", "Microphone (Desk Microphone)", false, true, .Microphone)
+        thing_of("mic2", "Microphone (USB DAC)", false, true, .Microphone)
+        thing_of("cable-out", "CABLE Output (VB-Audio Virtual Cable)", false, true, .Virtual)
+    ]
+    let nowhere = "C:\\none.exe"
+    Status {
+        on: true
+        output: .Some("dac")
+        outputs: [.Some("dac"), .Some("dac"), .Some("dac"), .Some("dac")]
+        sinks: [.Some("steam"), .Some("spdif"), .Some("jack"), .None]
+        health: [.Fine, .Fine, .Fine, .Off]
+        output_health: .Fine
+        volume: Volume { level: 0.62 }
+        input: .Some("mic")
+        cable: .Some(devices[9].clone())
+        callers: ["Discord"]
+        mic_on: true
+        mic_open: true
+        mic_health: .Fine
+        apps: [
+            program("Space Shooter", nowhere, GAME, true, .None)
+            program("Discord", nowhere, CHAT, true, .None)
+            program("Spotify", nowhere, MEDIA, true, .None)
+            program("Microsoft Edge", "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", MEDIA, false, .None)
+            program("Steam", "C:\\Program Files (x86)\\Steam\\steam.exe", GAME, false, .None)
+            program("Puzzle Game", nowhere, GAME, false, .Some("headset"))
+            program("System sounds", "system sounds", GAME, false, .None)
+        ]
+        devices
+    }
+}
+
+/// Settings with something in every corner.
+pub fn demo_settings() -> Settings {
+    let known = sounds()
+    let s = Settings { power: true, welcomed: true, latency: 0, chatmix: 0.2, order: ["dac"], favourites: ["More bass", "steps"] }
+    let mega = Sound {
+        bands: [
+            dsp.Band.new(.LowShelf, 62.0, 9.0, 0.8), dsp.Band.new(.Peak, 34.0, 4.5, 1.1), dsp.Band.new(.Peak, 240.0, -4.0, 0.9)
+            dsp.Band.new(.Peak, 2900.0, 3.2, 1.2), dsp.Band.new(.Peak, 6100.0, -2.4, 3.0), dsp.Band.new(.HighShelf, 9800.0, 5.0, 0.7)
+        ]
+        tone: Tone { v: [2.0, 0.0, 1.5] }
+        preamp: -6.5
+        spatial: Spatial { on: true }
+    }
+    s.channels[GAME].tune = Tune { sound: Sound { preamp: -4.0, ..mega.clone() }, preset: .Some("More bass") }
+    s.channels[CHAT].tune = Tune { sound: known[7].sound.clone(), preset: .Some("speech") }
+    s.channels[MEDIA].tune = Tune { sound: known[4].sound.clone(), preset: .Some("bright") }
+    s.channels[MEDIA].sink = .Some("jack")
+    s.channels[MEDIA].volume = 0.74
+    s.sounds = [SavedSound { name: "More bass", sound: mega }, SavedSound { name: "Ranked", sound: known[6].sound.clone() }]
+    s.mic.on = true
+    let iem = Profile {
+        name: "In-ears"
+        bands: [
+            dsp.Band.new(.LowShelf, 105.0, -2.1, 0.7), dsp.Band.new(.Peak, 210.0, -1.8, 0.8), dsp.Band.new(.Peak, 1300.0, 1.4, 1.4), dsp.Band.new(.Peak, 3300.0, -2.6, 1.8)
+            dsp.Band.new(.Peak, 5400.0, 3.1, 3.2), dsp.Band.new(.Peak, 8200.0, -4.2, 4.0), dsp.Band.new(.HighShelf, 10000.0, 2.7, 0.7)
+        ]
+        preamp: -3.2
+    }
+    s.outputs.ids = ["dac", "old"]
+    s.outputs.v = [
+        OutputCfg { windows_name: "Speakers (USB DAC)", name: .Some("Headphone DAC"), auto: true, profiles: [Profile {}, iem, Profile { name: "Studio headphones" }], current: 1 }
+        OutputCfg { windows_name: "Headphones (Bluetooth Headphones)" }
+    ]
+    s.inputs.ids = ["mic"]
+    s.inputs.v = [InputCfg { windows_name: "Microphone (Desk Microphone)", tune: VoiceTune { sound: Voice { gate_on: true, preamp: 6.0, ..voices()[2].sound.clone() }, preset: .Some("radio") } }]
+    s
+}

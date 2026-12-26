@@ -1,0 +1,216 @@
+/// Which programs are making or recording sound, and where.
+namespace audio
+
+/// One program on one device.
+@derive(std.Eq)
+pub struct Session {
+    pub pid: u32
+    pub exe: str
+    pub device: str
+    /// Has a stream running, even if it is silent.
+    pub active: bool
+}
+
+/// Belongs to Windows' own notification sounds.
+pub const SYSTEM: str = "system sounds"
+
+/// Remembers what it has already looked up about programs.
+pub struct Programs { paths: Map<u32, str>, names: Map<str, str> }
+
+pub fn Programs.new() -> Programs { Programs { paths: Map.new(), names: Map.new() } }
+
+const RUNNING: u32 = 1
+const EXPIRED: u32 = 2
+
+/// Goes through the sessions on a device. `f` gets the control of each one, which is released afterwards.
+priv fn each_session(d: Devices, id: str, f: |u64| -> ()) needs { win.Win } {
+    let m = d.manager(id) catch { _ => return () }
+    defer win.release(m)
+    let list: u64 = 0
+    if win.Win.m_o64(win.slot(m, 5), m, mut list) < 0 { return () }
+    defer win.release(list)
+    let n: u32 = 0
+    let _ = win.Win.m_o32(win.slot(list, 3), list, mut n)
+    for i in 0..n {
+        let s: u64 = 0
+        if win.Win.m_uo(win.slot(list, 4), list, i, mut s) < 0 { continue }
+        if (try win.ask(s, IID_CONTROL2)) is .Ok(c) {
+            f(c)
+            win.release(c)
+        }
+        win.release(s)
+    }
+}
+
+priv fn state_of(c: u64) -> u32 needs { win.Win } {
+    let v: u32 = EXPIRED
+    let _ = win.Win.m_o32(win.slot(c, 3), c, mut v)
+    v
+}
+priv fn pid_of(c: u64) -> u32 needs { win.Win } {
+    let v: u32 = 0
+    let _ = win.Win.m_o32(win.slot(c, 14), c, mut v)
+    v
+}
+
+/// Everything with a sound session on the given devices, except ourselves and the audio service.
+pub fn Programs.sessions(mut p: Programs, d: Devices, ids: [str]) -> Vec<Session> needs { win.Win } {
+    let out: Vec<Session> = []
+    let own = win.Win.own_pid()
+    for id in ids {
+        each_session(d, id) { c =>
+            let state = state_of(c)
+            let system = win.Win.m0(win.slot(c, 15), c) == 0
+            let pid = if system { 0 } else { pid_of(c) }
+            if state != EXPIRED && pid != own && (system || pid != 0) {
+                let exe = if system { SYSTEM.clone() } else { p.path(pid) }
+                if exe != "" && !std.text.ascii_lower_str(exe).ends_with("\\audiodg.exe") {
+                    out.push(Session { pid, exe, device: id.clone(), active: state == RUNNING })
+                }
+            }
+        }
+    }
+    // numbers of programs that ended get reused
+    p.paths.retain { pid, _ => out.any { s => s.pid == pid } }
+    out
+}
+
+fn Programs.path(mut p: Programs, pid: u32) -> str needs { win.Win } {
+    if p.paths.lookup(pid) is .Some(s) { return s }
+    let s = exe_path(pid)
+    let _ = p.paths.insert(pid, s.clone())
+    s
+}
+
+/// A name people know the program by.
+pub fn Programs.name(mut p: Programs, exe: str) -> str needs { win.Win } {
+    if p.names.lookup(exe) is .Some(s) { return s }
+    let s = description(exe) ?? file_name(exe)
+    let _ = p.names.insert(exe.clone(), s.clone())
+    s
+}
+
+/// Someone other than us is recording from this device right now.
+pub fn is_recorded(d: Devices, id: str) -> bool needs { win.Win } {
+    let own = win.Win.own_pid()
+    let any = false
+    each_session(d, id) { c => if state_of(c) == RUNNING && pid_of(c) != own { any = true } }
+    any
+}
+
+/// Sonar's plugin runs inside Windows' own sound service. It plays whatever goes into Sonar's devices on the
+/// real output, and keeps doing so after Sonar was closed. Next to us that makes two of everything, a few
+/// hundredths of a second apart, which sounds like a reverb. It has a sound session for each of its
+/// devices, and their names differ in one number, which is returned if this is one of them.
+fn copy_number(session: str) -> Option<u32> {
+    let all = std.text.ascii_upper_str(session)
+    let at = all.find("{1E8A0") catch { _ => return .None }
+    let rest = all[at + 6..]
+    if rest.len() < 1 || !rest[1..].starts_with("00-A28B-41C0-9BAF-328F7BEF863A}") { return .None }
+    let c = rest.byte(0).to_u32()
+    if c >= 48 && c <= 57 { .Some(c - 48) } else if c >= 65 && c <= 70 { .Some(c - 55) } else { .None }
+}
+
+/// Goes through what Sonar's plugin plays on an output: `f` gets the number and the volume control.
+priv fn each_copy(d: Devices, output: str, f: |u32, u64| -> ()) needs { win.Win } {
+    each_session(d, output) { c =>
+        let p: u64 = 0
+        let _ = win.Win.m_o64(win.slot(c, 12), c, mut p)
+        if copy_number(win.take_text(p)) is .Some(number) {
+            if state_of(c) != EXPIRED {
+                if (try win.ask(c, win.guid(0x87CE5498, 0x68D6, 0x44E5, 0x92156DA47EF883D8))) is .Ok(v) {
+                    f(number, v)
+                    win.release(v)
+                }
+            }
+        }
+    }
+}
+
+/// The numbers of the sessions Sonar's plugin has on an output, and whether they are muted.
+pub fn copies(d: Devices, output: str) -> Vec<(u32, bool)> needs { win.Win } {
+    let out: Vec<(u32, bool)> = []
+    each_copy(d, output) { number, v =>
+        let muted: u32 = 0
+        if win.Win.m_o32(win.slot(v, 6), v, mut muted) >= 0 { out.push((number, muted != 0)) }
+    }
+    out
+}
+
+/// Mutes one of them or brings it back. False if it isn't there.
+pub fn mute_copy(d: Devices, output: str, number: u32, muted: bool) -> bool needs { win.Win } {
+    let seen = false
+    let done = true
+    each_copy(d, output) { n, v =>
+        if n == number {
+            seen = true
+            if win.Win.m_up(win.slot(v, 5), v, if muted { 1 } else { 0 }, 0) < 0 { done = false }
+        }
+    }
+    seen && done
+}
+
+priv fn exe_path(pid: u32) -> str needs { win.Win } {
+    let h = win.Win.process_open(0x1000, 0, pid)
+    if h == 0 { return "" }
+    defer { let _ = win.Win.close(h) }
+    let b: Vec<u16> = Vec.filled(1024, 0)
+    let n: u32 = 1024
+    if win.Win.process_path(h, 0, mut b, mut n) == 0 { "" } else { win.text_of(b) }
+}
+
+/// The file name without folder and ".exe", first letter capitalized.
+pub fn file_name(exe: str) -> str {
+    let from: u64 = 0
+    for i in 0..exe.len() {
+        if exe.byte(i) == 92 || exe.byte(i) == 47 { from = i + 1 }
+    }
+    let n = exe[from..].clone()
+    if std.text.ascii_lower_str(n).ends_with(".exe") { n = n[0..n.len() - 4].clone() }
+    if n == "" { return n }
+    if n.byte(0) >= 128 { return n }
+    let first = std.text.ascii_upper_str(n[0..1].clone())
+    "$first${n[1..]}"
+}
+
+priv fn description(exe: str) -> Option<str> needs { win.Win } {
+    let file = win.wide(exe)
+    let zero: u32 = 0
+    let size = win.Win.version_size(file, mut zero)
+    if size == 0 { return .None }
+    let data: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    if win.Win.version_read(file, 0, size, mut data) == 0 { return .None }
+    let p: u64 = 0
+    let n: u32 = 0
+    if win.Win.version_find(data, win.wide("\\VarFileInfo\\Translation"), mut p, mut n) == 0 || n < 4 { return .None }
+    let lang: [u16; 2] = [0; 2]
+    let _ = win.Win.get_words(mut lang, p, 4)
+    let code = "${win.hex(lang[0].to_u32())[4..]}${win.hex(lang[1].to_u32())[4..]}"
+    for key in ["FileDescription", "ProductName"] {
+        if win.Win.version_find(data, win.wide("\\StringFileInfo\\$code\\$key"), mut p, mut n) == 0 || n < 2 { continue }
+        let w: Vec<u16> = Vec.filled(n.to_u64(), 0)
+        let _ = win.Win.get_words(mut w, p, n.to_u64() * 2)
+        let s = win.text_of(w).trim().clone()
+        // some descriptions are whole sentences
+        if s != "" && s.len() <= 40 { return .Some(s) }
+    }
+    .None
+}
+
+/// Goes through all running programs until `f` has seen enough. True if it has. `f` gets the number of the
+/// program, that of the one that started it, and its file name.
+pub fn all_programs(f: |u32, u32, str| -> bool) -> bool needs { win.Win } {
+    let h = win.Win.snapshot(2, 0)
+    if h == 0xFFFFFFFFFFFFFFFF { return false }
+    defer { let _ = win.Win.close(h) }
+    let e: Vec<u8> = Vec.filled(568, 0)
+    win.put32(mut e, 0, 568)
+    let more = win.Win.snapshot_first(h, mut e) != 0
+    while more {
+        let name: Vec<u16> = []
+        for i in 0u64..260 { name.push(win.get16(e, 44 + i * 2)) }
+        if f(win.get32(e, 8), win.get32(e, 32), win.text_of(name)) { return true }
+        more = win.Win.snapshot_next(h, mut e) != 0
+    }
+    false
+}

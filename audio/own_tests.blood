@@ -1,0 +1,25 @@
+/// Our own devices, as far as they can be checked without installing any.
+namespace audio
+
+test "only our own are ours" {
+    assert(part_of("{1}.ROOT\\TIZBAS\\0000") == .Some(0) && part_of("{1}.Root\\Tizbas\\0004") == .Some(4))
+    for other in ["{1}.ROOT\\TIZBAS\\0005", "{1}.ROOT\\STEAMSTREAMINGSPEAKERS\\0000", "{1}.ROOT\\TIZBAS\\", ""] { assert(part_of(other) is .None) }
+    assert(part_of(place(3)) == .Some(3))
+}
+
+test "names say what is for others" {
+    assert(label(0, true) == "Tizbas - Gaming" && label(0, false) == "Tizbas - Gaming (internal)")
+    assert(label(4, true) == "Tizbas - Microphone (internal)" && label(4, false) == "Tizbas - Microphone")
+}
+
+test "results survive the exit code" {
+    let all: Vec<Option<Trouble>> = [.None, .Some(.Refused), .Some(.NoDriver), .Some(.NoMic), .Some(.Failed)]
+    for r in all { assert(read_code(code_of(r)) == r) }
+    assert(read_code(0xC0000005) == .Some(.Failed))
+}
+
+test "hardware ids end with two zeros" {
+    let w = hardware()
+    assert(w.len() == HARDWARE.len() + 2 && w[0] == 0x52)
+    assert(w[w.len() - 1] == 0 && w[w.len() - 2] == 0 && w[w.len() - 3] != 0)
+}

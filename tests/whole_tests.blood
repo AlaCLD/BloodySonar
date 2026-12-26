@@ -1,0 +1,147 @@
+/// The real window together with the brain, on a make-believe PC. Nobody gets to see the window.
+namespace app
+
+struct Opening { brain: Brain, start: ui.Start }
+
+fn window_side(move x: Opening) -> str needs { win.Win, std.sys.Threads } {
+    let Opening { brain, start } = x
+    match try ui.run_window(start, move brain) {
+        .Ok(_) => ""
+        .Err(e) => e.message()
+    }
+}
+
+/// The window of this very program.
+fn own_window() -> u64 needs { win.Win } {
+    for _ in 0u64..400 {
+        let h = win.Win.window_find(win.wide(ui.class_name()), 0)
+        let pid: u32 = 0
+        if h != 0 { let _ = win.Win.window_pid(h, mut pid) }
+        if h != 0 && pid == win.Win.own_pid() { return h }
+        win.Win.sleep(10)
+    }
+    0
+}
+
+fn until(good: || -> bool) -> bool needs { win.Win } {
+    for _ in 0u64..400 {
+        if good() { return true }
+        win.Win.sleep(10)
+    }
+    false
+}
+
+struct Hands { brain: Brain, resumes: bool }
+
+/// Plays the user.
+fn user_side(move x: Hands) -> str needs { win.Win } {
+    let Hands { brain, resumes } = x
+    let said = ""
+    let h = own_window()
+    if h == 0 { said = "no window," }
+    if resumes {
+        // started with Windows: only the icon, and it goes on where it was
+        if !until({ => brain.status().on }) { said = "$said did not go on," }
+        if win.Win.window_visible(h) != 0 { said = "$said is in the way," }
+    } else {
+        if !until({ => win.Win.window_visible(h) != 0 }) { said = "$said never showed," }
+        win.Win.sleep(400)
+        // the big switch
+        let at: u64 = 46 | (757 << 16)
+        for (msg, w) in [(0x0200u32, 0u64), (0x0201u32, 1u64), (0x0202u32, 0u64)] {
+            let _ = win.Win.message_post(h, msg, w, at)
+            win.Win.sleep(60)
+        }
+        if !until({ => brain.status().on }) { said = "$said not on," }
+        // while it is on, closing only puts the window away
+        let _ = win.Win.message_post(h, 0x0010, 0, 0)
+        if !until({ => win.Win.window_visible(h) == 0 }) { said = "$said not hidden," }
+        win.Win.sleep(200)
+        if !brain.status().on || brain.is_done() { said = "$said off after hiding," }
+        let _ = win.Win.message_post(h, win.SHOW, 0, 0)
+        if !until({ => win.Win.window_visible(h) != 0 }) { said = "$said did not come back," }
+        win.Win.sleep(200)
+    }
+    // Windows shuts down
+    let _ = win.Win.message_post(h, 0x0016, 1, 0)
+    if !until({ => brain.is_done() }) {
+        said = "$said nothing put back,"
+        brain.send(.Quit)
+    }
+    if !until({ => win.Win.window_exists(h) == 0 }) { said = "$said the window stayed," }
+    brain.close()
+    said
+}
+
+/// The two threads next to the brain.
+struct Company { front: Option<std.sys.Thread<str>>, user: Option<std.sys.Thread<str>> }
+
+fn whole_file(resumes: bool) -> str needs { win.Win } { "${win.folder()}\\whole-$resumes.json" }
+
+fn whole_settings(resumes: bool) -> Settings {
+    let s = settings()
+    s.power = resumes
+    s.welcomed = true
+    s.window = .Some([100, 100, 1256, 859])
+    s
+}
+
+fn company(brain: Brain, resumes: bool) -> Company needs { win.Win, std.sys.Threads } {
+    win.make_folder(win.folder())
+    win.delete_file(whole_file(resumes))
+    let start = ui.Start { tray: resumes, quiet: true, settings: whole_settings(resumes), file: whole_file(resumes) }
+    let c = Company { front: .None, user: .None }
+    match std.sys.Thread.spawn(move Opening { brain: brain.share(), start }, std.sys.Thread.Options {}, { move x => window_side(move x) }) {
+        .Ok(t) => { join_said(std.mem.replace(mut c.front, .Some(t))) }
+        .Err(e) => e.arg.brain.close()
+    }
+    match std.sys.Thread.spawn(move Hands { brain: brain.share(), resumes }, std.sys.Thread.Options {}, { move x => user_side(move x) }) {
+        .Ok(t) => { join_said(std.mem.replace(mut c.user, .Some(t))) }
+        .Err(e) => {
+            e.arg.brain.close()
+            // nobody else would
+            brain.send(.Quit)
+        }
+    }
+    c
+}
+
+fn join_said(move t: Option<std.sys.Thread<str>>) -> str { match t {
+    .Some(t) => t.join()
+    .None => "no thread"
+} }
+
+/// Both have to be content, Windows as it was before, and the settings on the disk.
+fn all_well(move c: Company, end: Pc, resumes: bool) -> str needs { win.Win } {
+    let Company { front, user } = c
+    let said = "${join_said(move user)}${join_said(move front)}"
+    if end.memory.on || end.is_active("steam") { said = "$said not everything is back," }
+    let saved = Settings.load(whole_file(resumes))
+    if !saved.power { said = "$said forgot that it was on," }
+    if saved.window != whole_settings(resumes).window { said = "$said lost its place ${saved.window}," }
+    said
+}
+
+test "the window, the brain and Windows get along" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let b = Brain.new()?
+        let f = std.sync.Mutex.new(move pc())
+        let c = company(b, false)
+        provide { World.Fake(f) } { b.think(whole_settings(false), false) }
+        b.close()
+        let said = all_well(move c, std.sync.Mutex.into_inner(move f), false)
+        assert(said == "")
+    } }
+}
+
+test "started with Windows it goes on where it was" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let b = Brain.new()?
+        let f = std.sync.Mutex.new(move pc())
+        let c = company(b, true)
+        provide { World.Fake(f) } { b.think(whole_settings(true), false) }
+        b.close()
+        let said = all_well(move c, std.sync.Mutex.into_inner(move f), true)
+        assert(said == "")
+    } }
+}

@@ -1,0 +1,279 @@
+/// Keeps loud settings loud without crackling.
+///
+/// Two stages. The bass guard turns down only the low end when a big bass boost asks for more than
+/// the speakers' full scale, so voices and highs don't pump with every kick. The limiter then looks
+/// 1.5 ms ahead and eases the level down before a peak arrives, including peaks that only appear
+/// between samples. It takes its time to come back: not between the waves of deep bass, which would
+/// sound rough, and not while a sound dies away, which would make its room as loud as itself.
+namespace dsp
+
+const TP_TAPS: u64 = 12
+/// How loud the bass may be in any case, as a share of the rest or of full scale.
+const BASS_SHARE: f32 = 0.85
+/// Peaks closer together than this many seconds count as one, so that the level doesn't follow the single
+/// waves of deep bass, which would sound rough.
+const HOLD: f64 = 0.017
+
+/// Estimates the wave between samples at 1/4, 1/2 and 3/4.
+priv struct TruePeak {
+    fir: [[f32; 12]; 3]
+    hist: [[f32; 24]; 8]
+    at: u64
+}
+
+/// How many samples behind the newest one the answer is.
+const TP_DELAY: u64 = 6
+
+priv fn true_peak_new() -> TruePeak {
+    let fir: [[f32; 12]; 3] = [[0.0; 12]; 3]
+    for p in 0..3 {
+        let frac = (p + 1).to_f64() / 4.0
+        let sum: f64 = 0.0
+        let v: [f64; 12] = [0.0; 12]
+        for i in 0..TP_TAPS {
+            let t = i.to_f64() - 5.0 - frac
+            v[i] = (PI * t).sin() / (PI * t) * sq((PI * t / 6.5).cos())
+            sum += v[i]
+        }
+        for i in 0..TP_TAPS { fir[p][i] = (v[i] / sum).to_f32() }
+    }
+    TruePeak { fir, hist: [[0.0; 24]; 8], at: 0 }
+}
+
+@inline
+priv fn tp_push(mut t: TruePeak, ch: u64, x: f32) -> f32 {
+    t.hist[ch][t.at] = x
+    t.hist[ch][t.at + TP_TAPS] = x
+    // oldest first
+    let from = t.at + 1
+    let peak = t.hist[ch][from + 5].abs().max(t.hist[ch][from + 6].abs())
+    // between samples only matters when the samples themselves are near the top
+    if peak > 0.4 { between(t, ch, from, peak) } else { peak }
+}
+
+priv fn between(t: TruePeak, ch: u64, from: u64, top: f32) -> f32 {
+    let peak = top
+    for p in 0..3 {
+        let s: f32 = 0.0
+        for i in 0..TP_TAPS { s += t.fir[p][i] * t.hist[ch][from + i] }
+        peak = peak.max(s.abs())
+    }
+    peak
+}
+
+@inline
+priv fn tp_advance(mut t: TruePeak) { t.at = if t.at + 1 == TP_TAPS { 0 } else { t.at + 1 } }
+
+/// Largest value in a sliding window.
+priv struct SlidingMax {
+    when: Vec<u64>
+    items: Vec<f32>
+    head: u64
+    count: u64
+    window: u64
+    n: u64
+}
+
+priv fn sliding_new(window: u64) -> SlidingMax {
+    SlidingMax { when: Vec.filled(window + 1, 0), items: Vec.filled(window + 1, 0.0), head: 0, count: 0, window, n: 0 }
+}
+
+@inline
+priv fn wrap(i: u64, cap: u64) -> u64 { if i >= cap { i - cap } else { i } }
+
+@inline
+priv fn sliding_push(mut m: SlidingMax, x: f32) -> f32 {
+    let cap = m.items.len()
+    while m.count > 0 && m.items[wrap(m.head + m.count - 1, cap)] <= x { m.count -= 1 }
+    if m.count > 0 && m.when[m.head] + m.window <= m.n {
+        m.head = wrap(m.head + 1, cap)
+        m.count -= 1
+    }
+    let end = wrap(m.head + m.count, cap)
+    m.when[end] = m.n
+    m.items[end] = x
+    m.count += 1
+    m.n += 1
+    m.items[m.head]
+}
+
+/// Moving average.
+priv struct Boxcar { buf: Vec<f32>, at: u64, sum: f64 }
+
+priv fn boxcar_new(n: u64) -> Boxcar { Boxcar { buf: Vec.filled(std.num.max(n, 1), 0.0), at: 0, sum: 0.0 } }
+
+@inline
+priv fn boxcar_push(mut b: Boxcar, x: f32) -> f32 {
+    b.sum += x.to_f64() - b.buf[b.at].to_f64()
+    b.buf[b.at] = x
+    b.at += 1
+    if b.at == b.buf.len() {
+        b.at = 0
+        // start the running sum afresh so rounding can never build up
+        b.sum = 0.0
+        for v in b.buf { b.sum += v.to_f64() }
+    }
+    (b.sum / b.buf.len().to_f64()).to_f32()
+}
+
+pub struct Limiter {
+    ceiling: f32
+    /// One row per channel.
+    delay: Vec<Vec<f32>>
+    size: u64
+    at: u64
+    tp: TruePeak
+    max: SlidingMax
+    wave: SlidingMax
+    tail: Tail
+    smooth_a: Boxcar
+    smooth_b: Boxcar
+    flash: f32
+    /// Samples until the level may go up again.
+    pause: u32
+    left: u32
+    fast: f32
+    slow: f32
+    k_flash: f32
+    k_fast_up: f32
+    k_fast_down: f32
+    k_slow_up: f32
+    k_slow_down: f32
+    // bass guard
+    guard: bool
+    split: [[[f32; 2]; 8]; 2]
+    split_g: f32
+    bass: Peaks
+    bass_tail: Tail
+    rest: Peaks
+    /// Most the level was pulled down since last asked, in dB.
+    pub reduction: f32
+}
+
+pub fn Limiter.new(rate: f64, ceiling_db: f32, look_ms: f64, guard: bool) -> Limiter {
+    let look = std.num.max((rate * look_ms * 1e-3).to_u64(), 8)
+    let half = look / 2
+    let delay: Vec<Vec<f32>> = Vec.with_capacity(MAX_CH)
+    for _ in 0..MAX_CH { delay.push(Vec.filled(look + TP_DELAY, 0.0)) }
+    Limiter {
+        ceiling: db_to_lin(ceiling_db)
+        delay: move delay
+        size: look + TP_DELAY
+        at: 0
+        tp: true_peak_new()
+        max: sliding_new(look + 1)
+        wave: sliding_new(look + 1 + (HOLD * rate).to_u64())
+        tail: Tail.new(rate)
+        smooth_a: boxcar_new(half)
+        smooth_b: boxcar_new(look - half)
+        flash: 0.0
+        pause: (MOMENT * rate).to_u32()
+        left: 0
+        fast: 0.0
+        slow: 0.0
+        k_flash: one_pole(0.012, rate).to_f32()
+        k_fast_up: one_pole(0.008, rate).to_f32()
+        k_fast_down: one_pole(0.07, rate).to_f32()
+        k_slow_up: one_pole(0.08, rate).to_f32()
+        k_slow_down: one_pole(0.6, rate).to_f32()
+        guard
+        split: [[[0.0; 2]; 8]; 2]
+        split_g: (PI * 200.0 / rate).tan().to_f32()
+        bass: Peaks.new(0.002, MOMENT, 0.25, rate)
+        bass_tail: Tail.new(rate)
+        rest: Peaks.new(0.0, 0.01, 0.4, rate)
+        reduction: 0.0
+    }
+}
+
+/// Delay in samples.
+pub fn Limiter.latency(l: Limiter) -> u64 { l.size }
+
+@derive(Copy)
+priv struct Split { a1: f32, a2: f32, a3: f32, k: f32 }
+
+/// Splits the sound into low, middle and high parts that add back up to exactly the input. Gives the low
+/// and the middle one.
+@inline(always)
+priv fn split_part(p: Split, mut s: [f32; 2], x: f32) -> (f32, f32) {
+    let v3 = x - s[1]
+    let mid = p.a1 * s[0] + p.a2 * v3
+    let low = s[1] + p.a2 * s[0] + p.a3 * v3
+    s[0] = 2.0 * mid - s[0]
+    s[1] = 2.0 * low - s[1]
+    (low, p.k * mid)
+}
+
+/// Turns the low end down when there is no room for it beside the rest: a shelf in two halves, so it
+/// is steep enough to leave voices alone. While everything fits it changes nothing at all.
+priv fn guard_bass(mut l: Limiter, mut b: Block) {
+    let g = l.split_g
+    let k = SQRT_2
+    let a1 = 1.0 / (1.0 + g * (g + k))
+    let p = Split { a1, a2: g / (1.0 + g * (g + k)), a3: g * g / (1.0 + g * (g + k)), k }
+    let lows: [f32; 8] = [0.0; 8]
+    let mids: [f32; 8] = [0.0; 8]
+    for i in 0..b.len {
+        let sum: f32 = 0.0
+        for c in 0..b.chans {
+            let (low, mid) = split_part(p, mut l.split[0][c], b.data[c][i])
+            lows[c] = low
+            mids[c] = mid
+            // low and middle together follow the bass without a delay, and what leaks in of the
+            // voices is too little to matter here
+            sum = sum.max((low + mid).abs())
+        }
+        let go = l.bass_tail.push(sum)
+        let bass = l.bass.follow(sum, go)
+        let rest = l.rest.level
+        let room = (l.ceiling - rest).max(BASS_SHARE * l.ceiling.max(rest))
+        let q = if bass > room { (room / bass).sqrt().sqrt() } else { 1.0 }
+        let kl = 1.0 - q * q
+        let km = 1.0 - q
+        let high: f32 = 0.0
+        for c in 0..b.chans {
+            let x = b.data[c][i] - kl * lows[c] - km * mids[c]
+            let (low, mid) = split_part(p, mut l.split[1][c], x)
+            high = high.max((x - low - mid).abs())
+            b.data[c][i] = x - kl * low - km * mid
+        }
+        let _ = l.rest.push(high)
+    }
+}
+
+pub fn Limiter.process(mut l: Limiter, mut b: Block) {
+    if l.guard { guard_bass(mut l, mut b) }
+    for i in 0..b.len {
+        let peak: f32 = 0.0
+        for c in 0..b.chans { peak = peak.max(tp_push(mut l.tp, c, b.data[c][i])) }
+        tp_advance(mut l.tp)
+        // everything below is in dB of reduction
+        let need = if peak > l.ceiling { 20.0 * (peak / l.ceiling).log10() } else { 0.0 }
+        let held = sliding_push(mut l.max, need)
+        let free = l.tail.push(peak)
+        l.left = if held >= l.fast { l.pause } else if l.left > 0 { l.left - 1 } else { 0 }
+        let go = if l.left > 0 { 0.0 } else { free }
+        let wave = sliding_push(mut l.wave, need)
+        l.flash = if wave > l.flash { wave } else { l.flash + (wave - l.flash) * l.k_flash }
+        l.fast += (held - l.fast) * (if held > l.fast { l.k_fast_up } else { l.k_fast_down * go })
+        l.slow += (held - l.slow) * (if held > l.slow { l.k_slow_up } else { l.k_slow_down * go })
+        let half = boxcar_push(mut l.smooth_a, l.flash.max(l.fast).max(l.slow))
+        let r = boxcar_push(mut l.smooth_b, half)
+        let g = if r > 1e-5 { (-r * LN_10 * 0.05).exp() } else { 1.0 }
+        l.reduction = l.reduction.max(r)
+
+        for c in 0..b.chans {
+            let x = b.data[c][i]
+            b.data[c][i] = l.delay[c][l.at] * g
+            l.delay[c][l.at] = x
+        }
+        l.at += 1
+        if l.at == l.size { l.at = 0 }
+    }
+}
+
+pub fn Limiter.take_reduction(mut l: Limiter) -> f32 {
+    let r = l.reduction
+    l.reduction = 0.0
+    r
+}

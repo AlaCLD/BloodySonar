@@ -1,0 +1,321 @@
+/// Finding out what can play and record sound on this PC.
+namespace audio
+
+@derive(std.Eq)
+pub struct Device {
+    pub id: str = ""
+    /// The name Windows shows, such as "Speakers (USB DAC)".
+    pub name: str = ""
+    /// The two halves of it.
+    pub label: str = ""
+    pub maker: str = ""
+    pub output: bool = true
+    /// False if it is switched off in Windows' sound settings.
+    pub active: bool = true
+    pub kind: Kind = .Speakers
+}
+
+@derive(Copy, std.Eq)
+pub enum Kind {
+    Speakers
+    Headphones
+    Microphone
+    /// A monitor or TV over HDMI or DisplayPort.
+    Display
+    /// An optical or coaxial socket.
+    Digital
+    /// Exists only in software.
+    Virtual
+    /// One of the SteelSeries Sonar devices, which play into the real speakers by themselves.
+    Sonar
+    /// One of our own, for this channel or, with the number after those, for the microphone.
+    Own(u64)
+}
+
+pub fn Kind.is_own(k: Kind) -> bool { k is .Own(_) }
+
+/// How well a device works as a silent place for programs to play into: 3 never makes a sound, 2 is a
+/// socket that usually has nothing plugged in, 1 only if the user says so, because somebody may be
+/// listening to it, and 0 is no such place at all.
+pub fn Device.sink_fit(d: Device) -> u64 {
+    if !d.output || d.kind == .Sonar || d.kind == .Own(MIC) { return 0 }
+    match d.kind {
+        .Virtual | .Own(_) => 3
+        .Digital => 2
+        _ => 1
+    }
+}
+
+/// The name without its second half where that only says the same again.
+pub fn Device.short(d: Device) -> str {
+    if (d.kind == .Sonar || d.kind.is_own()) && d.label != "" { d.label.clone() } else { d.name.clone() }
+}
+
+const CLS_ENUMERATOR: win.Guid = win.guid(0xBCDE0395, 0xE52F, 0x467C, 0x8E3DC4579291692E)
+const IID_ENUMERATOR: win.Guid = win.guid(0xA95664D2, 0x9614, 0x4F35, 0xA746DE8DB63617E6)
+const IID_ENDPOINT: win.Guid = win.guid(0x1BE09788, 0x6894, 0x4089, 0x85869A2A6C265AC5)
+const IID_VOLUME: win.Guid = win.guid(0x5CDF2C82, 0x841E, 0x4546, 0x9722_0CF74078229A)
+const IID_MANAGER: win.Guid = win.guid(0x77AA99A0, 0x1BD6, 0x484F, 0x8BC72C654C9A9B6F)
+
+// properties of a device: a group and a number
+const ABOUT_DEVICE: win.Guid = win.guid(0xA45C254E, 0xDF1C, 0x4EFD, 0x802067D146A850E0)
+const NAME: [u32; 5] = win.key(ABOUT_DEVICE, 14)
+const LABEL: [u32; 5] = win.key(ABOUT_DEVICE, 2)
+const BUS: [u32; 5] = win.key(ABOUT_DEVICE, 24)
+const MAKER_NAME: [u32; 5] = win.key(win.guid(0x026E516E, 0xB814, 0x414B, 0x83CD856D6FEF4822), 2)
+const FORM: [u32; 5] = win.key(win.guid(0x1DA5D803, 0xD492, 0x4EDD, 0x8C23E0C0FFEE7F0E), 0)
+
+@derive(Copy)
+pub struct Devices { pub all: u64 }
+
+pub fn Devices.new() -> Devices needs { win.Win } fails { win.Fault } {
+    let all: u64 = 0
+    win.sure(win.Win.com_new(CLS_ENUMERATOR, 0, ALL, IID_ENUMERATOR, mut all))?
+    Devices { all }
+}
+
+pub fn Devices.close(d: Devices) needs { win.Win } { win.release(d.all) }
+
+/// Everything that is plugged in, including what is switched off in Windows' settings.
+pub fn Devices.list(d: Devices) -> Vec<Device> needs { win.Win } {
+    let out: Vec<Device> = []
+    let found: u64 = 0
+    // playing and recording, switched on and off
+    if win.Win.m_uuo(win.slot(d.all, 3), d.all, 2, 3, mut found) < 0 { return out }
+    defer win.release(found)
+    let n: u32 = 0
+    let _ = win.Win.m_o32(win.slot(found, 3), found, mut n)
+    for i in 0..n {
+        let one: u64 = 0
+        if win.Win.m_uo(win.slot(found, 4), found, i, mut one) < 0 { continue }
+        if read_device(one) is .Some(dev) { out.push(move dev) }
+        win.release(one)
+    }
+    out.sort_by { a, b => if a.output != b.output { b.output.cmp(a.output) } else { a.name.cmp(b.name) } }
+    out
+}
+
+/// Has to be released.
+pub fn Devices.get(d: Devices, id: str) -> u64 needs { win.Win } fails { win.Fault } {
+    let out: u64 = 0
+    win.sure(win.Win.m_wo(win.slot(d.all, 5), d.all, win.wide(id), mut out))?
+    out
+}
+
+/// The default device for programs in general (0), media (1) or calls (2).
+pub fn Devices.default(d: Devices, output: bool, role: u32) -> Option<str> needs { win.Win } {
+    let one: u64 = 0
+    if win.Win.m_uuo(win.slot(d.all, 4), d.all, if output { 0 } else { 1 }, role, mut one) < 0 { return .None }
+    defer win.release(one)
+    .Some(id_of(one))
+}
+
+pub fn Devices.is_active(d: Devices, id: str) -> bool needs { win.Win } {
+    let one = d.get(id) catch { _ => return false }
+    defer win.release(one)
+    let state: u32 = 0
+    win.Win.m_o32(win.slot(one, 6), one, mut state) >= 0 && state == 1
+}
+
+/// Switches a device on or off, the same as "Enable" and "Disable" in the classic sound settings.
+/// Returns once the change has gone through.
+pub fn Devices.set_active(d: Devices, id: str, on: bool) needs { win.Win } fails { win.Fault } {
+    if d.is_active(id) == on { return () }
+    set_visible(id, on)?
+    for _ in 0u64..60 {
+        if d.is_active(id) == on { return () }
+        win.Win.sleep(50)
+    }
+    fail win.Fault.new("the device did not change its state")
+}
+
+priv fn id_of(dev: u64) -> str needs { win.Win } {
+    let p: u64 = 0
+    let _ = win.Win.m_o64(win.slot(dev, 5), dev, mut p)
+    win.take_text(p)
+}
+
+/// One of the interfaces a device offers.
+priv fn activate(dev: u64, id: win.Guid) -> u64 needs { win.Win } fails { win.Fault } {
+    let out: u64 = 0
+    win.sure(win.Win.m_open(win.slot(dev, 3), dev, id, ALL, 0, mut out))?
+    out
+}
+
+/// A text property, or nothing.
+priv fn text_property(store: u64, key: [u32]) -> str needs { win.Win } {
+    let v: [u64; 3] = [0; 3]
+    if win.Win.m_get(win.slot(store, 5), store, key, mut v) < 0 { return "" }
+    let s = if v[0] & 0xFFFF == 31 { win.text_at(v[1]) } else { "" }
+    let _ = win.Win.variant_clear(mut v)
+    s
+}
+
+priv fn read_device(dev: u64) -> Option<Device> needs { win.Win } {
+    let store: u64 = 0
+    if win.Win.m_uo(win.slot(dev, 4), dev, 0, mut store) < 0 { return .None }
+    defer win.release(store)
+    let end = win.ask(dev, IID_ENDPOINT) catch { _ => return .None }
+    defer win.release(end)
+    let flow: u32 = 0
+    let state: u32 = 0
+    let _ = win.Win.m_o32(win.slot(end, 3), end, mut flow)
+    let _ = win.Win.m_o32(win.slot(dev, 6), dev, mut state)
+    let output = flow == 0
+    let name = text_property(store, NAME)
+    let maker = text_property(store, MAKER_NAME)
+    let v: [u64; 3] = [0; 3]
+    let _ = win.Win.m_get(win.slot(store, 5), store, FORM, mut v)
+    let kind = match part_of(text_property(store, PLACE)) {
+        .Some(part) => Kind.Own(part)
+        .None => sort_device(name, maker, text_property(store, BUS), v[1].to_u32(), output)
+    }
+    .Some(Device { id: id_of(dev), label: text_property(store, LABEL), name: move name, maker: move maker, output, active: state == 1, kind })
+}
+
+/// True if one of the words is in there.
+priv fn has_any(s: str, words: [str]) -> bool {
+    for w in words {
+        if s.contains(w) { return true }
+    }
+    false
+}
+
+fn sort_device(name: str, maker: str, bus: str, form: u32, output: bool) -> Kind {
+    let all = std.text.ascii_lower_str("$name $maker")
+    if all.contains("steelseries sonar") { return .Sonar }
+    if has_any(all, ["virtual", "vb-audio", "cable input", "cable output", "voicemeeter", "steam streaming"]) || std.text.ascii_lower_str(bus) == "root" { return .Virtual }
+    if !output { return .Microphone }
+    if form == 9 { return .Display }
+    if form == 8 || form == 7 || has_any(all, ["digital output", "s/pdif", "spdif", "optical"]) { return .Digital }
+    if form == 3 || form == 5 { .Headphones } else { .Speakers }
+}
+
+/// The recording side of a virtual cable, given the side sound is played into: its place in the list.
+pub fn other_end(cable: Device, all: [Device]) -> Option<u64> {
+    if !cable.output { return .None }
+    for i in 0..all.len() {
+        if all[i].output { continue }
+        let fits = match cable.kind {
+            // Sonar's cables share one maker name but go by the same label at both ends
+            .Sonar => all[i].name == cable.name && cable.name.contains("Microphone")
+            .Own(part) => part == MIC && all[i].kind == cable.kind
+            // Steam's speakers have a recording end too, but the two don't have the same format
+            .Virtual => all[i].kind == .Virtual && cable.maker != "" && all[i].maker == cable.maker && cable.maker != "Steam Streaming Speakers"
+            _ => false
+        }
+        if fits { return .Some(i) }
+    }
+    .None
+}
+
+/// The volume of a device.
+@derive(Copy)
+pub struct Slider { pub at: u64 }
+
+pub fn Devices.volume(d: Devices, id: str) -> Slider needs { win.Win } fails { win.Fault } {
+    let dev = d.get(id)?
+    defer win.release(dev)
+    Slider { at: activate(dev, IID_VOLUME)? }
+}
+
+pub fn Slider.close(s: Slider) needs { win.Win } { win.release(s.at) }
+
+/// From 0 to 1.
+pub fn Slider.level(s: Slider) -> f32 needs { win.Win } {
+    let v: f32 = 0.0
+    let _ = win.Win.m_of(win.slot(s.at, 9), s.at, mut v)
+    v
+}
+/// The same slider in dB.
+pub fn Slider.db(s: Slider) -> f32 needs { win.Win } {
+    let v: f32 = 0.0
+    let _ = win.Win.m_of(win.slot(s.at, 8), s.at, mut v)
+    v
+}
+pub fn Slider.muted(s: Slider) -> bool needs { win.Win } {
+    let v: u32 = 0
+    let _ = win.Win.m_o32(win.slot(s.at, 15), s.at, mut v)
+    v != 0
+}
+pub fn Slider.set(s: Slider, level: f32, muted: bool) needs { win.Win } {
+    let _ = win.Win.m_fp(win.slot(s.at, 7), s.at, level.clamp(0.0, 1.0), 0)
+    let _ = win.Win.m_up(win.slot(s.at, 14), s.at, if muted { 1 } else { 0 }, 0)
+}
+/// Whether the device itself turns down, and mutes. None if it doesn't say.
+pub fn Slider.own(s: Slider) -> Option<(bool, bool)> needs { win.Win } {
+    let bits: u32 = 0
+    if win.Win.m_o32(win.slot(s.at, 19), s.at, mut bits) < 0 { return .None }
+    .Some((bits & 1 != 0, bits & 2 != 0))
+}
+
+// ---- being told about changes ----
+
+/// The events that Windows raises.
+@derive(Copy)
+pub struct News {
+    pub wake: u64
+    pub devices: u64
+    pub defaults: u64
+    pub volume: u64
+    pub sessions: u64
+    /// A program that is listened to by itself has started to make sound.
+    pub sounds: u64
+    on_devices: u64
+    on_volume: u64
+    on_session: u64
+}
+
+pub fn News.new() -> News needs { win.Win } fails { win.Fault } {
+    let devices = win.event()?
+    let defaults = win.event()?
+    let volume = win.event()?
+    let sessions = win.event()?
+    News {
+        wake: win.event()?
+        devices
+        defaults
+        volume
+        sessions
+        sounds: win.event()?
+        on_devices: win.listener(win.guid(0x7991EEC9, 0x7E89, 0x4D85, 0x8390_6C703CEC60C0), [0, 0, 0, 1, 2], devices, defaults)
+        on_volume: win.listener(win.guid(0x657804FA, 0xD6AD, 0x4496, 0x8A60_352752AF4F89), [0], volume, volume)
+        on_session: win.listener(win.guid(0x641DD20B, 0x4D41, 0x49CC, 0xABA3_174B9477BB08), [0], sessions, sessions)
+    }
+}
+
+/// Listens for devices that come, go or become the default one.
+pub fn Devices.watch(d: Devices, n: News, on: bool) needs { win.Win } {
+    let _ = win.Win.m_p(win.slot(d.all, if on { 6 } else { 7 }), d.all, n.on_devices)
+}
+
+/// Listens to the volume of one device.
+pub fn Slider.watch(s: Slider, n: News, on: bool) needs { win.Win } {
+    let _ = win.Win.m_p(win.slot(s.at, if on { 3 } else { 4 }), s.at, n.on_volume)
+}
+
+/// Listens for programs that start to use one device. Give the result to `end_session_watch`.
+pub fn Devices.watch_sessions(d: Devices, id: str, n: News) -> u64 needs { win.Win } fails { win.Fault } {
+    let m = d.manager(id)?
+    errdefer win.release(m)
+    win.sure(win.Win.m_p(win.slot(m, 6), m, n.on_session))?
+    // Windows only starts to send these once the list has been asked for
+    let list: u64 = 0
+    win.sure(win.Win.m_o64(win.slot(m, 5), m, mut list))?
+    let count: u32 = 0
+    let _ = win.Win.m_o32(win.slot(list, 3), list, mut count)
+    win.release(list)
+    m
+}
+
+pub fn end_session_watch(m: u64, n: News) needs { win.Win } {
+    let _ = win.Win.m_p(win.slot(m, 7), m, n.on_session)
+    win.release(m)
+}
+
+/// Knows the programs that use a device.
+pub fn Devices.manager(d: Devices, id: str) -> u64 needs { win.Win } fails { win.Fault } {
+    let dev = d.get(id)?
+    defer win.release(dev)
+    activate(dev, IID_MANAGER)?
+}

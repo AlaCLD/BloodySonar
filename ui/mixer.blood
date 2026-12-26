@@ -1,0 +1,262 @@
+/// All channels side by side.
+namespace ui
+
+const VOLUME: Range = share(1.0)
+
+fn mixer_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Win } {
+    let l = m.lang
+    let a = page
+    let top = a.top(34.0)
+    let _ = a.top(12.0)
+    let _ = ui.g.text(top, l.t("Mixer"), TITLE, theme.INK, .Left)
+    if !m.s.channels[app.AUX].shown {
+        let text = l.t("Add a spare channel")
+        let w = ui.button_width(text, true)
+        ui.accent = theme.CHANNEL[app.AUX]
+        if ui.button(id("add aux"), top.take_right(w), text, icons.PLUS, .Ghost) { m.s.channels[app.AUX].shown = true }
+    }
+    let chat = m.s.channels[app.CHAT].shown
+    let foot = a.take_bottom(if chat { 64.0 } else { 0.0 })
+    if chat { a.h -= 14.0 }
+
+    let shown = shown_channels(m)
+    let n = (shown.len() + 2).to_f32()
+    let gap: f32 = 12.0
+    let w = (a.w - gap * (n - 1.0)) / n
+    let foot_h = ((a.h - 140.0) * 0.42).clamp(96.0, 190.0)
+    let cell = r(a.x, a.y, w, a.h)
+    master(mut ui, mut m, mut v, cell, foot_h)
+    for i in shown {
+        cell.x += w + gap
+        column(mut ui, mut m, mut v, cell, i, foot_h)
+    }
+    cell.x += w + gap
+    mic_column(mut ui, mut m, mut v, cell, foot_h)
+    if chat { chatmix(mut ui, mut m, foot) }
+}
+
+priv fn column_title(mut ui: Ui, mut b: R, icon: str, name: str, me: u64) -> bool needs { win.Win } {
+    let line = b.top(32.0)
+    let _ = b.top(6.0)
+    let hit = ui.act(me, line)
+    let k = ui.glide(me, if hit.hover { 1.0 } else { 0.0 }, 20.0)
+    ui.g.round(line.grow(3.0), 9.0, theme.RAISED.a(k))
+    ui.g.icon(r(line.x + 4.0, line.y, 20.0, line.h), icon, ui.accent)
+    let _ = ui.g.text(r(line.x + 32.0, line.y, line.w - 36.0, line.h), name, HEAD, theme.INK, .Left)
+    hit.clicked
+}
+
+/// Fader, meter, number and mute. Returns whether the level changed, and whether mute was pressed.
+priv fn fader_strip(mut ui: Ui, me: u64, all: R, mut value: f32, mut muted: bool, peaks: [f32; 2]) -> (bool, bool) needs { win.Win } {
+    let l = ui.lang
+    let a = all
+    let low = a.take_bottom(32.0)
+    a.h -= 10.0
+    let x = a.center().x
+    ui.g.fade = if muted { 0.45 } else { 1.0 }
+    let changed = ui.fader(sub(me, "fader", 0), r(x - 26.0, a.y, 34.0, a.h), mut value, VOLUME)
+    ui.meter_up(sub(me, "meter", 0), r(x + 16.0, a.y + 5.5, 9.0, a.h - 11.0), peaks)
+    let n = low.left(low.w - 40.0)
+    if ui.number(sub(me, "level", 0), n, mut value, VOLUME, { v => percent(l, v) }) { changed = true }
+    ui.g.fade = 1.0
+    let keep = ui.accent
+    if muted { ui.accent = theme.BAD }
+    let pressed = ui.icon_button(sub(me, "mute", 0), low.take_right(34.0).mid(34.0, 32.0), if muted { icons.MUTED } else { icons.VOLUME }, muted, if muted { l.t("Unmute") } else { l.t("Mute") })
+    ui.accent = keep
+    if pressed { muted = !muted }
+    (changed, pressed)
+}
+
+/// The line above the lower part of a column.
+priv fn foot_line(mut ui: Ui, mut foot: R) needs { win.Win } {
+    let _ = foot.top(14.0)
+    ui.g.hair_h(foot.x, foot.y, foot.w, theme.LINE)
+    let _ = foot.top(10.0)
+}
+
+priv fn master(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32) needs { win.Win } {
+    let l = m.lang
+    ui.accent = theme.DEVICE
+    ui.card(a)
+    let b = a.pad(14.0, 12.0)
+    let out = m.s.now_output.clone()
+    if column_title(mut ui, mut b, icons.HEADPHONES, l.t("Output"), id("go devices")) {
+        v.device = if out is .Some(d) { .Some((true, d.clone())) } else { .None }
+        v.go(mut ui, .Devices)
+        return
+    }
+    // the device, and what is plugged into it
+    main_picker(mut ui, mut m, b.top(32.0))
+    let _ = b.top(6.0)
+    let line = b.top(32.0)
+    if out is .Some(d) { profile_picker(mut ui, mut m, line, d) }
+    let _ = b.top(14.0)
+
+    let foot = b.take_bottom(foot_h)
+    let (level, muted) = (m.status.volume.level, m.status.volume.muted)
+    // the answer from Windows takes a moment; until then the fader stays where the user put it
+    let (held, age_of, ever) = (id("master held"), id("master age"), id("master ever"))
+    let age = ui.memo(age_of) + ui.io.dt
+    ui.set_memo(age_of, age)
+    if age < 0.6 && ui.memo(ever) == 1.0 {
+        level = ui.memo(held)
+        ui.again = true
+    }
+    let outlet = m.status.meter(out)
+    let on = m.status.on
+    let (peaks, delay, drops, awake) = m.hub({ h =>
+        let drops: u32 = 0
+        for i in 0u64..4 { drops += h.chans[i].drops.get() }
+        let (peaks, awake) = ([0.0f32, 0.0f32], false)
+        if outlet is .Some(i) {
+            peaks = [h.outlets[i].left.take(), h.outlets[i].right.take()]
+            drops += h.outlets[i].late.get()
+            awake = !h.outlets[i].asleep.get()
+        }
+        (peaks, h.chans[app.GAME].delay.get(), drops, awake)
+    })
+    let (changed, pressed) = fader_strip(mut ui, id("master"), b, mut level, mut muted, peaks)
+    if changed || pressed {
+        ui.set_memo(held, level)
+        ui.set_memo(age_of, 0.0)
+        ui.set_memo(ever, 1.0)
+        m.brain().send(.Volume(app.Volume { level, muted }))
+    }
+
+    foot_line(mut ui, mut foot)
+    let first = foot.top(22.0)
+    small_line(mut ui, first, l.t("Delay"), if on && awake && delay > 0.0 { "${fixed(delay, 0)} ms" } else { "–" })
+    small_line(mut ui, foot.top(22.0), l.t("Dropouts"), if on { "$drops" } else { "–" })
+    first.w -= 54.0
+    for x in m.status.apps {
+        if x.direct && x.channel == app.GAME {
+            let over = ui.over(first)
+            ui.hint(first, over, directly(l, x.name))
+            break
+        }
+    }
+}
+
+priv fn small_line(mut ui: Ui, a: R, name: str, value: str) needs { win.Win } {
+    let line = a
+    let _ = ui.g.text(line.take_right(54.0), value, SMALL.even(), theme.SOFT, .Right)
+    let _ = ui.g.text(line, name, SMALL, theme.FAINT, .Left)
+}
+
+/// Chooses the main output. The choice is remembered for the next time the device is plugged in.
+priv fn main_picker(mut ui: Ui, mut m: app.Model, a: R) needs { win.Win } {
+    let l = m.lang
+    let now = m.s.now_output.clone()
+    let me = id("main output")
+    let list = listenable(m)
+    if ui.picker(me, a, output_icon(m, now), title_or(m, now, l.t("Nothing plugged in")), SMALL) {
+        let menu: Vec<Item> = []
+        for d in list { menu.push(Item { icon: output_icon(m, .Some(d.id.clone())), mark: now == .Some(d.id.clone()), ..item(device_title(m, d)) }) }
+        ui.open_menu(me, a, menu)
+    }
+    if ui.picked(me) is .Some(n) && n < list.len() { m.s.prefer(list[n].id) }
+}
+
+/// Chooses what is plugged into a device.
+priv fn profile_picker(mut ui: Ui, mut m: app.Model, a: R, device: str) needs { win.Win } {
+    let l = m.lang
+    let .Some(at) = m.s.outputs.find(.Some(device.clone())) else { return }
+    let me = sub(4, device, 0)
+    if ui.picker(me, a, icons.LEVEL, profile_title(l, m.s.outputs.v[at].profile()), SMALL) {
+        let list: Vec<Item> = [Item { head: true, ..item(l.t("Device profile")) }]
+        for i in 0..m.s.outputs.v[at].profiles.len() { list.push(Item { mark: i == m.s.outputs.v[at].current, ..item(profile_title(l, m.s.outputs.v[at].profiles[i])) }) }
+        ui.open_menu(me, a, list)
+    }
+    if ui.picked(me) is .Some(n) && n >= 1 { m.s.outputs.v[at].current = std.num.min(n - 1, m.s.outputs.v[at].profiles.len() - 1) }
+}
+
+priv fn column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, i: u64, foot_h: f32) needs { win.Win } {
+    let l = m.lang
+    ui.accent = theme.CHANNEL[i]
+    ui.card(a)
+    // a program is about to be dropped here
+    if ui.drag is .Some(d) && d.from != i && a.has(ui.io.mouse) {
+        ui.g.round(a, 12.0, ui.accent.a(0.08))
+        ui.g.frame(a, 12.0, 1.5, ui.accent)
+        if ui.io.released {
+            m.s.apps.insert(d.key.clone(), i)
+            ui.drag = .None
+        }
+    }
+    let b = a.pad(14.0, 12.0)
+    if i == app.AUX {
+        let x = r(b.right() - 26.0, b.y + 3.0, 26.0, 26.0)
+        b.w -= 28.0
+        let gone = ui.icon_button(id("hide aux"), x, icons.CLOSE, false, l.t("Remove this channel"))
+        if column_title(mut ui, mut b, CHANNEL_ICONS[i], channel_name(l, i), sub(4, "go", i)) { v.go(mut ui, .Channel(i)) }
+        b.w += 28.0
+        if gone {
+            m.s.channels[app.AUX].shown = false
+            return
+        }
+    } else if column_title(mut ui, mut b, CHANNEL_ICONS[i], channel_name(l, i), sub(4, "go", i)) { v.go(mut ui, .Channel(i)) }
+    preset_picker(mut ui, m, mut v, .Channel(i), b.top(32.0))
+    let _ = b.top(6.0)
+    output_picker(mut ui, mut m, b.top(32.0), i)
+    let _ = b.top(14.0)
+
+    let foot = b.take_bottom(foot_h)
+    let _ = fader_strip(mut ui, sub(4, "strip", i), b, mut m.s.channels[i].volume, mut m.s.channels[i].muted, v.peaks[i])
+
+    foot_line(mut ui, mut foot)
+    // without a silent device of its own, a channel can't tell its programs apart
+    if m.status.on && m.status.sinks[i] is .None {
+        let h = ui.g.para(foot, l.t("Needs a silent device. Until then its programs play through Game."), SMALL, theme.WARN)
+        let _ = foot.top(h + 8.0)
+        let w = ui.button_width(l.t("Choose"), false).min(foot.w)
+        if foot.h > 28.0 {
+            let line = foot.top(28.0)
+            if ui.button(sub(4, "choose sink", i), line.left(w), l.t("Choose"), "", .Plain) { v.go(mut ui, .Options) }
+        }
+        return
+    }
+    programs(mut ui, mut m, foot, i)
+}
+
+priv fn mic_column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32) needs { win.Win } {
+    let l = m.lang
+    ui.accent = theme.MIC
+    ui.card(a)
+    let b = a.pad(14.0, 12.0)
+    if column_title(mut ui, mut b, icons.MIC, if b.w < 124.0 { l.t("Mic") } else { l.t("Microphone") }, id("go mic")) { v.go(mut ui, .Mic) }
+    preset_picker(mut ui, m, mut v, .Mic, b.top(32.0))
+    let _ = b.top(6.0)
+    input_picker(mut ui, mut m, b.top(32.0))
+    let _ = b.top(14.0)
+    let foot = b.take_bottom(foot_h)
+    let peak = if m.status.mic_open { m.hub({ h => h.mic.output.take() }) } else { 0.0 }
+    let _ = fader_strip(mut ui, id("mic strip"), b, mut m.s.mic.volume, mut m.s.mic.muted, [peak, peak])
+    foot_line(mut ui, mut foot)
+    let (text, c) = mic_state(m)
+    let _ = ui.g.para(foot, text, SMALL, c)
+}
+
+priv fn chatmix(mut ui: Ui, mut m: app.Model, a: R) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(18.0, 0.0)
+    let w = ui.g.width(l.t("ChatMix"), HEAD) + 28.0
+    let label = b.left(w)
+    let _ = ui.g.text(label, l.t("ChatMix"), HEAD, theme.INK, .Left)
+    let over = ui.over(label)
+    ui.hint(label.mid(label.w, 24.0), over, l.t("Fades between the game and the voices of your friends. Double-click for the middle."))
+    let (game, chat) = (channel_name(l, app.GAME), channel_name(l, app.CHAT))
+    let (gw, cw) = (ui.g.width(game, BODY) + 32.0, ui.g.width(chat, BODY) + 32.0)
+    let g = b.left(gw)
+    let c = b.take_right(cw)
+    let mix = m.s.chatmix
+    ui.g.fade = if mix > 0.9 { 0.45 } else { 1.0 }
+    ui.g.icon(r(g.x, g.y, 19.0, g.h), icons.GAME, theme.CHANNEL[app.GAME])
+    let _ = ui.g.text(r(g.x + 26.0, g.y, g.w - 26.0, g.h), game, BODY, theme.INK, .Left)
+    ui.g.fade = if mix < -0.9 { 0.45 } else { 1.0 }
+    ui.g.icon(r(c.right() - 19.0, c.y, 19.0, c.h), icons.CHAT, theme.CHANNEL[app.CHAT])
+    let _ = ui.g.text(r(c.x, c.y, c.w - 26.0, c.h), chat, BODY, theme.INK, .Right)
+    ui.g.fade = 1.0
+    ui.accent = theme.CHANNEL[app.GAME].mix(theme.CHANNEL[app.CHAT], mix * 0.5 + 0.5)
+    let _ = ui.slider(id("chatmix"), b.pad(12.0, 12.0), mut m.s.chatmix, range(-1.0, 1.0, 0.02, 0.0))
+}

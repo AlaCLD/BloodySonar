@@ -1,0 +1,135 @@
+/// Drawing, and the pieces the window is made of.
+namespace ui
+
+test "cuts and columns fill the space" {
+    let a = r(10.0, 10.0, 100.0, 50.0)
+    assert(a.left(20.0) == r(10.0, 10.0, 20.0, 50.0))
+    assert(a.take_right(30.0) == r(80.0, 10.0, 30.0, 50.0))
+    assert(a == r(30.0, 10.0, 50.0, 50.0))
+    let c = r(0.0, 0.0, 110.0, 5.0).columns([1.0, 1.0, 2.0], 5.0)
+    assert(c[0].w == 25.0 && c[2].x == 60.0 && c[2].right() == 110.0)
+    assert(theme.spectrum(0.0) == theme.SPECTRUM[0] && theme.spectrum(2.0) == theme.SPECTRUM[5])
+}
+
+test "reads SVG paths" {
+    let a = parse_path("M1 2L3.5-4H7V8Z") ?? []
+    assert(a.len() == 5 && a[1] == .Line(p(3.5, -4.0)) && a[2] == .Line(p(7.0, -4.0)) && a[3] == .Line(p(7.0, 8.0)) && a[4] == .Close)
+    let b = parse_path("M0 0C1 1 2 2 3 3S5 5 6 6") ?? []
+    assert(b[2] == .Curve(p(4.0, 4.0), p(5.0, 5.0), p(6.0, 6.0)))
+    let c = parse_path("M12 3A3 3 0 0 1 15 6") ?? []
+    assert(c[1] == .Arc(p(3.0, 3.0), false, true, p(15.0, 6.0)))
+    assert(parse_path("M1 x") is .None)
+    for icon in [icons.MIXER, icons.GAME, icons.HEADPHONES, icons.GEAR, icons.STEPS, icons.NOTCH, icons.SPARK, icons.FOLDER] { assert((parse_path(icon) ?? []).len() > 1) }
+}
+
+test "draws into a picture" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let com = win.com_begin()
+        let g = Gfx.new()?
+        g.picture(40.0, 20.0, 1.5)?
+        g.begin(theme.hex(0x102030))?
+        g.rect(r(0.0, 0.0, 20.0, 20.0), theme.hex(0xFF0000))
+        let _ = g.text(r(20.0, 0.0, 20.0, 20.0), "Ağ", style(12.0, 600), theme.hex(0xFFFFFF), .Center)
+        g.end()?
+        let px = g.pixels()?
+        assert(px.len() == 60 * 30 * 4)
+        let red = (15u64 * 60 + 10) * 4
+        assert(px[red] == 0 && px[red + 1] == 0 && px[red + 2] == 255)
+        assert(px[59 * 4] == 0x30 && px[59 * 4 + 1] == 0x20 && px[59 * 4 + 2] == 0x10)
+        let st = style(12.0, 400).even()
+        assert((g.width("0000", st) - g.width("1111", st)).abs() < 0.01 && g.width("0000", st) > 10.0)
+        g.close()
+        if com { win.Win.com_end() }
+    } }
+}
+
+test "draws icons, curves and pictures of programs" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let com = win.com_begin()
+        let g = Gfx.new()?
+        g.picture(420.0, 150.0, 2.0)?
+        g.begin(theme.BACK)?
+        let x: f32 = 10.0
+        for icon in [icons.MIXER, icons.GAME, icons.CHAT, icons.MEDIA, icons.AUX, icons.MIC, icons.HEADPHONES, icons.GEAR, icons.POWER, icons.STAR] {
+            g.icon(r(x, 10.0, 28.0, 28.0), icon, theme.INK)
+            x += 40.0
+        }
+        g.icon_filled(r(10.0, 50.0, 24.0, 24.0), icons.STAR, theme.WARN)
+        let v: Vec<P> = []
+        for i in 0u64..60 { v.push(p(50.0 + i.to_f32() * 5.0, 90.0 - 25.0 * (i.to_f32() * 0.2).sin())) }
+        g.stroke(v, 3.0, .Spectrum { from: 50.0, to: 345.0, alpha: 1.0 })
+        g.arc(p(385.0, 75.0), 20.0, -135.0, 135.0, 4.0, .Solid(theme.GOOD))
+        g.shadow(r(10.0, 120.0, 120.0, 20.0), 8.0)
+        g.round_in(r(10.0, 120.0, 120.0, 20.0), 8.0, .Fade { color: theme.MIC, from: 120.0, to: 140.0 })
+        assert(g.program(r(150.0, 118.0, 24.0, 24.0), "C:\\Windows\\explorer.exe"))
+        assert(!g.program(r(180.0, 118.0, 24.0, 24.0), "C:\\nothing\\there.exe"))
+        let _ = g.para(r(190.0, 112.0, 220.0, 36.0), "Bir satıra sığmayan uzun bir yazı, iki satıra bölünür.", style(12.0, 400), theme.SOFT)
+        g.end()?
+        let to = win.variable("TIZBAS_PICTURES")
+        if to != "" { g.save_png("$to\\gfx.png")? }
+        g.close()
+        if com { win.Win.com_end() }
+    } }
+}
+
+test "understands typed numbers" {
+    for (s, want) in [("1,5k", 1500.0f32), ("+3 dB", 3.0f32), ("−6", -6.0f32), (" 85 Hz", 85.0f32), ("2.5 kHz", 2500.0f32), (".5", 0.5f32), ("%50", 50.0f32), ("50 %", 50.0f32)] { assert(read_number(s) == .Some(want)) }
+    assert(read_number("abc") is .None && read_number("") is .None)
+    assert(signed(-0.04, 1) == "0.0" && signed(-3.21, 1) == "−3.2" && signed(12.0, 0) == "+12")
+    assert(hertz(63.4) == "63 Hz" && hertz(1000.0) == "1 kHz" && hertz(12500.0) == "12.5 kHz")
+}
+
+test "ranges go both ways" {
+    let f = log_range(20.0, 20000.0, 1.0, 1000.0)
+    assert((f.to_value(f.to_unit(440.0)) - 440.0).abs() < 0.1)
+    let d = range(-30.0, 30.0, 0.1, 0.0)
+    assert((d.to_value(d.to_unit(-12.3)) + 12.3).abs() < 1e-4 && d.origin == 0.0)
+}
+
+test "typing moves, selects and deletes" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let ui = Ui.new(Gfx.new()?)
+        ui.pretend = .Some("")
+        let e = Edit.all_of(1, "Bas ağır")
+        let t = "Bas ağır"
+        ui.io.typed = "İ"
+        ui.type_into(mut e, mut t)
+        assert(t == "İ" && e.caret == 2)
+        ui.io.typed = "yi"
+        ui.type_into(mut e, mut t)
+        ui.io.keys = [.Left, .Back]
+        ui.type_into(mut e, mut t)
+        assert(t == "İi")
+        ui.io.keys = [.Home, .Delete]
+        ui.type_into(mut e, mut t)
+        assert(t == "i")
+        ui.io.ctrl = true
+        ui.io.keys = [.Letter('A'), .Letter('C'), .End, .Letter('V'), .Letter('V')]
+        ui.type_into(mut e, mut t)
+        assert(t == "iii" && ui.pretend == .Some("i"))
+        ui.close()
+    } }
+}
+
+test "positions and frequencies match" {
+    for f in [20.0f32, 440.0, 20000.0] { assert((freq_at(unit_of(f)) / f - 1.0).abs() < 1e-4) }
+    assert(born(30.0, 3.0).kind == dsp.Kind.LowShelf && born(500.0, 3.04).gain == 3.0 && born(15000.0, -2.0).kind == dsp.Kind.HighShelf)
+    let b = dsp.Band.new(.LowCut, 80.0, 0.0, dsp.BUTTERWORTH)
+    assert(height(b) == 0.0)
+    change_kind(mut b, .Peak)
+    assert(b.kind == dsp.Kind.Peak && b.q == 1.0)
+    assert(band_menu(.En, b).len() == 12)
+    assert(!pick_for_band(mut b, 11) && pick_for_band(mut b, 10) && !b.on)
+}
+
+test "new bands fill the widest gap" {
+    let g = Graph.new()
+    let bands: Vec<dsp.Band> = []
+    for _ in 0..dsp.MAX_BANDS + 3 { g.add_in_gap(mut bands) }
+    assert(bands.len() == dsp.MAX_BANDS && bands[0].freq == 1000.0)
+    for a in 0..bands.len() { for b in 0..bands.len() { if a != b { assert((unit_of(bands[a].freq) - unit_of(bands[b].freq)).abs() > 0.0137) } } }
+}
+
+test "a field starts with the number that was shown" {
+    for (v, g, want) in [(0.62f32, share(1.0), "62"), (1.41f32, WIDTH, "1.41"), (63.5f32, FREQ, "63.5"), (63.0f32, FREQ, "63"), (12500.0f32, FREQ, "12500"), (-3.21f32, GAIN, "-3.2"), (-0.04f32, GAIN, "0.0")] { assert(plain_number(v, g) == want) }
+}

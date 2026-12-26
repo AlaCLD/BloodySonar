@@ -1,0 +1,207 @@
+/// Fast Fourier transform for any length made of the factors 2, 3 and 5.
+namespace dsp
+
+@derive(Copy)
+pub struct C32 { pub re: f32 = 0.0, pub im: f32 = 0.0 }
+
+pub fn C32.polar(angle: f64) -> C32 { C32 { re: angle.cos().to_f32(), im: angle.sin().to_f32() } }
+pub fn C32.conj(a: C32) -> C32 { C32 { re: a.re, im: -a.im } }
+pub fn C32.norm2(a: C32) -> f32 { a.re * a.re + a.im * a.im }
+/// Multiplied by -i.
+@inline(always)
+priv fn rot(a: C32) -> C32 { C32 { re: a.im, im: -a.re } }
+@inline(always)
+pub fn C32.scale(a: C32, k: f32) -> C32 { C32 { re: a.re * k, im: a.im * k } }
+@inline(always)
+pub fn C32.add(a: C32, b: C32) -> C32 { C32 { re: a.re + b.re, im: a.im + b.im } }
+@inline(always)
+pub fn C32.sub(a: C32, b: C32) -> C32 { C32 { re: a.re - b.re, im: a.im - b.im } }
+@inline(always)
+pub fn C32.mul(a: C32, b: C32) -> C32 { C32 { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
+
+priv struct Stage {
+    radix: u64
+    /// `radix - 1` twiddles for each position.
+    tw: Vec<C32>
+}
+
+/// Forward complex transform (Stockham: no bit reversal needed). Not normalized.
+pub struct Fft {
+    n: u64
+    stages: Vec<Stage>
+    scratch: Vec<C32>
+}
+
+/// `n` has to be made of the factors 2, 3 and 5.
+pub fn Fft.new(n: u64) -> Fft {
+    let stages: Vec<Stage> = []
+    let rest = n
+    while rest > 1 {
+        let radix: u64 = if rest % 4 == 0 { 4 } else if rest % 2 == 0 { 2 } else if rest % 3 == 0 { 3 } else { 5 }
+        assert(rest % radix == 0)
+        let m = rest / radix
+        let tw: Vec<C32> = Vec.with_capacity(m * (radix - 1))
+        for p in 0..m {
+            for j in 1..radix { tw.push(C32.polar(-2.0 * PI * (p * j).to_f64() / rest.to_f64())) }
+        }
+        stages.push(Stage { radix, tw: move tw })
+        rest = m
+    }
+    Fft { n, stages: move stages, scratch: Vec.filled(n, C32 {}) }
+}
+
+pub fn Fft.process(mut f: Fft, mut data: [C32]) {
+    assert(data.len() == f.n)
+    let n = f.n
+    let s: u64 = 1
+    let in_scratch = false
+    for i in 0..f.stages.len() {
+        let r = f.stages[i].radix
+        if in_scratch {
+            step(r, f.stages[i].tw, n, s, f.scratch, mut data)
+        } else {
+            step(r, f.stages[i].tw, n, s, data, mut f.scratch)
+        }
+        in_scratch = !in_scratch
+        n = n / r
+        s = s * r
+    }
+    if in_scratch {
+        for i in 0..f.n { data[i] = f.scratch[i] }
+    }
+}
+
+priv fn step(r: u64, tw: [C32], n: u64, s: u64, x: [C32], mut y: [C32]) {
+    let m = n / r
+    if r == 2 {
+        for p in 0..m {
+            let w = tw[p]
+            for q in 0..s {
+                let a = x[q + s * p]
+                let b = x[q + s * (p + m)]
+                y[q + s * 2 * p] = a.add(b)
+                y[q + s * (2 * p + 1)] = a.sub(b).mul(w)
+            }
+        }
+    } else if r == 3 {
+        let k = (PI / 3.0).sin().to_f32()
+        for p in 0..m {
+            let w1 = tw[2 * p]
+            let w2 = tw[2 * p + 1]
+            for q in 0..s {
+                let a = x[q + s * p]
+                let b = x[q + s * (p + m)]
+                let c = x[q + s * (p + 2 * m)]
+                let sum = b.add(c)
+                let mid = a.sub(sum.scale(0.5))
+                let d = rot(b.sub(c).scale(k))
+                y[q + s * 3 * p] = a.add(sum)
+                y[q + s * (3 * p + 1)] = mid.add(d).mul(w1)
+                y[q + s * (3 * p + 2)] = mid.sub(d).mul(w2)
+            }
+        }
+    } else if r == 4 {
+        for p in 0..m {
+            let w1 = tw[3 * p]
+            let w2 = tw[3 * p + 1]
+            let w3 = tw[3 * p + 2]
+            for q in 0..s {
+                let a = x[q + s * p]
+                let b = x[q + s * (p + m)]
+                let c = x[q + s * (p + 2 * m)]
+                let d = x[q + s * (p + 3 * m)]
+                let ac = a.add(c)
+                let a_c = a.sub(c)
+                let bd = b.add(d)
+                let b_d = rot(b.sub(d))
+                y[q + s * 4 * p] = ac.add(bd)
+                y[q + s * (4 * p + 1)] = a_c.add(b_d).mul(w1)
+                y[q + s * (4 * p + 2)] = ac.sub(bd).mul(w2)
+                y[q + s * (4 * p + 3)] = a_c.sub(b_d).mul(w3)
+            }
+        }
+    } else {
+        let c1 = (2.0 * PI / 5.0).cos().to_f32()
+        let c2 = (4.0 * PI / 5.0).cos().to_f32()
+        let s1 = (2.0 * PI / 5.0).sin().to_f32()
+        let s2 = (4.0 * PI / 5.0).sin().to_f32()
+        for p in 0..m {
+            let w1 = tw[4 * p]
+            let w2 = tw[4 * p + 1]
+            let w3 = tw[4 * p + 2]
+            let w4 = tw[4 * p + 3]
+            for q in 0..s {
+                let a = x[q + s * p]
+                let b = x[q + s * (p + m)]
+                let c = x[q + s * (p + 2 * m)]
+                let d = x[q + s * (p + 3 * m)]
+                let e = x[q + s * (p + 4 * m)]
+                let be = b.add(e)
+                let b_e = b.sub(e)
+                let cd = c.add(d)
+                let c_d = c.sub(d)
+                let r1 = a.add(be.scale(c1)).add(cd.scale(c2))
+                let r2 = a.add(be.scale(c2)).add(cd.scale(c1))
+                let i1 = rot(b_e.scale(s1).add(c_d.scale(s2)))
+                let i2 = rot(b_e.scale(s2).sub(c_d.scale(s1)))
+                y[q + s * 5 * p] = a.add(be).add(cd)
+                y[q + s * (5 * p + 1)] = r1.add(i1).mul(w1)
+                y[q + s * (5 * p + 2)] = r2.add(i2).mul(w2)
+                y[q + s * (5 * p + 3)] = r2.sub(i2).mul(w3)
+                y[q + s * (5 * p + 4)] = r1.sub(i1).mul(w4)
+            }
+        }
+    }
+}
+
+/// Transform of real signals of an even length `n`, giving `n / 2 + 1` bins.
+pub struct RealFft {
+    n: u64
+    half: Fft
+    tw: Vec<C32>
+    buf: Vec<C32>
+}
+
+pub fn RealFft.new(n: u64) -> RealFft {
+    assert(n % 2 == 0)
+    let m = n / 2
+    let tw: Vec<C32> = Vec.with_capacity(m + 1)
+    for k in 0..=m { tw.push(C32.polar(-2.0 * PI * k.to_f64() / n.to_f64())) }
+    RealFft { n, half: Fft.new(m), tw: move tw, buf: Vec.filled(m, C32 {}) }
+}
+
+pub fn RealFft.bins(f: RealFft) -> u64 { f.n / 2 + 1 }
+
+pub fn RealFft.forward(mut f: RealFft, input: [f32], mut out: [C32]) {
+    let m = f.n / 2
+    assert(input.len() == f.n && out.len() == m + 1)
+    for i in 0..m { f.buf[i] = C32 { re: input[2 * i], im: input[2 * i + 1] } }
+    f.half.process(mut f.buf)
+    for k in 0..=m {
+        let a = f.buf[if k == m { 0 } else { k }]
+        let b = f.buf[if k == 0 { 0 } else { m - k }].conj()
+        let even = a.add(b).scale(0.5)
+        let odd = rot(a.sub(b).scale(0.5))
+        out[k] = even.add(odd.mul(f.tw[k]))
+    }
+}
+
+/// Exact inverse of `forward`.
+pub fn RealFft.inverse(mut f: RealFft, input: [C32], mut out: [f32]) {
+    let m = f.n / 2
+    assert(input.len() == m + 1 && out.len() == f.n)
+    for k in 0..m {
+        let a = input[k]
+        let b = input[m - k].conj()
+        let even = a.add(b).scale(0.5)
+        let odd = a.sub(b).scale(0.5).mul(f.tw[k].conj())
+        // even + i * odd, conjugated so the forward transform can be used as the inverse
+        f.buf[k] = C32 { re: even.re - odd.im, im: -(even.im + odd.re) }
+    }
+    f.half.process(mut f.buf)
+    let k = 1.0 / m.to_f32()
+    for i in 0..m {
+        out[2 * i] = f.buf[i].re * k
+        out[2 * i + 1] = -f.buf[i].im * k
+    }
+}

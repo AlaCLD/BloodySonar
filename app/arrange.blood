@@ -1,0 +1,1006 @@
+/// Decides what plays where, and keeps Windows that way while Tizbas is on.
+///
+/// Apps are sent into silent devices, one for each channel. The engine picks the sound up there and
+/// plays it on the real output. This part chooses the devices, sets the defaults, sends single apps
+/// to their channel, keeps the volume keys working, and follows whatever the user changes in Windows.
+namespace app
+
+/// Why Tizbas is not on.
+@derive(std.Eq, Show)
+pub enum Problem {
+    /// Nothing is plugged in to listen on.
+    NoOutput
+    /// There is no silent device for apps to play into.
+    NoSink
+    /// A device refused: its name, and what Windows said.
+    Stuck(str, str)
+    /// Another program keeps changing the default device.
+    Contested
+    /// The old state could not be written down, and without that nothing gets changed.
+    NoMemory(str)
+}
+
+/// A program that has opened sound.
+@derive(std.Eq)
+pub struct App {
+    /// Lower-case file name, the key for `Settings.apps`.
+    pub key: str
+    pub exe: str
+    pub name: str
+    pub channel: u64
+    /// Has a stream running.
+    pub active: bool
+    /// Plays straight on this device, past Tizbas, because it picked the device by itself.
+    pub past: Option<str>
+    /// Stays where it is although it was sent to another channel, for the same reason.
+    pub stays: bool
+    /// Can be moved to another channel.
+    pub movable: bool
+    /// Listened to by itself, because Windows leaves it out of what can be picked up on its silent device.
+    pub direct: bool
+}
+
+/// What the interface needs to know.
+@derive(std.Eq)
+pub struct Status {
+    pub on: bool = false
+    pub problem: Option<Problem> = .None
+    pub devices: Vec<audio.Device> = []
+    /// The main output, and where each channel is heard.
+    pub output: Option<str> = .None
+    pub outputs: Vec<Option<str>> = [.None, .None, .None, .None]
+    pub sinks: Vec<Option<str>> = [.None, .None, .None, .None]
+    /// The volume in dB at which sound arrives from a silent device, where it doesn't follow the slider.
+    pub stuck: Vec<Option<f32>> = [.None, .None, .None, .None]
+    /// Devices that swallow what is played into them, so that they are of no use.
+    pub deaf: Vec<str> = []
+    pub health: Vec<audio.Health> = [.Off, .Off, .Off, .Off]
+    pub output_health: audio.Health = .Off
+    /// Of the main output.
+    pub volume: Volume = Volume {}
+    pub input: Option<str> = .None
+    /// The virtual microphone other programs should record from.
+    pub cable: Option<audio.Device> = .None
+    /// Programs that are recording from it.
+    pub callers: Vec<str> = []
+    pub mic_on: bool = false
+    pub mic_open: bool = false
+    pub mic_health: audio.Health = .Off
+    pub apps: Vec<App> = []
+    pub sonar: bool = false
+    /// Outputs in the order of their meters.
+    pub meters: Vec<str> = []
+    /// Our own devices are being added or removed.
+    pub job: Option<audio.Job> = .None
+}
+
+/// How well a device works as a silent one right now, as for `Device.sink_fit`.
+pub fn Status.fit(s: Status, d: audio.Device) -> u64 {
+    // nobody else plays it on the speakers any more
+    if sonar_channel(d) is .Some(_) && !s.sonar { return 3 }
+    if d.kind.is_own() && s.is_held() { return 0 }
+    d.sink_fit()
+}
+
+/// Our own devices come or go this very moment, so nothing may depend on them.
+fn Status.is_held(s: Status) -> bool { s.job is .Some(.Working(_)) }
+
+/// Changes to the settings that come from outside the window.
+@derive(std.Eq)
+pub enum News {
+    /// Listen on this device from now on.
+    Prefer(str)
+    /// Used because nothing the user ever picked is plugged in. Goes to the end of the list.
+    Learn(str)
+    /// Record from this one.
+    Input(str)
+    Power(bool)
+    /// These have turned out to swallow the sound.
+    Deaf(Vec<str>)
+    /// Our own devices were added (or removed), or not.
+    Own { add: bool, trouble: Option<audio.Trouble> }
+}
+
+/// What to look at again.
+@derive(Copy)
+pub struct Look {
+    pub devices: bool = false
+    pub defaults: bool = false
+    pub volume: bool = false
+    pub apps: bool = false
+    pub sounds: bool = false
+}
+
+pub const EVERYTHING: Look = Look { devices: true, defaults: true, volume: true, apps: true, sounds: true }
+
+/// Who looks at what in the window.
+@derive(Copy, std.Eq)
+pub struct Eyes {
+    pub window: bool = false
+    pub mic_page: bool = false
+    /// The microphone test plays the recording.
+    pub hear_test: bool = false
+}
+
+/// The playing and the recording end of a virtual cable.
+@derive(std.Eq)
+priv struct Cable { into: str, end: str }
+
+@derive(std.Eq)
+priv struct Layout {
+    output: Option<str> = .None
+    outputs: Vec<Option<str>> = [.None, .None, .None, .None]
+    sinks: Vec<Option<str>> = [.None, .None, .None, .None]
+    input: Option<str> = .None
+    cable: Option<Cable> = .None
+}
+
+/// Volume of the output and of the silent device in front of it, as last seen.
+priv struct Seen { output: str, sink: str, real: Volume, ours: Volume }
+
+/// A program that was sent somewhere: where to, how often, and when last.
+priv struct Sent { pid: u32, to: Option<str>, times: u32 = 0, at: u64 = 0 }
+
+/// How long the microphone stays open after the last program has stopped recording, in ms. Calls close
+/// it while you are muted, and opening it takes so long that the first word afterwards would be lost.
+const MUTED: u64 = 600000
+
+pub struct Arranger {
+    s: Settings
+    eyes: Eyes = Eyes {}
+    devices: Vec<audio.Device> = []
+    sessions: Vec<audio.Session> = []
+    on: bool = false
+    lay: Layout = Layout {}
+    memory: Memory
+    /// The defaults as we have set them, one for each role. Any other comes from somebody else.
+    mine: Vec<Option<str>> = [.None, .None, .None]
+    mine_in: Vec<Option<str>> = [.None, .None, .None]
+    /// When they were taken back.
+    claims: Vec<u64> = []
+    sent: Vec<Sent> = []
+    /// Channels programs had in Sonar.
+    inherited: std.Map<str, u64> = Map.new()
+    /// Whether silent devices pass on what is played into them. Cables are listed by their other end.
+    passes: std.Map<str, bool> = Map.new()
+    levels: Option<Seen> = .None
+    /// When a program last recorded from the virtual microphone.
+    called: Option<u64> = .None
+    /// Programs may be in the wrong place.
+    check_apps: bool = true
+    direct: Direct
+    /// The list of sessions is new.
+    fresh: bool = true
+    /// Sonar's plugin may have started to play something.
+    check_copies: bool = true
+    pub status: Status = Status {}
+    pub news: Vec<News> = []
+}
+
+const CALLS: [str; 16] = [
+    "discord", "discordptb", "discordcanary", "ts3client_win64", "teamspeak", "teamspeak3", "mumble", "skype", "ms-teams", "teams", "zoom", "whatsapp", "whatsapp.root", "telegram", "signal", "guilded",
+]
+const PLAYERS: [str; 25] = [
+    "spotify", "vlc", "foobar2000", "aimp", "musicbee", "winamp", "itunes", "applemusic", "deezer", "tidal", "mpc-hc64", "mpc-be64", "mpv", "wmplayer", "microsoft.media.player", "chrome", "firefox", "msedge",
+    "opera", "brave", "vivaldi", "arc", "netflix", "plex", "potplayermini64",
+]
+
+/// Programs whose channel is obvious. Anything else goes to the first channel.
+priv fn known_channel(key: str) -> Option<u64> {
+    let name = if key.ends_with(".exe") { key[0..key.len() - 4].clone() } else { key.clone() }
+    for x in CALLS { if x == name { return .Some(CHAT) } }
+    for x in PLAYERS { if x == name { return .Some(MEDIA) } }
+    .None
+}
+
+/// Lower-case file name of a program.
+pub fn app_key(exe: str) -> str {
+    let from: u64 = 0
+    for i in 0..exe.len() { if exe.byte(i) == '\\' || exe.byte(i) == '/' { from = i + 1 } }
+    std.text.lower(exe[from..exe.len()])
+}
+
+priv fn is_sonar(exe: str) -> bool { app_key(exe).starts_with("steelseries") }
+
+/// Sonar's program may stay around after Sonar was switched off. It is on if it also has sound open,
+/// or holds devices that it (and not we, `ours`) has switched on.
+pub fn sonar_is_on(devices: [audio.Device], sessions: [audio.Session], ours: [str]) -> bool needs { World } {
+    if !devices.any({ d => d.kind is .Sonar }) || !World.sonar_runs() { return false }
+    if devices.any({ d => sonar_channel(d) is .Some(_) && d.active && !has(ours, d.id) }) { return true }
+    sessions.any({ s => app_key(s.exe) == "steelseriessonar.exe" })
+}
+
+/// The channel one of Sonar's devices stands for.
+priv fn sonar_channel(d: audio.Device) -> Option<u64> {
+    if !(d.kind is .Sonar) || !d.output { return .None }
+    if d.name.contains("Gaming") { .Some(GAME) }
+    else if d.name.contains("Chat") { .Some(CHAT) }
+    else if d.name.contains("Media") { .Some(MEDIA) }
+    else if d.name.contains("Aux") { .Some(AUX) }
+    else { .None }
+}
+
+/// The channel a device stands for by its name, for ours and Sonar's.
+priv fn channel_of(d: audio.Device) -> Option<u64> {
+    if d.kind is .Own(part) && d.output && part != audio.MIC { .Some(part) } else { sonar_channel(d) }
+}
+
+priv fn differs(a: Volume, b: Volume) -> bool { (a.level - b.level).abs() > 0.004 || a.muted != b.muted }
+
+pub fn Arranger.new(s: Settings, memory: Memory) -> Arranger needs { World } {
+    let m = memory.clone()
+    // the last run may have ended without cleaning up
+    if m.on { put_back(mut m) }
+    Arranger { s: s.clone(), memory: m, direct: Direct.new() }
+}
+
+pub fn Arranger.is_on(a: Arranger) -> bool { a.on }
+
+/// Whether it is worth looking again very soon.
+pub fn Arranger.hurries(a: Arranger, now_ms: u64) -> bool { a.on && a.direct.hurries(now_ms) }
+
+/// How far adding or removing our own devices has come.
+pub fn Arranger.set_job(mut a: Arranger, job: audio.Job) {
+    a.status.job = .Some(job)
+    if job is .Done { add, trouble } {
+        a.status.job = .None
+        if add && (trouble is .None || trouble is .Some(.NoMic)) { a.s.forget_devices() }
+        a.news.push(News.Own { add, trouble })
+    }
+}
+
+pub fn Arranger.set_settings(mut a: Arranger, s: Settings) {
+    a.s = s.clone()
+    a.check_apps = true
+}
+
+pub fn Arranger.set_eyes(mut a: Arranger, e: Eyes) { a.eyes = e }
+
+pub fn Arranger.set_power(mut a: Arranger, on: bool) needs { World } {
+    a.status.problem = .None
+    if on == a.on { return }
+    if on {
+        look(mut a, EVERYTHING)
+        start(mut a) catch { p => give_up(mut a, p) }
+    } else {
+        stop(mut a)
+    }
+}
+
+pub fn Arranger.set_volume(mut a: Arranger, v: Volume) needs { World } {
+    if a.lay.output.clone() is .Some(out) {
+        World.set_volume(out, v)
+        match_volumes(mut a)
+    }
+}
+
+/// Looks at what may have changed and brings everything back in line.
+pub fn Arranger.tick(mut a: Arranger, what: Look) needs { World } {
+    look(mut a, what)
+    settle(mut a) catch { p => give_up(mut a, p) }
+    report(mut a)
+}
+
+priv fn look(mut a: Arranger, what: Look) needs { World } {
+    if what.sounds { a.direct.hear(World.now_ms()) }
+    if what.devices || a.devices.is_empty() {
+        let before = std.mem.replace(mut a.devices, World.devices())
+        if !before.is_empty() { greet(mut a, before) }
+    }
+    if !what.apps { return }
+    let ids: Vec<str> = []
+    for d in a.devices { if d.active { ids.push(d.id.clone()) } }
+    a.sessions = World.sessions(ids)
+    a.check_apps = true
+    a.fresh = true
+    a.check_copies = true
+    // whoever used Sonar keeps the channels chosen there, and Windows' settings offer ours
+    if !a.devices.view_of().any({ d => d.kind is .Sonar || d.kind.is_own() }) { return }
+    for s in a.sessions {
+        if s.pid == 0 || is_sonar(s.exe) { continue }
+        let there = if a.memory.routes.find(.Some(s.exe.clone())) is .Some(k) { a.memory.routes.v[k].from.media.clone() } else { World.route(s.pid).media }
+        let key = app_key(s.exe)
+        if there is .Some(id) && device(a.devices, id) is .Some(i) && channel_of(a.devices[i]) is .Some(c) && !a.inherited.contains(key) { a.inherited.insert(key, c) }
+    }
+}
+
+/// Where a device is in the list.
+priv fn device(all: [audio.Device], id: str) -> Option<u64> {
+    for i in 0..all.len() { if all[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether there is such a device and it is as it should be.
+priv fn is_so(all: [audio.Device], id: str, how: |audio.Device| -> bool) -> bool { if device(all, id) is .Some(i) { how(all[i]) } else { false } }
+
+/// Switches to a device that was just plugged in, if the user wants that for this one.
+priv fn greet(mut a: Arranger, before: [audio.Device]) {
+    let ours = there(a.lay.sinks)
+    for id in a.memory.switched_on { ours.push(id.clone()) }
+    for id in a.memory.borrowed { ours.push(id.clone()) }
+    // it may have come back on another port
+    a.s.meet(a.devices, ours)
+    for d in a.devices.clone() {
+        if !d.output || !d.active || is_active(before, d.id) || ours.contains(d.id) || !is_real(a, d.id) { continue }
+        let .Some(i) = a.s.outputs.find(.Some(d.id.clone())) else { continue }
+        if !a.s.outputs.v[i].auto { continue }
+        if a.s.order.is_empty() || a.s.order[0] != d.id {
+            a.s.prefer(d.id)
+            a.news.push(.Prefer(d.id.clone()))
+        }
+        return
+    }
+}
+
+priv fn save(a: Arranger) needs { World } fails { Problem } {
+    World.remember(a.memory) catch { e => fail Problem.NoMemory(World.reason(e)) }
+}
+
+/// Whether the user has given a device to one of the channels as its silent one.
+priv fn asked(a: Arranger, id: str) -> bool { a.s.channels.view_of().any({ c => c.shown && is_it(c.sink, id) }) }
+
+/// Sound can be heard here.
+priv fn is_real(a: Arranger, id: str) -> bool {
+    if asked(a, id) || is_it(a.s.mic.cable, id) || (a.on && has(there(a.lay.sinks), id)) { return false }
+    is_so(a.devices, id, { d => d.output && d.active && !(d.kind is .Sonar) && !d.kind.is_own() })
+}
+
+/// The real device Sonar itself is using.
+priv fn where_sonar_is(a: Arranger, output: bool) -> Option<str> {
+    let found: Option<str> = .None
+    for active in [true, false] {
+        for s in a.sessions {
+            if found is .Some(_) || s.active != active || !is_sonar(s.exe) { continue }
+            if is_so(a.devices, s.device, { d => d.output == output && !(d.kind is .Sonar) }) { found = .Some(s.device.clone()) }
+        }
+    }
+    found
+}
+
+/// Whether a silent device or the other end of a cable passes on what is played into it, as far as we know.
+priv fn works(a: Arranger, id: str) -> bool { a.passes.lookup(id) ?? true }
+
+/// The first of these that is any good.
+priv fn first(all: [Option<str>]) -> Option<str> {
+    for x in all { if x is .Some(_) { return x.clone() } }
+    .None
+}
+
+priv fn main_output(a: Arranger) -> Option<str> needs { World } {
+    for id in a.s.order { if is_real(a, id) { return .Some(id.clone()) } }
+    let last = only(a.lay.output) { id => is_real(a, id) }
+    let usual = only(World.default(true, MEDIA_ROLE)) { id => is_real(a, id) && is_so(a.devices, id, { d => !(d.kind is .Virtual) }) }
+    let sonars = only(where_sonar_is(a, true)) { id => is_real(a, id) }
+    // while we are on, the default device is one of ours and says nothing. Otherwise Sonar may have been
+    // there a moment ago
+    let best = first([if a.on { last.clone() } else { Option<str>.None }, usual, sonars, last])
+    if best is .Some(_) { return best }
+    for kind in [audio.Kind.Headphones, audio.Kind.Speakers, audio.Kind.Display, audio.Kind.Digital] {
+        for d in a.devices { if d.kind == kind && is_real(a, d.id) { return .Some(d.id.clone()) } }
+    }
+    .None
+}
+
+priv fn is_mic(a: Arranger, id: str) -> bool { is_so(a.devices, id, { d => !d.output && d.active && d.kind is .Microphone }) }
+
+priv fn main_input(a: Arranger) -> Option<str> needs { World } {
+    let has_input = a.mine_in.view_of().any({ x => x is .Some(_) })
+    let best = first([
+        only(a.s.mic.input) { id => is_mic(a, id) },
+        only(a.lay.input) { id => has_input && is_mic(a, id) },
+        only(World.default(false, CALLS_ROLE)) { id => is_mic(a, id) },
+        only(where_sonar_is(a, false)) { id => is_mic(a, id) },
+    ])
+    if best is .Some(_) { return best }
+    for d in a.devices { if is_mic(a, d.id) { return .Some(d.id.clone()) } }
+    .None
+}
+
+/// Whether the voice can go to other programs through this one, and where it comes out.
+priv fn cable_end(a: Arranger, d: audio.Device) -> Option<str> {
+    if (d.kind is .Sonar && a.status.sonar) || (d.kind.is_own() && a.status.is_held()) { return .None }
+    let i = audio.other_end(d, a.devices)?
+    if works(a, a.devices[i].id) { .Some(a.devices[i].id.clone()) } else { .None }
+}
+
+priv fn pick_cable(a: Arranger) -> Option<Cable> {
+    if a.s.mic.cable.clone() is .Some(id) && device(a.devices, id) is .Some(i) && cable_end(a, a.devices[i]) is .Some(end) { return .Some(Cable { into: id, end }) }
+    // our own one rather than somebody else's
+    for own in [true, false] {
+        for d in a.devices {
+            if d.kind.is_own() != own || asked(a, d.id) { continue }
+            if cable_end(a, d) is .Some(end) { return .Some(Cable { into: d.id.clone(), end }) }
+        }
+    }
+    .None
+}
+
+/// Gives channels their silent devices, each device only once.
+priv struct Giver { shown: Vec<bool>, taken: Vec<str>, sinks: Vec<Option<str>> = [.None, .None, .None, .None] }
+
+priv fn Giver.give(mut g: Giver, channel: u64, id: str) {
+    if !g.shown[channel] || g.sinks[channel] is .Some(_) || g.taken.contains(id) { return }
+    g.taken.push(id.clone())
+    g.sinks[channel] = .Some(id.clone())
+}
+
+priv fn lay_out(a: Arranger) -> Layout needs { World } {
+    let output = main_output(a)
+    let outputs: Vec<Option<str>> = []
+    for c in a.s.channels { outputs.push(first([only(c.output) { id => is_real(a, id) }, output.clone()])) }
+    // the microphone comes before the spare silent devices, because cables are rarer
+    let cable = pick_cable(a)
+    let g = Giver { shown: [], taken: there(outputs) }
+    for c in a.s.channels { g.shown.push(c.shown) }
+    if output is .Some(id) { g.taken.push(id.clone()) }
+    if a.s.mic.on && cable is .Some(c) { g.taken.push(c.into.clone()) }
+    for i in 0..CHANNELS { if a.s.channels[i].sink.clone() is .Some(id) && is_usable(a, id) { g.give(i, id) } }
+    // our own ones have the right names
+    for d in a.devices { if d.kind.is_own() && is_usable(a, d.id) && channel_of(d) is .Some(i) { g.give(i, d.id) } }
+    // don't move apps around without need
+    if a.on { for i in 0..CHANNELS { if a.lay.sinks[i].clone() is .Some(id) && is_usable(a, id) { g.give(i, id) } } }
+    // Sonar's own ones are made for this, and programs may still be set to them
+    if !a.status.sonar { for d in a.devices { if sonar_channel(d) is .Some(i) && works(a, d.id) { g.give(i, d.id) } } }
+    // only devices nobody uses are taken without asking, the best ones first
+    let spare: Vec<str> = []
+    for fit in [3u64, 2] {
+        for d in a.devices {
+            if d.kind.is_own() || d.sink_fit() != fit || !works(a, d.id) { continue }
+            if !d.active || a.memory.switched_on.contains(d.id) { spare.push(d.id.clone()) }
+        }
+    }
+    for i in 0..CHANNELS { for id in spare { g.give(i, id) } }
+    // whatever has no channel of its own ends up in the first one, so that one comes first
+    if g.sinks[GAME] is .None {
+        for i in [AUX, MEDIA, CHAT] {
+            if g.sinks[GAME] is .Some(_) || g.sinks[i] is .None || a.s.channels[i].sink == g.sinks[i] { continue }
+            g.sinks[GAME] = std.mem.replace(mut g.sinks[i], .None)
+        }
+    }
+    let input = main_input(a)
+    Layout { output, outputs, sinks: g.sinks.clone(), input, cable }
+}
+
+priv fn is_usable(a: Arranger, id: str) -> bool { works(a, id) && is_so(a.devices, id, { d => a.status.fit(d) > 0 }) }
+
+priv fn start(mut a: Arranger) needs { World } fails { Problem } {
+    a.status.sonar = sonar_is_on(a.devices, a.sessions, a.memory.switched_on)
+    // whatever failed the last time gets another chance
+    a.passes.retain { _, ok => ok }
+    a.lay = lay_out(a)
+    let .Some(out) = a.lay.output.clone() else { fail Problem.NoOutput }
+    if a.lay.sinks[GAME] is .None { fail Problem.NoSink }
+    let m = Memory { on: true, listening: a.lay.output.clone(), speaking: a.lay.input.clone(), borrowed: a.memory.borrowed.clone(), routes: a.memory.routes.clone(), hushed: a.memory.hushed.clone() }
+    for i in 0..ROLES {
+        m.outputs[i] = World.default(true, i)
+        m.inputs[i] = World.default(false, i)
+    }
+    a.memory = m
+    save(a)?
+    if !a.s.order.contains(out) {
+        a.s.order.push(out.clone())
+        a.news.push(.Learn(out))
+    }
+    a.on = true
+    a.mine = [.None, .None, .None]
+    a.mine_in = [.None, .None, .None]
+    a.levels = .None
+    a.claims.clear()
+    a.sent.clear()
+    a.direct = Direct.new()
+    for i in 0..CHANNELS { World.lift(i, 0.0) }
+    settle(mut a)?
+}
+
+priv fn stop(mut a: Arranger) needs { World } {
+    put_back(mut a.memory)
+    a.on = false
+    a.levels = .None
+    look(mut a, EVERYTHING)
+    a.lay = lay_out(a)
+    play(mut a)
+}
+
+priv fn give_up(mut a: Arranger, p: Problem) needs { World } {
+    stop(mut a)
+    a.status.problem = .Some(p.clone())
+    a.news.push(.Power(false))
+}
+
+priv fn feeds_mic(a: Arranger, lay: Layout) -> bool { a.on && a.s.mic.on && lay.cable is .Some(_) && lay.input is .Some(_) }
+
+/// Brings Windows and the engine in line with the settings. Changes nothing if all is well.
+priv fn settle(mut a: Arranger) needs { World } fails { Problem } {
+    a.status.sonar = sonar_is_on(a.devices, a.sessions, a.memory.switched_on)
+    let check_apps = std.mem.replace(mut a.check_apps, false)
+    if a.on {
+        choose(mut a)?
+        listen_closer(mut a)
+        // sound first, so that nothing is lost when the programs move over
+        play(mut a)
+        if hold_defaults(mut a)? {
+            // the user picked another output in Windows
+            choose(mut a)?
+            play(mut a)
+        }
+        take_note(mut a)?
+        match_volumes(mut a)
+        if check_apps { steer(mut a) }
+        hand_back(mut a)?
+    } else {
+        a.lay = lay_out(a)
+        play(mut a)
+        hand_back(mut a)?
+        if check_apps { send_late(mut a)? }
+    }
+    if std.mem.replace(mut a.check_copies, false) { hush(mut a)? }
+    let watch: Vec<str> = []
+    if a.lay.output is .Some(id) { watch.push(id.clone()) }
+    if a.on && a.lay.sinks[GAME] is .Some(id) { watch.push(id.clone()) }
+    let listen = if a.on { there(a.lay.sinks) } else { [] }
+    if a.lay.output is .Some(id) { listen.push(id.clone()) }
+    // whoever wants the microphone should not have to wait for it
+    if feeds_mic(a, a.lay) && a.lay.cable is .Some(c) { listen.push(c.end.clone()) }
+    World.watch(watch, listen)
+}
+
+/// Sonar's devices also play on the speakers by themselves, even after Sonar was closed. While they are
+/// our silent ones, that would be heard as an echo of everything.
+priv fn hush(mut a: Arranger) needs { World } fails { Problem } {
+    let uses = false
+    for id in there(a.lay.sinks) { uses = uses || is_so(a.devices, id, { d => d.kind is .Sonar }) }
+    if a.on && uses {
+        let outputs: Vec<str> = []
+        for d in a.devices { if d.output && d.active && !(d.kind is .Sonar) { outputs.push(d.id.clone()) } }
+        for c in World.copies(outputs) {
+            if c.muted { continue }
+            let one = Hushed { output: c.output.clone(), number: c.number }
+            if !a.memory.hushed.contains(one) {
+                a.memory.hushed.push(one)
+                save(a)?
+            }
+            let _ = World.mute_copy(c.output, c.number, true)
+        }
+    } else if !a.memory.hushed.is_empty() && unhush(mut a.memory) {
+        save(a)?
+    }
+}
+
+/// Decides on the devices and gets them ready. Those that swallow the sound are left out.
+priv fn choose(mut a: Arranger) needs { World } fails { Problem } {
+    loop {
+        let lay = lay_out(a)
+        if lay.sinks[GAME] is .None { fail Problem.NoSink }
+        let fine = make_ready(mut a, lay)?
+        a.lay = lay
+        if fine { return }
+    }
+}
+
+/// Finds programs that don't arrive on the silent device they play into.
+priv fn listen_closer(mut a: Arranger) needs { World } {
+    let s = Scene { sinks: a.lay.sinks.clone(), sessions: [], fresh: std.mem.replace(mut a.fresh, false) }
+    for x in a.sessions { if !is_sonar(x.exe) && is_so(a.devices, x.device, { d => d.output }) { s.sessions.push(x.clone()) } }
+    if a.direct.look(s) { for i in 0..CHANNELS { make_up(a, i) } }
+}
+
+/// Programs that were closed when everything was put back can still be sent to a silent device.
+priv fn send_late(mut a: Arranger) needs { World } fails { Problem } {
+    if a.memory.routes.ids.is_empty() { return }
+    let sonar = a.status.sonar
+    let part = Memory { routes: a.memory.routes.clone() }
+    let done = send_home(mut part, a.sessions) { id =>
+        let open = is_so(a.devices, id, { d => d.active && (!(d.kind is .Sonar) || sonar) }) && !a.memory.borrowed.contains(id)
+        if open { Way.Open } else { way_of(a.devices, id) }
+    }
+    a.memory.routes = part.routes.clone()
+    if done { save(a)? }
+}
+
+/// Writes down where everything is heard and which microphone is in use, because that is what
+/// Windows should go on with later.
+priv fn take_note(mut a: Arranger) needs { World } fails { Problem } {
+    if a.memory.listening == a.lay.output && a.memory.speaking == a.lay.input { return }
+    a.memory.listening = a.lay.output.clone()
+    a.memory.speaking = a.lay.input.clone()
+    save(a)?
+}
+
+/// Writes down the volume a device had, once.
+priv fn keep_volume(mut a: Arranger, id: str) needs { World } {
+    if a.memory.volumes.view_of().any({ v => v.id == id }) { return }
+    if World.volume(id) is .Some(v) { a.memory.volumes.push(Kept { id: id.clone(), level: v.level, muted: v.muted }) }
+}
+
+/// Switches a device on that is about to be used, and notes how it was before.
+priv fn ready_one(mut a: Arranger, lay: Layout, id: str, sink: bool) needs { World } fails { Problem } {
+    let .Some(i) = device(a.devices, id) else { return }
+    let d = a.devices[i].clone()
+    if d.active {
+        let switched = a.memory.switched_on.contains(id)
+        let known = switched || a.memory.volumes.view_of().any({ v => v.id == id })
+        if sink && !known {
+            keep_volume(mut a, id)
+            // Sonar may not switch its devices on again by itself, so those stay as they are
+            if !a.memory.borrowed.contains(id) && !(d.kind is .Sonar) && !d.kind.is_own() { a.memory.borrowed.push(id.clone()) }
+            save(a)?
+        }
+        // ours are only on while they are needed, whoever has switched them on
+        if d.kind.is_own() && !switched {
+            a.memory.switched_on.push(id.clone())
+            save(a)?
+        }
+    } else {
+        // it may have been switched off by somebody else while we were using it
+        if !a.memory.borrowed.contains(id) && !a.memory.switched_on.contains(id) { a.memory.switched_on.push(id.clone()) }
+        save(a)?
+        World.set_active(id, true) catch { e => fail Problem.Stuck(d.name.clone(), World.reason(e)) }
+        a.devices = World.devices()
+        if sink {
+            keep_volume(mut a, id)
+            save(a)?
+        }
+    }
+    if !sink || is_it(lay.sinks[GAME], id) { return }
+    if World.volume(id) is .Some(now) {
+        let (level, mute) = World.own_volume(id)
+        // a real device must not be heard, but what Windows mutes would never get to us
+        let want = Volume { level: if level { now.level } else { 1.0 }, muted: mute && (now.muted || !(d.kind is .Virtual || d.kind.is_own())) }
+        if differs(now, want) { World.set_volume(id, want) }
+    }
+}
+
+/// Gets every device ready that is about to be used. False if one of them turns out to be of no use.
+priv fn make_ready(mut a: Arranger, lay: Layout) -> bool needs { World } fails { Problem } {
+    let mic = feeds_mic(a, lay)
+    for id in there(lay.sinks) { ready_one(mut a, lay, id, true)? }
+    if mic && lay.cable is .Some(c) {
+        ready_one(mut a, lay, c.into, false)?
+        ready_one(mut a, lay, c.end, false)?
+    }
+    let new: Vec<(str, Option<str>)> = []
+    for id in there(lay.sinks) { if !a.passes.contains(id) { new.push((id.clone(), .None)) } }
+    if mic && lay.cable is .Some(c) && !a.passes.contains(c.end) { new.push((c.into.clone(), .Some(c.end.clone()))) }
+    if new.is_empty() { return true }
+    let done = World.pass_on(new)
+    let deaf: Vec<str> = []
+    for i in 0..new.len() {
+        if !done[i] { deaf.push(new[i].0.clone()) }
+        a.passes.insert(new[i].1.clone() ?? new[i].0.clone(), done[i])
+    }
+    if deaf.is_empty() { return true }
+    a.news.push(.Deaf(deaf))
+    false
+}
+
+/// Lets go of devices that are not needed any more.
+priv fn hand_back(mut a: Arranger) needs { World } fails { Problem } {
+    let used = if a.on { there(a.lay.sinks) } else { [] }
+    if feeds_mic(a, a.lay) && a.lay.cable is .Some(c) {
+        used.push(c.into.clone())
+        used.push(c.end.clone())
+    }
+    let off: Vec<str> = []
+    for id in a.memory.switched_on { if !used.contains(id) { off.push(id.clone()) } }
+    let back: Vec<str> = []
+    for id in a.memory.borrowed { if !used.contains(id) && !asked(a, id) { back.push(id.clone()) } }
+    // Sonar's, which are neither switched on nor off
+    let loose: Vec<Kept> = []
+    for v in a.memory.volumes { if !used.contains(v.id) && !a.memory.switched_on.contains(v.id) && !a.memory.borrowed.contains(v.id) { loose.push(v.clone()) } }
+    if off.is_empty() && back.is_empty() && loose.is_empty() { return }
+    // programs have just been told to move
+    if a.on { World.pause(150) }
+    for id in off {
+        restore_volume(a, id)
+        // Sonar needs its devices as soon as it runs
+        if !a.status.sonar || !is_so(a.devices, id, { d => d.kind is .Sonar }) { World.set_active(id, false) catch { _ => () } }
+        a.memory.switched_on.retain({ x => x != id })
+    }
+    for v in loose { World.set_volume(v.id, Volume { level: v.level, muted: v.muted }) }
+    for id in back {
+        World.set_active(id, true) catch { _ => () }
+        restore_volume(a, id)
+        a.memory.borrowed.retain({ x => x != id })
+    }
+    a.memory.volumes.retain({ v => !back.contains(v.id) && !off.contains(v.id) && !loose.contains(v) })
+    save(a)?
+    a.devices = World.devices()
+}
+
+priv fn restore_volume(a: Arranger, id: str) needs { World } {
+    for v in a.memory.volumes { if v.id == id { World.set_volume(id, Volume { level: v.level, muted: v.muted }) } }
+}
+
+priv fn play(mut a: Arranger) needs { World } {
+    let plan = audio.Plan { latency: a.s.how_late(), keep_awake: a.s.keep_awake }
+    for i in 0..CHANNELS {
+        plan.channels.push(audio.ChannelPlan {
+            source: if a.on { a.lay.sinks[i].clone() } else { Option<str>.None },
+            output: a.lay.outputs[i].clone(),
+            programs: if a.on { a.direct.programs(i) } else { [] },
+        })
+    }
+    let feeds = feeds_mic(a, a.lay)
+    let now = World.now_ms()
+    let mic = audio.MicPlan { latency: a.s.how_late() }
+    if feeds && a.lay.cable is .Some(c) {
+        if World.recorded(c.end) { a.called = .Some(now) }
+        mic.cable = .Some(c.into.clone())
+        if is_so(a.devices, c.into, { d => d.kind.is_own() }) { mic.end = .Some(c.end.clone()) }
+    }
+    // the microphone is only opened while somebody needs it
+    let wanted = if a.called is .Some(t) { feeds && now - t < MUTED } else { false }
+    let ears = a.s.mic.listen || a.eyes.hear_test
+    if wanted || a.eyes.mic_page || ears { mic.input = a.lay.input.clone() }
+    if ears { mic.ears = a.lay.output.clone() }
+    a.status.mic_on = feeds
+    a.status.mic_open = mic.input is .Some(_)
+    World.play(plan, mic)
+}
+
+/// Keeps our devices the default ones. True if the user picked a new output or microphone.
+priv fn hold_defaults(mut a: Arranger) -> bool needs { World } fails { Problem } {
+    let .Some(main) = a.lay.sinks[GAME].clone() else { return false }
+    let calls = a.lay.sinks[CHAT].clone() ?? main.clone()
+    let now = World.now_ms()
+    a.claims.retain({ t => now - t < 10000 })
+    let (moved, again) = (false, false)
+    if picked(a, true, MEDIA_ROLE) is .Some(id) && is_real(a, id) && !is_it(a.lay.output, id) {
+        a.s.prefer(id)
+        a.news.push(.Prefer(id))
+        moved = true
+    }
+    for role in 0..ROLES {
+        let want = if role == CALLS_ROLE { calls.clone() } else { main.clone() }
+        again = again || picked(a, true, role) is .Some(_)
+        if !is_it(World.default(true, role), want) { set_default(mut a, want, role, true)? }
+        a.mine[role] = .Some(want)
+    }
+    if feeds_mic(a, a.lay) && a.lay.cable.clone() is .Some(c) {
+        if picked(a, false, CALLS_ROLE) is .Some(id) && is_mic(a, id) && !is_it(a.lay.input, id) {
+            a.s.mic.input = .Some(id.clone())
+            a.news.push(.Input(id))
+            moved = true
+        }
+        if a.s.mic.input is .None && a.lay.input.clone() is .Some(id) {
+            a.s.mic.input = .Some(id.clone())
+            a.news.push(.Input(id))
+        }
+        for role in 0..ROLES {
+            again = again || picked(a, false, role) is .Some(_)
+            if !is_it(World.default(false, role), c.end) { set_default(mut a, c.end, role, true)? }
+            a.mine_in[role] = .Some(c.end.clone())
+        }
+    } else {
+        let_go_of_mic(mut a)?
+    }
+    // Windows itself makes every new device the default one
+    if again && !a.status.is_held() { a.claims.push(now) }
+    if a.claims.len() > 4 { fail Problem.Contested }
+    moved
+}
+
+/// Nobody speaks into this one: it is ours, or Sonar has left it behind.
+priv fn is_dead_mic(a: Arranger, id: str) -> bool { is_so(a.devices, id, { d => d.kind.is_own() || (d.kind is .Sonar && !a.status.sonar) }) }
+
+/// The microphone was switched off while the rest stays on, or Sonar has left one behind that nobody
+/// speaks into any more, or Windows likes our new one.
+priv fn let_go_of_mic(mut a: Arranger) needs { World } fails { Problem } {
+    let wrong: Vec<(str, u64)> = []
+    for role in 0..ROLES {
+        let .Some(now) = World.default(false, role) else { continue }
+        if !is_dead_mic(a, now) && !is_it(a.mine_in[role], now) { continue }
+        for x in way_back(a.devices, false, a.memory.inputs, role, a.lay.input) {
+            if x is .Some(id) && !is_dead_mic(a, id) && is_active(a.devices, id) {
+                wrong.push((id.clone(), role))
+                break
+            }
+        }
+    }
+    a.mine_in = [.None, .None, .None]
+    for (to, role) in wrong { set_default(mut a, to, role, false)? }
+}
+
+/// The default device, if somebody else has chosen it since we set ours. When ours is gone,
+/// Windows has taken the next best one, and that says nothing.
+priv fn picked(a: Arranger, output: bool, role: u64) -> Option<str> needs { World } {
+    let .Some(mine) = (if output { a.mine[role].clone() } else { a.mine_in[role].clone() }) else { return .None }
+    only(World.default(output, role)) { id => id != mine && is_active(a.devices, mine) }
+}
+
+/// `ours` is for devices that must not stay the default ones.
+priv fn set_default(mut a: Arranger, id: str, role: u64, ours: bool) needs { World } fails { Problem } {
+    if ours && !a.memory.taken.contains(id) {
+        a.memory.taken.push(id.clone())
+        save(a)?
+    }
+    let last = ""
+    // a device that was switched on just now needs a moment
+    for _ in 0u64..10 {
+        match try World.set_default(id, role) {
+            .Ok(_) => return,
+            .Err(e) => { last = World.reason(e) }
+        }
+        World.pause(100)
+    }
+    fail Problem.Stuck(if device(a.devices, id) is .Some(i) { a.devices[i].name.clone() } else { id.clone() }, last)
+}
+
+/// The volume keys turn the default device, which nobody hears. So its volume is copied to the
+/// real output, and the other way round.
+priv fn match_volumes(mut a: Arranger) needs { World } {
+    let .Some(out) = a.lay.output.clone() else { return }
+    let .Some(real) = World.volume(out) else { return }
+    if a.on && a.lay.sinks[GAME].clone() is .Some(main) && World.volume(main) is .Some(found) {
+        let ours = found
+        let known = if a.levels is .Some(l) { l.output == out && l.sink == main } else { false }
+        let (ours_moved, real_moved) = if a.levels is .Some(l) { (differs(ours, l.ours), differs(real, l.real)) } else { (false, false) }
+        if known && ours_moved {
+            make_up(a, GAME)
+            World.set_volume(out, ours)
+            real = World.volume(out) ?? ours
+        } else if !known || real_moved {
+            // rather too quiet for a moment than too loud
+            if real.level > ours.level + 0.1 && a.direct.stuck(GAME) is .None { World.lift(GAME, 0.0) }
+            World.set_volume(main, real)
+            make_up(a, GAME)
+            ours = World.volume(main) ?? real
+        }
+        a.levels = .Some(Seen { output: out, sink: main, real, ours })
+    }
+    a.status.volume = real
+}
+
+/// Without a volume control in the device, Windows turns the sound down before we pick it up. The
+/// real output is turned down as well, so what is missing has to be added again.
+priv fn make_up(a: Arranger, channel: u64) needs { World } {
+    let .Some(id) = a.lay.sinks[channel].clone() else { return }
+    let missing: f32 = if World.own_volume(id).0 { 0.0 } else { -a.direct.volume(channel, World.volume_db(id)) }
+    World.lift(channel, missing.clamp(0.0, 120.0))
+}
+
+/// The channel the user, Sonar or common sense has put a program in.
+priv fn assigned(a: Arranger, key: str) -> Option<u64> {
+    let c = if a.s.apps.lookup(key) is .Some(c) { c } else if a.inherited.lookup(key) is .Some(c) { c } else { known_channel(key)? }
+    if a.s.channels[c].shown { .Some(c) } else { .None }
+}
+
+/// Whether a device is one of those we use or have used.
+priv fn is_ours(a: Arranger, id: str) -> bool { has(there(a.lay.sinks), id) || a.memory.switched_on.contains(id) || a.memory.borrowed.contains(id) }
+priv fn is_mixer(a: Arranger, id: str) -> bool { is_so(a.devices, id, { d => d.kind is .Sonar || d.kind.is_own() }) }
+
+/// Sends programs to their channels.
+priv fn steer(mut a: Arranger) needs { World } {
+    let now = World.now_ms()
+    let main = a.lay.sinks[GAME].clone()
+    let list: Vec<(u32, str)> = []
+    for s in a.sessions {
+        if s.pid == 0 || is_sonar(s.exe) || !is_so(a.devices, s.device, { d => d.output }) { continue }
+        if !list.view_of().any({ x => x.0 == s.pid }) { list.push((s.pid, s.exe.clone())) }
+    }
+    a.sent.retain({ e => list.view_of().any({ x => x.0 == e.pid }) })
+    for (pid, exe) in list {
+        let have = World.route(pid)
+        let sink = if assigned(a, app_key(exe)) is .Some(c) { a.lay.sinks[c].clone() } else { Option<str>.None }
+        let want: Option<str> = .None
+        if sink is .Some(id) {
+            want = sink.clone()
+            // the default device is the right one already, unless the program ended up elsewhere
+            if is_it(main, id) && have.media is .None {
+                let astray = a.sessions.view_of().any({ x => x.pid == pid && x.active && x.device != id && is_ours(a, x.device) })
+                if !astray { want = .None }
+            }
+        } else if have.media is .Some(id) && is_active(a.devices, id) && !is_mixer(a, id) && !is_ours(a, id) {
+            // somebody sent it to a real device on purpose
+            continue
+        }
+        if have.media is .None && want is .None { continue }
+        // from here on it is where it is because of us, even if Sonar has sent it to the same place
+        let at = a.memory.routes.find(.Some(exe.clone()))
+        let moved = Moved { from: audio.Route { media: only(have.media) { id => is_mixer(a, id) || !is_ours(a, id) }, calls: only(have.calls) { id => is_mixer(a, id) || !is_ours(a, id) } } }
+        if at is .Some(k) && a.memory.routes.v[k].is_ours(have) { moved = a.memory.routes.v[k].clone() }
+        if want is .Some(id) && !moved.to.contains(id) { moved.to.push(id.clone()) }
+        let news = if at is .Some(k) { a.memory.routes.v[k] != moved } else { true }
+        if news {
+            if at is .Some(k) { a.memory.routes.v[k] = moved } else { let _ = add(mut a.memory.routes, exe, moved) }
+            save(a) catch { _ => () }
+        }
+        if have.media == want && have.calls == want { continue }
+        let i = a.sent.len()
+        for k in 0..a.sent.len() { if a.sent[k].pid == pid { i = k } }
+        if i == a.sent.len() { a.sent.push(Sent { pid, to: want.clone() }) }
+        if a.sent[i].to != want { a.sent[i] = Sent { pid, to: want.clone() } }
+        if a.sent[i].times >= 4 || (a.sent[i].times > 0 && now - a.sent[i].at < 1500) { continue }
+        a.sent[i].times += 1
+        a.sent[i].at = now
+        World.set_route(pid, audio.Route { media: want.clone(), calls: want }) catch { _ => () }
+    }
+}
+
+/// The channel whose silent device this is.
+priv fn channel_at(a: Arranger, id: str) -> Option<u64> {
+    for i in 0..CHANNELS { if a.on && is_it(a.lay.sinks[i], id) { return .Some(i) } }
+    .None
+}
+
+/// The programs as the window shows them.
+priv fn list_apps(a: Arranger) -> Vec<App> needs { World } {
+    let now = World.now_ms()
+    let by_itself: Vec<(u32, bool)> = []
+    if a.on { for i in 0..CHANNELS { for p in a.direct.programs(i) { by_itself.push(p) } } }
+    let apps: Vec<App> = []
+    for s in a.sessions {
+        if is_sonar(s.exe) || !is_so(a.devices, s.device, { d => d.output }) { continue }
+        let key = app_key(s.exe)
+        let at = channel_at(a, s.device)
+        let past: Option<str> = if a.on && s.active && is_real(a, s.device) { .Some(s.device.clone()) } else { .None }
+        let asked = assigned(a, key)
+        if asked is .Some(c) && a.on && a.lay.sinks[c] is .None { asked = .None }
+        // where it is heard counts more than where it should be, but it needs a moment to move over
+        let settled = asked is .None || !a.sent.view_of().any({ e => e.pid == s.pid && now - e.at <= 3000 })
+        let heard: Option<u64> = if s.active && settled { at } else { .None }
+        let direct = by_itself.contains((s.pid, true))
+        let stays = asked is .Some(_) && heard is .Some(_) && heard != asked
+        let k = apps.len()
+        for i in 0..apps.len() { if apps[i].key == key { k = i } }
+        if k < apps.len() {
+            if heard is .Some(c) && !apps[k].active {
+                apps[k].channel = c
+                apps[k].stays = stays
+            }
+            if s.active && at is .Some(_) { apps[k].past = .None } else if !apps[k].active { apps[k].past = past }
+            apps[k].active = apps[k].active || s.active
+            apps[k].direct = apps[k].direct || direct
+        } else {
+            let channel = if heard is .Some(c) { c } else if asked is .Some(c) { c } else { GAME }
+            apps.push(App { name: World.name(s.exe), key, exe: s.exe.clone(), channel, active: s.active, past, stays, movable: s.exe != audio.SYSTEM, direct })
+        }
+    }
+    apps.sort_by({ a, b => if a.active != b.active { if a.active { .Less } else { .Greater } } else { std.Ord.cmp(std.text.lower(a.name), std.text.lower(b.name)) } })
+    apps
+}
+
+priv fn health_of(a: Arranger, id: Option<str>) -> audio.Health needs { World } {
+    if a.on && id is .Some(x) { World.health(x) } else { .Off }
+}
+
+/// Collects what the window shows.
+priv fn report(mut a: Arranger) needs { World } {
+    if !a.on { match_volumes(mut a) }
+    let st = Status {
+        on: a.on,
+        problem: a.status.problem.clone(),
+        output: a.lay.output.clone(),
+        outputs: a.lay.outputs.clone(),
+        sinks: a.lay.sinks.clone(),
+        output_health: health_of(a, a.lay.output),
+        volume: a.status.volume,
+        input: a.lay.input.clone(),
+        mic_on: a.status.mic_on,
+        mic_open: a.status.mic_open,
+        mic_health: World.mic_health(),
+        apps: list_apps(a),
+        sonar: a.status.sonar,
+        job: a.status.job,
+        devices: a.devices.clone(),
+        meters: World.outlets(),
+    }
+    for i in 0..CHANNELS {
+        if a.on { st.stuck[i] = a.direct.stuck(i) }
+        st.health[i] = health_of(a, a.lay.sinks[i])
+    }
+    for d in a.devices {
+        if !d.output { continue }
+        let end = if audio.other_end(d, a.devices) is .Some(i) { works(a, a.devices[i].id) } else { true }
+        if !works(a, d.id) || !end { st.deaf.push(d.id.clone()) }
+    }
+    if a.lay.cable is .Some(c) {
+        if device(a.devices, c.end) is .Some(i) { st.cable = .Some(a.devices[i].clone()) }
+        for s in a.sessions {
+            if !s.active || s.device != c.end { continue }
+            let n = World.name(s.exe)
+            if !st.callers.contains(n) { st.callers.push(n) }
+        }
+    }
+    a.status = st
+}

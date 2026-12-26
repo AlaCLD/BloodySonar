@@ -1,0 +1,238 @@
+/// The microphone.
+namespace ui
+
+/// What the microphone is being used for right now, in words.
+fn mic_state(m: app.Model) -> (str, theme.Color) {
+    let l = m.lang
+    if m.s.now_input is .None { return (l.t("No microphone is plugged in."), theme.FAINT) }
+    if !m.s.mic.on { return (l.t("Other programs hear the microphone as it is."), theme.FAINT) }
+    let .Some(cable) = m.status.cable else { return (l.t("Needs a virtual cable that other programs can record from. See the settings."), theme.WARN) }
+    if m.status.mic_health is .Broken(why) { return (l.tf("The microphone does not answer. Trying again… ({})", [why.clone()]), theme.WARN) }
+    if !m.status.on { return (l.t("Starts working as soon as Tizbas is on."), theme.FAINT) }
+    if m.status.callers.is_empty() { return (l.tf("Ready. Programs find it as “{}”.", [device_title(m, cable)]), theme.SOFT) }
+    let names = ""
+    for c in m.status.callers { names = if names == "" { c.clone() } else { "$names, $c" } }
+    (l.tf("In use: {}", [names]), theme.GOOD)
+}
+
+fn input_picker(mut ui: Ui, mut m: app.Model, a: R) needs { win.Win } {
+    let now = m.s.now_input.clone()
+    let me = id("microphone")
+    let list: Vec<audio.Device> = []
+    for d in m.status.devices { if !d.output && d.active && d.kind == .Microphone { list.push(d.clone()) } }
+    if ui.picker(me, a, icons.MIC, title_or(m, now, m.lang.t("Nothing plugged in")), SMALL) {
+        let menu: Vec<Item> = []
+        for d in list { menu.push(Item { icon: icons.MIC, mark: now == .Some(d.id.clone()), ..item(device_title(m, d)) }) }
+        ui.open_menu(me, a, menu)
+    }
+    if ui.picked(me) is .Some(n) && n < list.len() { m.s.mic.input = .Some(list[n].id.clone()) }
+}
+
+/// Shown instead of a page that has nothing to show.
+fn empty_page(mut ui: Ui, a: R, icon: str, title: str, text: str) needs { win.Win } {
+    let c = a.mid(420.0, 180.0)
+    let x = c.center().x
+    ui.g.disc(p(x, c.y + 32.0), 32.0, theme.CARD)
+    ui.g.icon(r(x - 16.0, c.y + 16.0, 32.0, 32.0), icon, theme.FAINT)
+    let _ = ui.g.text(r(c.x, c.y + 78.0, c.w, 26.0), title, HEAD, theme.INK, .Center)
+    let w = ui.g.width(text, BODY).min(c.w)
+    let _ = ui.g.para(r(x - w * 0.5, c.y + 108.0, w + 1.0, 60.0), text, BODY, theme.FAINT)
+}
+
+fn mic_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Win } {
+    let l = m.lang
+    let a = page
+    ui.accent = theme.MIC
+    if m.s.now_input is .None {
+        empty_page(mut ui, a, icons.MIC, l.t("No microphone is plugged in."), l.t("Plug one in and its settings appear here."))
+        return
+    }
+    let spot = app.Spot.Mic
+    let _ = page_head(mut ui, mut m, mut v, spot, mut a, icons.MIC, l.t("Microphone"), title_or(m, m.s.now_input, ""))
+
+    let wide = a.w >= 1000.0
+    let low: f32 = if wide { 208.0 } else { 208.0 * 2.0 + 14.0 }
+    let high = (a.h - low - 14.0 - 110.0).max(330.0)
+    let all = 110.0 + high + 14.0 + low
+    let me = id("page")
+    let shown = r(a.x - 8.0, a.y, a.w + 16.0, a.h)
+    let dy = ui.scroll_begin(me, shown)
+    let b = r(a.x, a.y + dy, a.w, all)
+
+    let first = b.top(96.0).columns([1.45, 1.0], 14.0)
+    let _ = b.top(14.0)
+    test_card(mut ui, mut m, first[0])
+    use_card(mut ui, mut m, mut v, first[1])
+    eq_card(mut ui, mut m, mut v, spot, b.top(high))
+    let _ = b.top(14.0)
+    let cells = four_cells(mut b, wide, [1.0, 1.0], [1.0, 1.0], [1.1, 1.2, 1.0, 1.0])
+    let s = m.s.voice().sound
+    let was = s.clone()
+    clean_card(mut ui, m, cells[0], mut s)
+    gate_card(mut ui, m, cells[1], mut s)
+    press_card(mut ui, m, cells[2], mut s)
+    if s != was { m.s.edit_voice({ mut t => t.sound = s.clone() }) }
+    let rest = tone_card(mut ui, mut m, spot, cells[3])
+    let _ = rest.top(8.0)
+    let rumble = s.rumble
+    let line = rest.top(28.0)
+    if ui.switch_row(id("rumble"), line, l.t("Cut rumble"), mut rumble) { m.s.edit_voice({ mut t => t.sound.rumble = rumble }) }
+    let over = ui.over(line)
+    ui.hint(line, over, l.t("Removes desk thumps, traffic and fan rumble below the voice"))
+    ui.scroll_end(me, shown, all)
+    if m.status.mic_open { ui.again = true }
+}
+
+priv fn test_card(mut ui: Ui, mut m: app.Model, a: R) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let one = b.left((b.w * 0.4).min(230.0))
+    let _ = b.left(18.0)
+    let two = b.take_right(132.0)
+    b.w -= 18.0
+    input_picker(mut ui, mut m, one.top(32.0))
+    let _ = one.top(8.0)
+    let _ = ui.switch_row(id("listen"), one.top(28.0), l.t("Hear yourself"), mut m.s.mic.listen)
+
+    let open = m.status.mic_open
+    let (before, after, trial, test_at, tape) = m.hub({ h => (h.mic.input.take(), h.mic.output.take(), h.mic_test(), h.mic.test_at.get(), h.has_tape()) })
+    let w = widest_small(mut ui, [l.t("Before"), l.t("After")]) + 12.0
+    for (n, name, level, c) in [(0u64, l.t("Before"), before, theme.SOFT), (1u64, l.t("After"), after, theme.MIC)] {
+        let line = b.top(34.0)
+        let _ = ui.g.text(line.left(w), name, SMALL, theme.FAINT, .Left)
+        ui.meter_flat(sub(6, "mic level", n), line.mid(line.w, 8.0), if open { level } else { 0.0 }, c)
+    }
+
+    let rec = two.top(32.0)
+    let play = r(two.x, two.y + 4.0, two.w, 32.0)
+    let (recording, playing) = (trial == .Record, trial == .Play)
+    let left = (audio.TAPE.to_f32() * (1.0 - test_at)).ceil()
+    let label = if recording { l.tf("Stop ({} s)", [fixed(left, 0)]) } else { l.t("Record") }
+    if ui.button(id("mic record"), rec, label, if recording { icons.STOP } else { icons.RECORD }, if recording { .Bad } else { .Plain }) {
+        // hear it right away
+        let to: audio.MicTest = if recording { .Play } else { .Record }
+        m.hub({ h => h.set_mic_test(to) })
+    }
+    ui.g.fade = if tape || playing { 1.0 } else { 0.4 }
+    if ui.button(id("mic play"), play, if playing { l.t("Stop") } else { l.t("Play") }, if playing { icons.STOP } else { icons.PLAY }, .Plain) && (tape || playing) {
+        let to: audio.MicTest = if playing { .Off } else { .Play }
+        m.hub({ h => h.set_mic_test(to) })
+    }
+    ui.g.fade = 1.0
+    if trial != .Off {
+        let at = if recording { rec } else { play }
+        ui.g.round(r(at.x + 8.0, at.bottom() - 4.0, (at.w - 16.0) * test_at, 2.0), 1.0, if recording { theme.BAD } else { theme.MIC })
+        ui.again = true
+    }
+    let over = ui.over(rec)
+    ui.hint(rec, over && !recording, l.t("Say something, then turn the knobs while the recording repeats. Nobody else hears it."))
+}
+
+priv fn widest_small(mut ui: Ui, names: [str]) -> f32 needs { win.Win } {
+    let w: f32 = 0.0
+    for n in names { w = w.max(ui.g.width(n, SMALL)) }
+    w
+}
+
+priv fn use_card(mut ui: Ui, mut m: app.Model, mut v: View, a: R) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let _ = ui.switch_row(id("mic on"), b.top(26.0), l.t("Use in other programs"), mut m.s.mic.on)
+    let _ = b.top(6.0)
+    let (text, c) = mic_state(m)
+    if m.s.mic.on && m.status.cable is .None {
+        let w = ui.button_width(l.t("Settings"), false)
+        let at = b.take_right(w).mid(w, 30.0)
+        if ui.button(id("mic to options"), at, l.t("Settings"), "", .Plain) { v.go(mut ui, .Options) }
+        b.w -= 10.0
+    }
+    let _ = ui.g.para(b, text, SMALL, c)
+}
+
+priv fn clean_card(mut ui: Ui, m: app.Model, a: R, mut s: app.Voice) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    card_switch(mut ui, mut b, id("clean"), icons.SPARK, l.t("Noise removal"), mut s.clean_on)
+    let _ = ui.g.para(b.top(58.0), l.t("DeepFilterNet keeps your voice and takes out keyboards, fans and everything else."), SMALL, theme.FAINT)
+    ui.g.fade = if s.clean_on { 1.0 } else { 0.45 }
+    let w = ui.g.width(l.t("Strength"), BODY) + 10.0
+    slider_row(mut ui, id("clean amount"), b.top(34.0), l.t("Strength"), w, mut s.clean, HALF, { v => percent(l, v) })
+    let _ = b.top(12.0)
+    let bar = b.top(6.0)
+    let on = s.clean_on && m.status.mic_open
+    let voice = m.hub({ h => h.mic.voice.get() })
+    let part = ui.glide(id("voice share"), if on { ((voice + 15.0) / 50.0).clamp(0.0, 1.0) } else { 0.0 }, 9.0)
+    ui.g.round(bar, 3.0, theme.WELL)
+    if part > 0.01 { ui.g.round(r(bar.x, bar.y, bar.w * part, bar.h), 3.0, theme.BAD.mix(theme.GOOD, (part * 1.6).min(1.0))) }
+    let line = b.top(20.0)
+    let _ = ui.g.text(line.left(b.w * 0.5), l.t("noise"), TINY, theme.FAINT, .Left)
+    let _ = ui.g.text(line, l.t("voice"), TINY, theme.FAINT, .Right)
+    ui.g.fade = 1.0
+}
+
+const GATE: Range = range(-90.0, 0.0, 1.0, -60.0)
+
+priv fn gate_card(mut ui: Ui, m: app.Model, a: R, mut s: app.Voice) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    card_switch(mut ui, mut b, id("gate"), icons.GATE, l.t("Noise gate"), mut s.gate_on)
+    let (input, found, opened) = m.hub({ h => (h.mic.gate_input.get(), h.mic.gate_threshold.get(), h.mic.gate_open.get()) })
+    ui.g.fade = if s.gate_on { 1.0 } else { 0.45 }
+    let at: u64 = if s.gate_auto { 0 } else { 1 }
+    if ui.segments(id("gate mode"), b.top(30.0), [l.t("Automatic"), l.t("By hand")], mut at) {
+        s.gate_auto = at == 0
+        // carry on from where the automatic one was
+        if at == 1 { s.gate = found.round().clamp(-90.0, 0.0) }
+    }
+    let _ = b.top(12.0)
+    let live = s.gate_on && m.status.mic_open
+    let (level, _) = ui.follow(id("gate level"), if live { std.f32.pow(10.0, input / 20.0) } else { 0.0 })
+    let threshold = if s.gate_auto { found } else { s.gate }
+    let bar = b.top(10.0)
+    let (now, mark) = (along(bar, level), along(bar, threshold))
+    ui.g.round(bar, 5.0, theme.WELL)
+    if now > bar.x + 9.0 { ui.g.round(r(bar.x, bar.y, now - bar.x, bar.h), 5.0, if live && opened { theme.GOOD } else { theme.FAINT }) }
+    ui.g.rect(r(mark - 1.0, bar.y - 4.0, 2.0, bar.h + 8.0), theme.INK)
+    let _ = b.top(6.0)
+    let line = b.top(30.0)
+    if s.gate_auto {
+        let _ = ui.g.text(line, l.tf("Opens at {} dB", [signed(threshold, 0)]), BODY, theme.SOFT, .Left)
+    } else {
+        let n = line.take_right(64.0)
+        line.w = bar.w - 72.0
+        let _ = ui.slider(id("gate at"), line, mut s.gate, GATE)
+        let _ = ui.number(id("gate number"), n.mid(64.0, 26.0), mut s.gate, GATE, { v => "${signed(v, 0)} dB" })
+    }
+    let _ = b.top(6.0)
+    let _ = ui.g.para(b, if s.gate_auto { l.t("Learns how loud your room is and opens for anything above it.") } else { l.t("Silent until your voice is louder than the white mark.") }, SMALL, theme.FAINT)
+    ui.g.fade = 1.0
+}
+
+/// Where a level is on the bar of the gate.
+priv fn along(bar: R, db: f32) -> f32 { bar.x + 8.0 + (bar.w - 16.0) * ((db + 90.0) / 90.0).clamp(0.0, 1.0) }
+
+priv fn press_card(mut ui: Ui, m: app.Model, a: R, mut s: app.Voice) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    card_switch(mut ui, mut b, id("comp"), icons.SQUEEZE, l.t("Compressor"), mut s.comp_on)
+    let _ = ui.g.para(b.top(58.0), l.t("Makes quiet and loud words equally loud."), SMALL, theme.FAINT)
+    ui.g.fade = if s.comp_on { 1.0 } else { 0.45 }
+    let w = ui.g.width(l.t("Strength"), BODY) + 10.0
+    slider_row(mut ui, id("comp amount"), b.top(34.0), l.t("Strength"), w, mut s.comp, HALF, { v => percent(l, v) })
+    let _ = b.top(12.0)
+    let bar = b.top(6.0)
+    let now = m.hub({ h => h.mic.compressed.take() }).abs()
+    let g = ui.glide(id("comp now"), if s.comp_on && m.status.mic_open { now } else { 0.0 }, 12.0)
+    ui.g.round(bar, 3.0, theme.WELL)
+    if g > 0.1 {
+        let w = bar.w * (g / 24.0).min(1.0)
+        ui.g.round(r(bar.right() - w, bar.y, w, bar.h), 3.0, ui.accent)
+    }
+    let _ = ui.g.text(b.top(20.0), l.tf("holds back {} dB", [fixed(g, 0)]), TINY, theme.FAINT, .Right)
+    ui.g.fade = 1.0
+}

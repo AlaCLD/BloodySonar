@@ -1,0 +1,488 @@
+/// Everything this program asks of Windows. Interfaces are plain addresses here, and their methods are
+/// called by number.
+namespace win
+
+pub shareable extern service Win {
+    // memory
+    fn word(mut out: u64, from: u64, n: u64) -> u64 = "memcpy";
+    fn get_bytes(@ptr mut out: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn get_words(@ptr mut out: [u16], from: u64, n: u64) -> u64 = "memcpy";
+    fn get_floats(@ptr mut out: [f32], from: u64, n: u64) -> u64 = "memcpy";
+    fn put_bytes(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
+    fn put_words(to: u64, @ptr from: [u16], n: u64) -> u64 = "memcpy";
+    fn put_longs(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy";
+    fn put_floats(to: u64, @ptr from: [f32], n: u64) -> u64 = "memcpy";
+    fn text_len(p: u64) -> u64 = "wcslen";
+    fn bytes_len(p: u64) -> u64 = "strlen";
+    fn heap() -> u64 = "GetProcessHeap";
+    fn alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc";
+    fn free(heap: u64, flags: u32, p: u64) -> i32 = "HeapFree";
+    fn control(new: u32, mask: u32) -> u32 = "_controlfp";
+
+    // time, threads and events
+    fn counter(mut out: u64) -> i32 = "QueryPerformanceCounter";
+    fn frequency(mut out: u64) -> i32 = "QueryPerformanceFrequency";
+    fn sleep(ms: u32) = "Sleep";
+    fn local_time(@ptr mut out: [u16]) = "GetLocalTime";
+    fn lower(@ptr mut text: [u16], n: u32) -> u32 = "CharLowerBuffW";
+    fn event_new(sec: u64, manual: i32, on: i32, name: u64) -> u64 = "CreateEventW";
+    fn event_set(h: u64) -> i32 = "SetEvent";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn wait_many(n: u32, @ptr h: [u64], all: i32, ms: u32) -> u32 = "WaitForMultipleObjects";
+    fn timer_new(sec: u64, name: u64, flags: u32, access: u32) -> u64 = "CreateWaitableTimerExW";
+    fn timer_set(h: u64, @ptr due: [i64], period: i32, done: u64, arg: u64, wake: i32) -> i32 = "SetWaitableTimer";
+    fn mutex_new(sec: u64, own: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
+    fn mutex_free(h: u64) -> i32 = "ReleaseMutex";
+    fn pro_audio(@ptr task: [u16], mut index: u32) -> u64 = "AvSetMmThreadCharacteristicsW";
+    fn pro_priority(h: u64, p: i32) -> i32 = "AvSetMmThreadPriority";
+    fn pro_done(h: u64) -> i32 = "AvRevertMmThreadCharacteristics";
+
+    // programs
+    fn own_pid() -> u32 = "GetCurrentProcessId";
+    fn own_process() -> u64 = "GetCurrentProcess";
+    fn process_info(h: u64, class: i32, @ptr what: [u32], n: u32) -> i32 = "SetProcessInformation";
+    fn process_open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn process_path(h: u64, flags: u32, @ptr mut out: [u16], mut n: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn process_exit(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn process_end(h: u64, code: u32) -> i32 = "TerminateProcess";
+    fn process_start(app: u64, @ptr mut line: [u16], psec: u64, tsec: u64, inherit: i32, flags: u32, env: u64, dir: u64, @ptr start: [u64], @ptr mut out: [u64]) -> i32 = "CreateProcessW";
+    fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn snapshot_first(h: u64, @ptr mut e: [u8]) -> i32 = "Process32FirstW";
+    fn snapshot_next(h: u64, @ptr mut e: [u8]) -> i32 = "Process32NextW";
+    fn module_path(h: u64, @ptr mut out: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    fn module(name: u64) -> u64 = "GetModuleHandleW";
+    fn variable(@ptr name: [u16], @ptr mut out: [u16], n: u32) -> u32 = "GetEnvironmentVariableW";
+    fn language() -> u16 = "GetUserDefaultUILanguage";
+    fn exit(code: u32) = "ExitProcess";
+    fn std_set(which: u32, h: u64) -> i32 = "SetStdHandle";
+    fn std_get(which: u32) -> u64 = "GetStdHandle";
+
+    // errors
+    fn last_error() -> u32 = "GetLastError";
+    fn format_message(flags: u32, src: u64, code: u32, lang: u32, @ptr mut out: [u16], n: u32, args: u64) -> u32 = "FormatMessageW";
+
+    // files
+    fn file_open(@ptr name: [u16], access: u32, share: u32, sec: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn file_read(h: u64, @ptr mut out: [u8], n: u32, mut done: u32, over: u64) -> i32 = "ReadFile";
+    fn file_write(h: u64, @ptr from: [u8], n: u32, mut done: u32, over: u64) -> i32 = "WriteFile";
+    fn file_size(h: u64, mut out: u64) -> i32 = "GetFileSizeEx";
+    fn file_flush(h: u64) -> i32 = "FlushFileBuffers";
+    fn file_move(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn file_copy(@ptr from: [u16], @ptr to: [u16], not_over: i32) -> i32 = "CopyFileW";
+    fn file_kind(@ptr name: [u16]) -> u32 = "GetFileAttributesW";
+    fn file_delete(@ptr name: [u16]) -> i32 = "DeleteFileW";
+    fn folder_delete(@ptr name: [u16]) -> i32 = "RemoveDirectoryW";
+    fn folder_new(@ptr name: [u16], sec: u64) -> i32 = "CreateDirectoryW";
+    fn find_first(@ptr name: [u16], @ptr mut out: [u8]) -> u64 = "FindFirstFileW";
+    fn find_close(h: u64) -> i32 = "FindClose";
+    fn version_size(@ptr name: [u16], mut zero: u32) -> u32 = "GetFileVersionInfoSizeW";
+    fn version_read(@ptr name: [u16], zero: u32, n: u32, @ptr mut out: [u8]) -> i32 = "GetFileVersionInfoW";
+    fn version_find(@ptr data: [u8], @ptr what: [u16], mut out: u64, mut n: u32) -> i32 = "VerQueryValueW";
+
+    fn resource_find(module: u64, name: u64, kind: u64) -> u64 = "FindResourceW";
+    fn resource_size(module: u64, r: u64) -> u32 = "SizeofResource";
+    fn resource_load(module: u64, r: u64) -> u64 = "LoadResource";
+    fn resource_lock(h: u64) -> u64 = "LockResource";
+
+    // registry
+    fn reg_open(root: u64, @ptr path: [u16], zero: u32, access: u32, mut out: u64) -> i32 = "RegOpenKeyExW";
+    fn reg_close(h: u64) -> i32 = "RegCloseKey";
+    fn reg_key(h: u64, i: u32, @ptr mut name: [u16], mut n: u32, a: u64, b: u64, c: u64, d: u64) -> i32 = "RegEnumKeyExW";
+    fn reg_text(h: u64, @ptr key: [u16], @ptr value: [u16], flags: u32, kind: u64, @ptr mut out: [u16], mut n: u32) -> i32 = "RegGetValueW";
+    fn reg_set(h: u64, @ptr key: [u16], @ptr value: [u16], kind: u32, @ptr data: [u16], n: u32) -> i32 = "RegSetKeyValueW";
+    fn reg_drop(h: u64, @ptr key: [u16], @ptr value: [u16]) -> i32 = "RegDeleteKeyValueW";
+
+    // devices
+    fn setup_new(cls: Guid, window: u64) -> u64 = "SetupDiCreateDeviceInfoList";
+    fn setup_open(set: u64, @ptr place: [u16], window: u64, flags: u32, @ptr mut info: [u8]) -> i32 = "SetupDiOpenDeviceInfoW";
+    fn setup_create(set: u64, @ptr place: [u16], cls: Guid, @ptr about: [u16], window: u64, flags: u32, @ptr mut info: [u8]) -> i32 = "SetupDiCreateDeviceInfoW";
+    fn setup_set(set: u64, @ptr mut info: [u8], what: u32, @ptr data: [u16], n: u32) -> i32 = "SetupDiSetDeviceRegistryPropertyW";
+    fn setup_call(what: u32, set: u64, @ptr mut info: [u8]) -> i32 = "SetupDiCallClassInstaller";
+    fn setup_end(set: u64) -> i32 = "SetupDiDestroyDeviceInfoList";
+    fn setup_status(mut state: u32, mut problem: u32, dev: u32, flags: u32) -> u32 = "CM_Get_DevNode_Status";
+    fn setup_install(window: u64, set: u64, @ptr mut info: [u8], driver: u64, flags: u32, mut restart: i32) -> i32 = "DiInstallDevice";
+    fn setup_uninstall(window: u64, set: u64, @ptr mut info: [u8], flags: u32, mut restart: i32) -> i32 = "DiUninstallDevice";
+    fn shell_run(@ptr mut what: [u64]) -> i32 = "ShellExecuteExW";
+
+    // the database that comes with Windows
+    fn sql_open(@ptr file: [u8], mut db: u64, flags: i32, vfs: u64) -> i32 = "sqlite3_open_v2";
+    fn sql_prepare(db: u64, @ptr query: [u8], n: i32, mut st: u64, tail: u64) -> i32 = "sqlite3_prepare_v2";
+    fn sql_step(st: u64) -> i32 = "sqlite3_step";
+    fn sql_text(st: u64, column: i32) -> u64 = "sqlite3_column_text";
+    fn sql_end(st: u64) -> i32 = "sqlite3_finalize";
+    fn sql_close(db: u64) -> i32 = "sqlite3_close";
+
+    // components
+    fn com_start(zero: u64, mode: u32) -> i32 = "CoInitializeEx";
+    fn com_end() = "CoUninitialize";
+    fn com_new(cls: Guid, outer: u64, ctx: u32, iid: Guid, mut out: u64) -> i32 = "CoCreateInstance";
+    fn com_free(p: u64) = "CoTaskMemFree";
+    fn variant_clear(@ptr mut v: [u64]) -> i32 = "PropVariantClear";
+    fn factory(name: u64, iid: Guid, mut out: u64) -> i32 = "RoGetActivationFactory";
+    fn hstring(@ptr text: [u16], n: u32, mut out: u64) -> i32 = "WindowsCreateString";
+    fn hstring_free(h: u64) -> i32 = "WindowsDeleteString";
+    fn hstring_text(h: u64, mut n: u32) -> u64 = "WindowsGetStringRawBuffer";
+    fn listen_to(@ptr path: [u16], iid: Guid, @ptr what: [u64], done: u64, mut op: u64) -> i32 = "ActivateAudioInterfaceAsync";
+
+    // what Windows calls on our own objects
+    @c_symbol("tizbas_query") fn own_query() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("tizbas_count") fn own_count() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("tizbas_raise") fn own_raise() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("tizbas_raise_other") fn own_raise_other() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("tizbas_quiet") fn own_quiet() -> std.ffi.CFn<fn(u64) -> i32>;
+
+    // drawing
+    fn d3d(adapter: u64, kind: i32, software: u64, flags: u32, levels: u64, n: u32, sdk: u32, mut out: u64, level: u64, context: u64) -> i32 = "D3D11CreateDevice";
+    fn d2d(kind: i32, iid: Guid, options: u64, mut out: u64) -> i32 = "D2D1CreateFactory";
+    fn dwrite(kind: i32, iid: Guid, mut out: u64) -> i32 = "DWriteCreateFactory";
+    fn icon_take(@ptr file: [u16], i: i32, flags: u32, mut large: u64, small: u64, size: u32) -> i32 = "SHDefExtractIconW";
+    fn icon_of(@ptr file: [u16], attributes: u32, @ptr mut info: [u64], n: u32, flags: u32) -> u64 = "SHGetFileInfoW";
+    fn icon_end(h: u64) -> i32 = "DestroyIcon";
+
+    // windows
+    fn own_thread() -> u32 = "GetCurrentThreadId";
+    fn message_peek(@ptr mut msg: [u64], window: u64, from: u32, to: u32, take: u32) -> i32 = "PeekMessageW";
+    fn message_get(@ptr mut msg: [u64], window: u64, from: u32, to: u32) -> i32 = "GetMessageW";
+    fn message_translate(@ptr msg: [u64]) -> i32 = "TranslateMessage";
+    fn message_send_on(@ptr msg: [u64]) -> i64 = "DispatchMessageW";
+    fn message_post(window: u64, what: u32, w: u64, l: u64) -> i32 = "PostMessageW";
+    fn message_quit(code: i32) = "PostQuitMessage";
+    fn message_number(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW";
+    fn message_wait(n: u32, @ptr h: [u64], ms: u32, what: u32, how: u32) -> u32 = "MsgWaitForMultipleObjectsEx";
+    fn message_box(window: u64, @ptr text: [u16], title: u64, kind: u32) -> i32 = "MessageBoxW";
+    fn thread_post(thread: u32, what: u32, w: u64, l: u64) -> i32 = "PostThreadMessageW";
+    fn class_new(@ptr about: [u64]) -> u16 = "RegisterClassExW";
+    fn window_new(look: u32, class: u64, @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, me: u64, arg: u64) -> u64 = "CreateWindowExW";
+    fn window_end(h: u64) -> i32 = "DestroyWindow";
+    fn window_default(h: u64, msg: u32, w: u64, l: u64) -> u64 = "DefWindowProcW";
+    fn window_get(h: u64, what: i32) -> u64 = "GetWindowLongPtrW";
+    fn window_set(h: u64, what: i32, to: u64) -> u64 = "SetWindowLongPtrW";
+    fn window_show(h: u64, how: i32) -> i32 = "ShowWindow";
+    fn window_visible(h: u64) -> i32 = "IsWindowVisible";
+    fn window_small(h: u64) -> i32 = "IsIconic";
+    fn window_exists(h: u64) -> i32 = "IsWindow";
+    fn window_front(h: u64) -> i32 = "SetForegroundWindow";
+    fn window_inner(h: u64, @ptr mut at: [i32]) -> i32 = "GetClientRect";
+    fn window_dpi(h: u64) -> u32 = "GetDpiForWindow";
+    fn window_placed(h: u64, @ptr mut at: [u32]) -> i32 = "GetWindowPlacement";
+    fn window_place(h: u64, after: u64, x: i32, y: i32, w: i32, hi: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn window_valid(h: u64, at: u64) -> i32 = "ValidateRect";
+    fn window_look(h: u64, what: u32, @ptr v: [u32], n: u32) -> i32 = "DwmSetWindowAttribute";
+    fn window_find(@ptr class: [u16], title: u64) -> u64 = "FindWindowW";
+    fn window_pid(h: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn window_let_front(pid: u32) -> i32 = "AllowSetForegroundWindow";
+    fn window_around(@ptr mut at: [i32], style: u32, menu: i32, look: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi";
+    fn dpi_aware(how: u64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn dpi_system() -> u32 = "GetDpiForSystem";
+    fn dpi_of(screen: u64, kind: i32, mut x: u32, mut y: u32) -> i32 = "GetDpiForMonitor";
+    fn screen_with(@ptr at: [i32], or: u32) -> u64 = "MonitorFromRect";
+    fn screen_at(at: u64, or: u32) -> u64 = "MonitorFromPoint";
+    fn screen_info(h: u64, @ptr mut info: [i32]) -> i32 = "GetMonitorInfoW";
+    fn metric(what: i32) -> i32 = "GetSystemMetrics";
+    fn metric_at(what: i32, dpi: u32) -> i32 = "GetSystemMetricsForDpi";
+    fn brush_new(color: u32) -> u64 = "CreateSolidBrush";
+    fn image(module: u64, name: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW";
+    fn cursor(module: u64, name: u64) -> u64 = "LoadCursorW";
+    fn cursor_set(h: u64) -> u64 = "SetCursor";
+    fn mouse_at(@ptr mut at: [i32]) -> i32 = "GetCursorPos";
+    fn mouse_track(@ptr how: [u64]) -> i32 = "TrackMouseEvent";
+    fn mouse_hold(h: u64) -> u64 = "SetCapture";
+    fn mouse_let_go() -> i32 = "ReleaseCapture";
+    fn key_state(k: i32) -> i16 = "GetKeyState";
+    fn drop_accept(h: u64, on: i32) = "DragAcceptFiles";
+    fn drop_name(drop: u64, i: u32, @ptr mut out: [u16], n: u32) -> u32 = "DragQueryFileW";
+    fn drop_end(drop: u64) = "DragFinish";
+    fn shell_open(window: u64, verb: u64, what: u64, args: u64, dir: u64, how: i32) -> u64 = "ShellExecuteW";
+    fn library(@ptr name: [u16], zero: u64, how: u32) -> u64 = "LoadLibraryExW";
+    fn library_find(module: u64, name: u64) -> u64 = "GetProcAddress";
+    @indirect fn f_i(f: u64, a: i32) -> i32;
+    @indirect fn f_do(f: u64);
+    @c_symbol("tizbas_window") fn own_window() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+
+    // the notification area and its menu
+    fn icon_notify(what: u32, @ptr about: [u8]) -> i32 = "Shell_NotifyIconW";
+    fn icon_make(@ptr about: [u64]) -> u64 = "CreateIconIndirect";
+    fn bitmap_new(dc: u64, @ptr about: [u32], how: u32, mut bits: u64, part: u64, at: u32) -> u64 = "CreateDIBSection";
+    fn bitmap_mask(w: i32, h: i32, planes: u32, depth: u32, bits: u64) -> u64 = "CreateBitmap";
+    fn drawn_end(h: u64) -> i32 = "DeleteObject";
+    fn menu_new() -> u64 = "CreatePopupMenu";
+    fn menu_add(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW";
+    fn menu_main(menu: u64, id: u32, by_place: u32) -> i32 = "SetMenuDefaultItem";
+    fn menu_ask(menu: u64, flags: u32, x: i32, y: i32, window: u64, more: u64) -> i32 = "TrackPopupMenuEx";
+    fn menu_end(menu: u64) -> i32 = "DestroyMenu";
+    fn menu_len(menu: u64) -> i32 = "GetMenuItemCount";
+    fn menu_text(menu: u64, i: u32, @ptr mut out: [u16], n: i32, by_place: u32) -> i32 = "GetMenuStringW";
+    fn menu_state(menu: u64, i: u32, by_place: u32) -> u32 = "GetMenuState";
+    fn menu_inner(menu: u64, i: i32) -> u64 = "GetSubMenu";
+    fn menu_id(menu: u64, i: i32) -> u32 = "GetMenuItemID";
+
+    // the clipboard
+    fn clip_open(window: u64) -> i32 = "OpenClipboard";
+    fn clip_close() -> i32 = "CloseClipboard";
+    fn clip_empty() -> i32 = "EmptyClipboard";
+    fn clip_get(kind: u32) -> u64 = "GetClipboardData";
+    fn clip_set(kind: u32, h: u64) -> u64 = "SetClipboardData";
+    fn shared_new(flags: u32, n: u64) -> u64 = "GlobalAlloc";
+    fn shared_lock(h: u64) -> u64 = "GlobalLock";
+    fn shared_unlock(h: u64) -> i32 = "GlobalUnlock";
+    fn shared_free(h: u64) -> u64 = "GlobalFree";
+
+    // methods, by what they take
+    @indirect fn m0(f: u64, this: u64) -> i32;
+    @indirect fn m_u(f: u64, this: u64, a: u32) -> i32;
+    @indirect fn m_p(f: u64, this: u64, a: u64) -> i32;
+    @indirect fn m_uu(f: u64, this: u64, a: u32, b: u32) -> i32;
+    @indirect fn m_up(f: u64, this: u64, a: u32, b: u64) -> i32;
+    @indirect fn m_w(f: u64, this: u64, @ptr a: [u16]) -> i32;
+    @indirect fn m_wp(f: u64, this: u64, @ptr a: [u16], b: u64) -> i32;
+    @indirect fn m_wi(f: u64, this: u64, @ptr a: [u16], b: i32) -> i32;
+    @indirect fn m_wio(f: u64, this: u64, @ptr a: [u16], b: i32, mut out: u64) -> i32;
+    @indirect fn m_wo(f: u64, this: u64, @ptr a: [u16], mut out: u64) -> i32;
+    @indirect fn m_w2(f: u64, this: u64, @ptr a: [u16], @ptr b: [u8], @ptr c: [u8]) -> i32;
+    @indirect fn m_wset(f: u64, this: u64, @ptr a: [u16], b: i32, @ptr key: [u32], @ptr v: [u64]) -> i32;
+    @indirect fn m_o32(f: u64, this: u64, mut out: u32) -> i32;
+    @indirect fn m_o64(f: u64, this: u64, mut out: u64) -> i32;
+    @indirect fn m_of(f: u64, this: u64, mut out: f32) -> i32;
+    @indirect fn m_oo(f: u64, this: u64, mut a: u64, mut b: u64) -> i32;
+    @indirect fn m_op(f: u64, this: u64, mut a: u64, b: u64) -> i32;
+    @indirect fn m_uo(f: u64, this: u64, a: u32, mut out: u64) -> i32;
+    @indirect fn m_uuo(f: u64, this: u64, a: u32, b: u32, mut out: u64) -> i32;
+    @indirect fn m_uuuo(f: u64, this: u64, a: u32, b: u32, c: u32, mut out: u64) -> i32;
+    @indirect fn m_uuup(f: u64, this: u64, a: u32, b: u32, c: u32, d: u64) -> i32;
+    @indirect fn m_fp(f: u64, this: u64, a: f32, b: u64) -> i32;
+    @indirect fn m_ask(f: u64, this: u64, iid: Guid, mut out: u64) -> i32;
+    @indirect fn m_open(f: u64, this: u64, iid: Guid, ctx: u32, params: u64, mut out: u64) -> i32;
+    @indirect fn m_get(f: u64, this: u64, @ptr key: [u32], @ptr mut v: [u64]) -> i32;
+    @indirect fn m_set(f: u64, this: u64, @ptr key: [u32], @ptr v: [u64]) -> i32;
+    @indirect fn m_init(f: u64, this: u64, mode: u32, flags: u32, dur: i64, period: i64, @ptr fmt: [u8], session: Guid) -> i32;
+    @indirect fn m_init0(f: u64, this: u64, mode: u32, flags: u32, dur: i64, period: i64, @ptr fmt: [u8], session: u64) -> i32;
+    @indirect fn m_quick(f: u64, this: u64, flags: u32, frames: u32, @ptr fmt: [u8], session: Guid) -> i32;
+    @indirect fn m_takes(f: u64, this: u64, mode: u32, @ptr fmt: [u8], closest: u64) -> i32;
+    @indirect fn m_periods(f: u64, this: u64, fmt: u64, mut usual: u32, mut unit: u32, mut least: u32, mut most: u32) -> i32;
+    @indirect fn m_periods_of(f: u64, this: u64, @ptr fmt: [u8], mut usual: u32, mut unit: u32, mut least: u32, mut most: u32) -> i32;
+    @indirect fn m_period(f: u64, this: u64, mut fmt: u64, mut frames: u32) -> i32;
+    @indirect fn m_packet(f: u64, this: u64, mut data: u64, mut n: u32, mut flags: u32, at: u64, time: u64) -> i32;
+    @indirect fn m_wpp(f: u64, this: u64, @ptr a: [u16], b: u32) -> i32;
+    @indirect fn m_uuuuu(f: u64, this: u64, a: u32, b: u32, c: u32, d: u32, e: u32) -> i32;
+    @indirect fn m_pi(f: u64, this: u64, a: u64, b: i32) -> i32;
+    @indirect fn m_pio(f: u64, this: u64, a: u64, b: i32, mut out: u64) -> i32;
+    @indirect fn m_po(f: u64, this: u64, a: u64, mut out: u64) -> i32;
+    @indirect fn m_ppo(f: u64, this: u64, a: u64, b: u64, mut out: u64) -> i32;
+    @indirect fn m_ppp(f: u64, this: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect fn m_pp(f: u64, this: u64, a: u64, b: u64) -> i32;
+    @indirect fn m_find(f: u64, this: u64, @ptr name: [u16], mut at: u32, mut there: i32) -> i32;
+    @indirect fn m_uask(f: u64, this: u64, a: u32, iid: Guid, mut out: u64) -> i32;
+    @indirect fn m_chain(f: u64, this: u64, dev: u64, window: u64, @ptr about: [u32], full: u64, only: u64, mut out: u64) -> i32;
+    @indirect fn m_format(f: u64, this: u64, @ptr family: [u16], fonts: u64, weight: i32, slant: i32, stretch: i32, size: f32, @ptr lang: [u16], mut out: u64) -> i32;
+    @indirect fn m_layout(f: u64, this: u64, @ptr text: [u16], n: u32, format: u64, w: f32, h: f32, mut out: u64) -> i32;
+    @indirect fn m_spacing(f: u64, this: u64, how: i32, line: f32, base: f32) -> i32;
+    @indirect fn m_longs(f: u64, this: u64, @ptr a: [u32], b: u64) -> i32;
+    @indirect fn m_floats(f: u64, this: u64, @ptr a: [f32]) -> i32;
+    @indirect fn m_floats_out(f: u64, this: u64, @ptr mut a: [f32]) -> i32;
+    @indirect fn m_solid(f: u64, this: u64, @ptr c: [f32], how: u64, mut out: u64) -> i32;
+    @indirect fn m_stops(f: u64, this: u64, @ptr stops: [f32], n: u32, gamma: i32, end: i32, mut out: u64) -> i32;
+    @indirect fn m_gradient(f: u64, this: u64, @ptr where: [f32], how: u64, stops: u64, mut out: u64) -> i32;
+    @indirect fn m_dashes(f: u64, this: u64, @ptr how: [u32], dashes: u64, n: u32, mut out: u64) -> i32;
+    @indirect fn m_bitmap(f: u64, this: u64, size: u64, data: u64, pitch: u32, @ptr how: [u32], mut out: u64) -> i32;
+    @indirect fn m_surface(f: u64, this: u64, surface: u64, @ptr how: [u32], mut out: u64) -> i32;
+    @indirect fn m_map(f: u64, this: u64, how: u32, @ptr mut out: [u64]) -> i32;
+    @indirect fn m_convert(f: u64, this: u64, from: u64, format: Guid, dither: i32, palette: u64, limit: f64, kind: i32) -> i32;
+    @indirect fn m_guid(f: u64, this: u64, g: Guid, vendor: u64, mut out: u64) -> i32;
+    @indirect fn m_guid_inout(f: u64, this: u64, @ptr mut g: [u64]) -> i32;
+    @indirect fn m_pixels(f: u64, this: u64, lines: u32, pitch: u32, n: u32, @ptr data: [u8]) -> i32;
+    @indirect fn d_do(f: u64, this: u64);
+    @indirect fn d_p(f: u64, this: u64, a: u64);
+    @indirect fn d_f(f: u64, this: u64, a: f32);
+    @indirect fn d_ff(f: u64, this: u64, a: f32, b: f32);
+    @indirect fn d_i(f: u64, this: u64, a: i32);
+    @indirect fn d_floats(f: u64, this: u64, @ptr a: [f32]);
+    @indirect fn d_words(f: u64, this: u64, @ptr a: [u32]);
+    @indirect fn d_fill(f: u64, this: u64, @ptr where: [f32], brush: u64);
+    @indirect fn d_draw(f: u64, this: u64, @ptr where: [f32], brush: u64, width: f32, style: u64);
+    @indirect fn d_line(f: u64, this: u64, a: u64, b: u64, brush: u64, width: f32, style: u64);
+    @indirect fn d_shape(f: u64, this: u64, shape: u64, brush: u64, width: f32, style: u64);
+    @indirect fn d_inside(f: u64, this: u64, shape: u64, brush: u64, opacity: u64);
+    @indirect fn d_clip(f: u64, this: u64, @ptr where: [f32], how: i32);
+    @indirect fn d_text(f: u64, this: u64, at: u64, layout: u64, brush: u64, how: i32);
+    @indirect fn d_image(f: u64, this: u64, image: u64, @ptr where: [f32], opacity: f32, how: i32, part: u64, depth: u64);
+    @indirect fn d_begin(f: u64, this: u64, at: u64, how: i32);
+    @indirect fn d_points(f: u64, this: u64, @ptr points: [u64], n: u32);
+    @indirect fn m_verdict(f: u64, this: u64, mut hr: i32, mut out: u64) -> i32;
+}
+
+@derive(Copy, std.Eq) @repr(C)
+pub struct Guid { pub lo: u64, pub hi: u64 }
+
+/// `{aaaaaaaa-bbbb-cccc-dddd-dddddddddddd}`
+pub fn guid(a: u32, b: u16, c: u16, d: u64) -> Guid {
+    Guid { lo: a.to_u64() | (b.to_u64() << 32) | (c.to_u64() << 48), hi: d.swap_bytes() }
+}
+
+/// The name of a property: a group and a number in it.
+pub fn key(g: Guid, n: u32) -> [u32; 5] { [g.lo.to_u32(), (g.lo >> 32).to_u32(), g.hi.to_u32(), (g.hi >> 32).to_u32(), n] }
+
+/// What Windows said no to.
+@derive(std.Eq)
+pub struct Fault { pub code: i32, pub text: str = "" }
+
+/// Turns a bad answer into a failure.
+pub fn sure(hr: i32) fails { Fault } {
+    if hr < 0 { fail Fault { code: hr } }
+}
+
+const E_FAIL: i32 = -2147467259
+
+pub fn Fault.new(text: str) -> Fault { Fault { code: E_FAIL, text: text.clone() } }
+
+/// The same in words.
+pub fn Fault.message(f: Fault) -> str needs { Win } {
+    if f.text != "" { return f.text.clone() }
+    let b: Vec<u16> = Vec.filled(512, 0)
+    // from the system, without line breaks
+    let n = Win.format_message(0x12FF, 0, bits(f.code), 0, mut b, 512, 0)
+    let s = text_of(b.view_of()[0..n.to_u64()]).trim().clone()
+    if s == "" { "0x${hex(bits(f.code))}" } else { s }
+}
+
+pub fn bits(x: i32) -> u32 { x.to_u32() }
+
+pub fn hex(x: u32) -> str {
+    let digits: [u8] = "0123456789ABCDEF"
+    let s = ""
+    for i in 0u32..8 { s.push_scalar(digits[((x >> ((7 - i) * 4)) & 15).to_u64()].to_u32()) }
+    s
+}
+
+// ---- interfaces ----
+
+/// The address of method number `n`.
+pub fn slot(p: u64, n: u64) -> u64 needs { Win } {
+    let table: u64 = 0
+    let f: u64 = 0
+    let _ = Win.word(mut table, p, 8)
+    let _ = Win.word(mut f, table + n * 8, 8)
+    f
+}
+
+pub fn release(p: u64) needs { Win } {
+    if p != 0 { let _ = Win.m0(slot(p, 2), p) }
+}
+
+pub fn addref(p: u64) needs { Win } {
+    if p != 0 { let _ = Win.m0(slot(p, 1), p) }
+}
+
+/// Another interface of the same object. Has to be released as well.
+pub fn ask(p: u64, id: Guid) -> u64 needs { Win } fails { Fault } {
+    let out: u64 = 0
+    sure(Win.m_ask(slot(p, 0), p, id, mut out))?
+    out
+}
+
+/// Makes this thread ready for components, and says whether that has to be ended again.
+pub fn com_begin() -> bool needs { Win } { Win.com_start(0, 0) >= 0 }
+
+// ---- text ----
+
+/// UTF-16 with a zero at the end, the way Windows wants it.
+pub fn wide(s: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+/// The text in lower case, for comparing.
+pub fn lower(s: str) -> str needs { Win } {
+    let w = wide(s)
+    let n = (w.len() - 1).to_u32()
+    let _ = Win.lower(mut w, n)
+    text_of(w)
+}
+
+/// Text from UTF-16, up to the first zero.
+pub fn text_of(w: [u16]) -> str {
+    let n: u64 = 0
+    while n < w.len() && w[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(w[0..n])
+}
+
+/// The same from an address.
+pub fn text_at(p: u64) -> str needs { Win } {
+    if p == 0 { return "" }
+    let n = Win.text_len(p)
+    let w: Vec<u16> = Vec.filled(n, 0)
+    let _ = Win.get_words(mut w, p, n * 2)
+    text_of(w)
+}
+
+/// Text in UTF-8 at an address, up to the first zero.
+pub fn bytes_at(p: u64) -> str needs { Win } {
+    if p == 0 { return "" }
+    let n = Win.bytes_len(p)
+    let b: Vec<u8> = Vec.zeroed_u8(n)
+    let _ = Win.get_bytes(mut b, p, n)
+    std.text.from_utf8_lossy(b)
+}
+
+/// Copies a text Windows allocated for us and frees the original.
+pub fn take_text(p: u64) -> str needs { Win } {
+    let s = text_at(p)
+    if p != 0 { Win.com_free(p) }
+    s
+}
+
+// ---- time and events ----
+
+/// Nanoseconds on a clock that never jumps.
+pub fn now() -> u64 needs { Win } {
+    let f: u64 = 1
+    let t: u64 = 0
+    let _ = Win.frequency(mut f)
+    let _ = Win.counter(mut t)
+    // in two parts, so that it can't run over
+    t / f * 1_000_000_000 + t % f * 1_000_000_000 / f
+}
+
+/// A flag one thread can raise and another can sleep on. Resets itself.
+pub fn event() -> u64 needs { Win } fails { Fault } {
+    let h = Win.event_new(0, 0, 0, 0)
+    if h == 0 { fail last() }
+    h
+}
+
+pub fn last() -> Fault needs { Win } { Fault { code: (0x80070000 | (Win.last_error() & 0xFFFF)).to_i32() } }
+
+pub const FOREVER: u32 = 0xFFFFFFFF
+
+/// Sleeps until one of the events is raised. None means the time ran out first.
+pub fn wait(events: [u64], ms: u32) -> Option<u64> needs { Win } {
+    let r = Win.wait_many(events.len().to_u32(), events, 0, ms).to_u64()
+    if r < events.len() { .Some(r) } else { .None }
+}
+
+/// Makes the processor treat vanishingly small numbers as zero on this thread. Without it, filters
+/// ringing out into silence can get a hundred times slower.
+pub fn flush_denormals() needs { Win } { let _ = Win.control(0x01000000, 0x03000000) }
+
+// ---- little pieces of memory ----
+
+pub fn put32(mut b: [u8], at: u64, v: u32) {
+    for i in 0u64..4 { b[at + i] = ((v >> (i.to_u32() * 8)) & 255).to_u8() }
+}
+pub fn put16(mut b: [u8], at: u64, v: u16) {
+    b[at] = (v & 255).to_u8()
+    b[at + 1] = (v >> 8).to_u8()
+}
+pub fn get32(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+pub fn get16(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8) }
+
+/// A text at a place that stays, for Windows to look at. Free it with `forget`.
+pub fn lasting(s: str) -> u64 needs { Win } {
+    let w = wide(s)
+    let at = Win.alloc(Win.heap(), 8, w.len() * 2)
+    if at != 0 { let _ = Win.put_words(at, w, w.len() * 2) }
+    at
+}
+
+pub fn forget(p: u64) needs { Win } { if p != 0 { let _ = Win.free(Win.heap(), 0, p) } }

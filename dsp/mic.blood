@@ -1,0 +1,131 @@
+/// The microphone from start to finish. Always one channel at 48 kHz, which is what the noise filter
+/// needs; Windows converts on both ends if a device runs at anything else.
+namespace dsp
+
+pub const MIC_RATE: f64 = 48000.0
+
+/// Everything about the microphone that can change while it runs.
+@derive(Copy, std.Eq)
+pub struct MicParams {
+    /// The preamp in here comes first, like the gain knob on a real one.
+    pub eq: EqParams = EqParams {}
+    /// Cuts desk thumps and rumble below the voice.
+    pub rumble: bool = true
+    pub clean_on: bool = true
+    pub clean: f32 = 0.9
+    pub gate_on: bool = false
+    pub gate_auto: bool = true
+    pub gate_threshold: f32 = -60.0
+    pub comp_on: bool = false
+    pub comp: f32 = 0.4
+    /// Final level, 0 to 1 (already includes mute).
+    pub volume: f32 = 1.0
+}
+
+/// What the page shows while you talk.
+@derive(Copy)
+pub struct MicLevels {
+    /// Peak after the preamp and after everything.
+    pub input: f32 = 0.0
+    pub output: f32 = 0.0
+    /// What the gate sees, and where it opens, in dB.
+    pub gate_input: f32 = 0.0
+    pub gate_threshold: f32 = 0.0
+    pub gate_open: bool = false
+    /// How far the voice stands out from the noise, dB.
+    pub voice: f32 = 0.0
+    pub compressed: f32 = 0.0
+    pub limited: f32 = 0.0
+    /// What the EQ's boosts asked for beyond the room there is, dB.
+    pub held: f32 = 0.0
+}
+
+pub struct MicStrip {
+    preamp: Ramp
+    rumble: Eq
+    denoiser: Denoiser
+    gate: Gate
+    eq: Eq
+    comp: Compressor
+    limiter: Limiter
+    volume: Ramp
+    block: Block
+    pub levels: MicLevels
+}
+
+/// `w` comes from [[dfn_weights]].
+pub fn MicStrip.new(move w: Vec<f32>) -> MicStrip {
+    let r = MIC_RATE.to_f32()
+    MicStrip {
+        preamp: Ramp.new(1.0, 0.03, r)
+        rumble: Eq.new(MIC_RATE)
+        denoiser: Denoiser.new(move w)
+        gate: Gate.new(MIC_RATE)
+        eq: Eq.new(MIC_RATE)
+        comp: Compressor.new(MIC_RATE)
+        limiter: Limiter.new(MIC_RATE, CEILING, 1.5, false)
+        volume: Ramp.new(1.0, 0.02, r)
+        block: Block.new(1)
+        levels: MicLevels {}
+    }
+}
+
+pub fn MicStrip.set(mut m: MicStrip, p: MicParams) {
+    m.preamp.set(db_to_lin(p.eq.preamp.clamp(-MAX_PREAMP, MAX_PREAMP)))
+    m.rumble.set([Band { on: p.rumble, ..rumble_filter(75.0) }], [0.0; 3], true)
+    m.denoiser.set(p.clean_on, p.clean)
+    m.gate.set(p.gate_on, p.gate_auto, p.gate_threshold)
+    m.eq.set(p.eq.bands[0..std.num.min(p.eq.count, MAX_BANDS)], p.eq.tone, p.eq.on)
+    m.comp.set(p.comp_on, p.comp)
+    m.volume.set(p.volume.clamp(0.0, 1.0))
+}
+
+priv fn load(mut b: Block, x: [f32], at: u64) {
+    b.len = std.num.min(CHUNK, x.len() - at)
+    for i in 0..b.len { b.data[0][i] = x[at + i] }
+}
+priv fn unload(b: Block, mut x: [f32], at: u64) {
+    for i in 0..b.len { x[at + i] = b.data[0][i] }
+}
+priv fn top(x: [f32]) -> f32 {
+    let p: f32 = 0.0
+    for v in x { p = p.max(v.abs()) }
+    p
+}
+
+/// Works in place on up to 4096 samples; whole 10 ms pieces give the least delay.
+pub fn MicStrip.process(mut m: MicStrip, mut x: [f32], taps: Taps, tapping: bool, now: u64) {
+    let at: u64 = 0
+    while at < x.len() {
+        load(mut m.block, x, at)
+        m.preamp.apply(mut m.block)
+        m.rumble.process(mut m.block, std.f32.INFINITY)
+        unload(m.block, mut x, at)
+        at += CHUNK
+    }
+    m.levels.input = m.levels.input.max(top(x))
+    if tapping { let _ = taps.before.push(x, now) }
+    m.denoiser.process(mut x)
+    m.levels.voice = m.denoiser.voice
+    m.levels.gate_input = m.levels.gate_input.max(top(x))
+    m.gate.process(mut x)
+    m.levels.gate_open = m.gate.is_open()
+    m.levels.gate_threshold = m.gate.active_threshold
+    at = 0
+    while at < x.len() {
+        load(mut m.block, x, at)
+        // the compressor after it only ever turns loud sounds down
+        m.eq.process(mut m.block, db_to_lin(CEILING))
+        let len = m.block.len
+        m.comp.process(mut m.block.data[0][0..len])
+        m.levels.compressed = m.levels.compressed.max(m.comp.reduction)
+        m.limiter.process(mut m.block)
+        m.volume.apply(mut m.block)
+        unload(m.block, mut x, at)
+        at += CHUNK
+    }
+    m.levels.limited = m.levels.limited.max(m.limiter.take_reduction())
+    m.levels.held = m.levels.held.max(m.eq.take_held())
+    m.levels.output = m.levels.output.max(top(x))
+    if tapping { let _ = taps.after.push(x, now) }
+}

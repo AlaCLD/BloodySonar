@@ -1,0 +1,424 @@
+namespace dsp
+
+priv fn tone(i: u64, hz: f64, rate: f64) -> f64 { (i.to_f64() * hz / rate * TAU).sin() }
+
+priv fn peak_of(x: [f32]) -> f32 {
+    let p: f32 = 0.0
+    for v in x { p = p.max(v.abs()) }
+    p
+}
+
+priv fn rms_db(x: [f32]) -> f32 {
+    let s: f64 = 0.0
+    for v in x { s += v.to_f64() * v.to_f64() }
+    (10.0 * (s / x.len().to_f64()).max(1e-12).log10()).to_f32()
+}
+
+/// Level of one tone in a recording.
+priv fn tone_level(x: [f32], hz: f64, rate: f64) -> f64 {
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..x.len() {
+        let a = i.to_f64() * hz / rate * TAU
+        re += x[i].to_f64() * a.cos()
+        im += x[i].to_f64() * a.sin()
+    }
+    2.0 * (re * re + im * im).sqrt() / x.len().to_f64()
+}
+
+test "a glide gets there without going past" {
+    let g = Glide.new(0.0, 48000.0)
+    let b = Block.new(2)
+    let last: f32 = 1.0
+    for (to, blocks) in [(-40.0f32, 8u64), (20.0, 60)] {
+        for _ in 0..blocks {
+            b.len = 64
+            for i in 0u64..64 {
+                b.data[0][i] = 1.0
+                b.data[1][i] = 1.0
+            }
+            g.apply(mut b, to)
+            for i in 0u64..64 {
+                // evenly, so no step is larger than the fastest one allowed
+                let x = b.data[1][i]
+                assert((20.0 * (x / last).log10()).abs() < 0.5)
+                last = x
+            }
+        }
+        assert((20.0 * last.log10() - to).abs() < 0.01)
+    }
+}
+
+/// Plays a click through the EQ and reads the response back out of the recording.
+priv fn measured(bands: [Band], tones: [f32; 3], rate: f64, freqs: [f32]) -> Vec<f32> {
+    let eq = Eq.new(rate)
+    eq.set(bands, tones, true)
+    let b = Block.new(2)
+    // let the fade-in finish before the click
+    for _ in 0u64..40 {
+        b.clear(CHUNK)
+        eq.process(mut b, std.f32.INFINITY)
+    }
+    let n: u64 = 65536
+    let rec: Vec<f32> = Vec.with_capacity(n)
+    while rec.len() < n {
+        b.clear(CHUNK)
+        if rec.is_empty() {
+            b.data[0][0] = 1.0
+            b.data[1][0] = 1.0
+        }
+        eq.process(mut b, std.f32.INFINITY)
+        for i in 0..CHUNK {
+            assert(b.data[0][i] == b.data[1][i])
+            rec.push(b.data[0][i])
+        }
+    }
+    let f = RealFft.new(n)
+    let bins: Vec<C32> = Vec.filled(f.bins(), C32 {})
+    f.forward(rec, mut bins)
+    let out: Vec<f32> = []
+    for hz in freqs { out.push(10.0 * bins[(hz.to_f64() / rate * n.to_f64()).round().to_u64()].norm2().log10()) }
+    out
+}
+
+test "sound matches the drawn curve" {
+    let all: Vec<Band> = [
+        Band.new(.Peak, 60.0, 9.0, 0.7071),
+        Band.new(.LowShelf, 150.0, -4.0, 0.7),
+        Band.new(.Peak, 3500.0, -7.0, 3.0),
+        Band.new(.HighShelf, 9000.0, 6.0, 0.7),
+        Band { slope: 24, ..Band.new(.LowCut, 25.0, 0.0, BUTTERWORTH) },
+        Band.new(.Peak, 16000.0, 5.0, 1.0),
+    ]
+    let bands = all.clone()
+    let tones: [f32; 3] = [3.0, -2.0, 4.0]
+    for i in 0u64..3 { all.push(tone_band(i, tones)) }
+    for rate in [44100.0f64, 48000.0, 96000.0] {
+        // frequencies that fall exactly on a measuring point
+        let freqs: Vec<f32> = []
+        for f in [30.0f64, 60.0, 110.0, 400.0, 1000.0, 2500.0, 3500.0, 9000.0, 14000.0, 19000.0] {
+            freqs.push(((f / rate * 65536.0).round() * rate / 65536.0).to_f32())
+        }
+        let want: Vec<f32> = Vec.filled(freqs.len(), 0.0)
+        response_db(all, rate, freqs, mut want)
+        let got = measured(bands, tones, rate, freqs)
+        for i in 0..freqs.len() { assert((want[i] - got[i]).abs() < 0.05) }
+    }
+}
+
+/// Kicks and a bass line, and a soft voice (a 1 kHz tone) over it.
+priv fn beat(i: u64, rate: f64) -> f32 {
+    let t = i.to_f64() / rate
+    let k = t % 0.5
+    let kick = 0.4 * (-k * 12.0).exp() * (TAU * (50.0 * k + 2.0 * (1.0 - (-k * 30.0).exp()))).sin()
+    (kick + 0.1 * (TAU * 82.0 * t).sin() + 0.05 * (TAU * 1000.0 * t).sin()).to_f32()
+}
+
+priv fn play_beat(mut eq: Eq, limit: f32, seconds: f64, change: (u64, mut Eq) -> ()) -> (Vec<f32>, f32) {
+    let b = Block.new(2)
+    let out: Vec<f32> = []
+    let held: f32 = 0.0
+    while out.len() < (seconds * 48000.0).to_u64() {
+        change(out.len(), mut eq)
+        b.len = 240
+        for i in 0u64..240 {
+            let x = beat(out.len() + i, 48000.0)
+            b.data[0][i] = x
+            b.data[1][i] = x * 0.5
+        }
+        eq.process(mut b, limit)
+        held = held.max(eq.take_held())
+        for i in 0u64..240 { out.push(b.data[0][i]) }
+    }
+    (out, held)
+}
+
+/// Level of the voice in pieces of 20 ms.
+priv fn voice(x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for n in 0..x.len() / 960 {
+        let re: f64 = 0.0
+        let im: f64 = 0.0
+        for i in 0u64..960 {
+            let w = 0.5 - 0.5 * (TAU * i.to_f64() / 960.0).cos()
+            let a = TAU * i.to_f64() / 48.0
+            re += x[n * 960 + i].to_f64() * w * a.cos()
+            im += x[n * 960 + i].to_f64() * w * a.sin()
+        }
+        out.push(((re * re + im * im).sqrt() * 4.0 / 960.0).to_f32())
+    }
+    out
+}
+
+priv fn eq_with(bands: [Band], tones: [f32; 3]) -> Eq {
+    let eq = Eq.new(48000.0)
+    eq.set(bands, tones, true)
+    eq
+}
+
+test "boosts without room give way and nothing else does" {
+    // 50 dB more bass than the music has
+    let bands = [Band.new(.Peak, 120.0, 24.0, 1.0), Band.new(.Peak, 58.0, 24.0, 1.0), Band.new(.LowShelf, 37.5, 21.6, 0.7)]
+    let a = eq_with(bands, [12.0, 0.0, 0.0])
+    let b = eq_with(bands, [12.0, 0.0, 0.0])
+    let (free, _) = play_beat(mut a, std.f32.INFINITY, 4.0) { _, _ => () }
+    let (tight, held) = play_beat(mut b, 0.9, 4.0) { _, _ => () }
+    assert(peak_of(free) > 40.0)
+    // the most there can be: the limit and the share boosts have in any case
+    assert(peak_of(tight) < 0.9 * 1.81)
+    assert(held > 30.0)
+    // the bass is as strong as it gets
+    assert(rms_db(tight.view_of()[96000..]) > -12.0)
+    // and the voice stays where it was
+    let was = voice(free.view_of()[48000..])
+    let steady: f32 = 0.0
+    for v in was { steady += v / was.len().to_f32() }
+    for v in voice(tight.view_of()[48000..]) { assert((20.0 * (v / steady).log10()).abs() < 3.0) }
+}
+
+test "boosts with room are left alone" {
+    let bands = [Band.new(.Peak, 60.0, 6.0, 1.0), Band.new(.Peak, 2000.0, 9.0, 1.0), Band.new(.HighShelf, 8000.0, 6.0, 0.7), Band.new(.Peak, 400.0, -6.0, 1.0)]
+    let a = eq_with(bands, [2.0, 1.0, 3.0])
+    let b = eq_with(bands, [2.0, 1.0, 3.0])
+    let (free, _) = play_beat(mut a, std.f32.INFINITY, 1.0) { _, _ => () }
+    let (same, held) = play_beat(mut b, 4.0, 1.0) { _, _ => () }
+    for i in 0..free.len() { assert(free[i] == same[i]) }
+    assert(held == 0.0)
+}
+
+/// The steepest jump from one sample to the next, without the voice's own.
+priv fn edge(x: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for i in 2..x.len() { top = top.max((x[i - 2] - 2.0 * x[i - 1] + x[i]).abs()) }
+    top
+}
+
+priv fn moved(f: f32, g: f32) -> [Band; 3] {
+    [Band.new(.Peak, f, g, 1.0), Band.new(.Peak, 90.0, 12.0, 1.0), Band.new(.Peak, 1500.0, 9.0, 1.0)]
+}
+
+test "dragging a boost into another part does not click" {
+    let still: f32 = 0.0
+    for f in [200.0f32, 320.0] {
+        let eq = eq_with(moved(f, 12.0), [0.0; 3])
+        let (x, _) = play_beat(mut eq, 0.9, 2.0) { _, _ => () }
+        still = still.max(edge(x.view_of()[4800..]))
+    }
+    let eq = eq_with(moved(200.0, 12.0), [0.0; 3])
+    let (x, _) = play_beat(mut eq, 0.9, 2.0) { i, e =>
+        let f: f32 = if (i / 4800) % 2 == 1 { 320.0 } else { 200.0 }
+        let g: f32 = if (i / 9600) % 2 == 1 { 12.0 } else { -12.0 }
+        e.set(moved(f, g), [0.0; 3], true)
+    }
+    assert(edge(x.view_of()[4800..]) < 1.5 * still)
+}
+
+test "flat settings leave the sound untouched" {
+    let eq = eq_with([Band {}; 10], [0.0; 3])
+    let b = Block.new(2)
+    b.clear(CHUNK)
+    for i in 0..CHUNK { b.data[0][i] = (i.to_f32() * 0.37).sin() }
+    eq.process(mut b, std.f32.INFINITY)
+    for i in 0..CHUNK { assert(b.data[0][i] == (i.to_f32() * 0.37).sin()) }
+}
+
+/// Wiggles every setting as fast as a mouse can while a tone plays, and listens for clicks.
+test "dragging a band does not click" {
+    let eq = Eq.new(48000.0)
+    let b = Block.new(1)
+    let n: u64 = 0
+    let last: f64 = 0.0
+    let last_step: f64 = 0.0
+    let worst: f64 = 0.0
+    for i in 0u64..1200 {
+        let t = i.to_f32() / 1200.0
+        let band = Band.new(.Peak, 60.0 * (1.0 + 20.0 * (t * 40.0).sin().abs()), 12.0 * (t * 55.0).cos(), 0.5 + 3.0 * (t * 23.0).sin().abs())
+        let second = Band { kind: KINDS[(i / 100) % 6], on: (i / 37) % 2 == 0, ..Band.new(.Peak, 300.0, 8.0, 1.0) }
+        eq.set([band, second], [6.0 * (t * 70.0).sin(), 0.0, 0.0], true)
+        b.len = CHUNK
+        for k in 0..CHUNK {
+            b.data[0][k] = tone(n, 100.0, 48000.0).to_f32() * 0.1
+            n += 1
+        }
+        eq.process(mut b, std.f32.INFINITY)
+        for k in 0..CHUNK {
+            let x = b.data[0][k].to_f64()
+            let step = x - last
+            worst = worst.max((step - last_step).abs())
+            last_step = step
+            last = x
+            assert(x.is_finite() && x.abs() < 4.0)
+        }
+    }
+    // the tone alone bends by 0.000017 per sample; a click would be hundreds of times that
+    assert(worst < 0.003)
+}
+
+priv fn limited(mut l: Limiter, seconds: f64, f: f64 -> f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let b = Block.new(2)
+    while out.len() < (seconds * 48000.0).to_u64() {
+        b.len = CHUNK
+        for k in 0..CHUNK {
+            let x = f((out.len() + k).to_f64() / 48000.0)
+            b.data[0][k] = x
+            b.data[1][k] = -x
+        }
+        l.process(mut b)
+        for k in 0..CHUNK { out.push(b.data[0][k]) }
+    }
+    out
+}
+
+test "nothing gets past the ceiling" {
+    let top = db_to_lin(-1.0)
+    for guard in [false, true] {
+        let l = Limiter.new(48000.0, -1.0, 1.5, guard)
+        let r = Rng.new(7)
+        let out = limited(mut l, 6.0) { t =>
+            let burst: f32 = if (t * 3.0) % 1.0 < 0.1 { 30.0 } else { 0.4 }
+            burst * ((t * 45.0 * TAU).sin().to_f32() + r.next() * 0.15 + (t * 11000.0 * TAU).sin().to_f32() * 0.5)
+        }
+        assert(peak_of(out) <= top + 1e-4)
+        assert(peak_of(out) > top * 0.8)
+    }
+}
+
+test "peaks between samples are caught" {
+    // at a quarter of the sample rate, shifted by 45 degrees, samples miss the top by 3 dB
+    let l = Limiter.new(48000.0, -1.0, 1.5, false)
+    let out = limited(mut l, 1.0) { t => ((t * 12000.0 + 0.125) * TAU).sin().to_f32() * 1.4 }
+    assert(peak_of(out.view_of()[24000..]) * SQRT_2 < db_to_lin(-1.0) * 1.03)
+}
+
+test "quiet sound is only delayed" {
+    let l = Limiter.new(48000.0, -1.0, 1.5, true)
+    let lat = l.latency()
+    let out = limited(mut l, 0.5) { t => (t * 440.0 * TAU).sin().to_f32() * 0.5 }
+    for i in lat..out.len() { assert(out[i] == ((i - lat).to_f64() / 48000.0 * 440.0 * TAU).sin().to_f32() * 0.5) }
+}
+
+/// A huge bass boost with a voice-like tone on top: the voice should stay up.
+test "bass guard protects the voice" {
+    for guard in [false, true] {
+        let l = Limiter.new(48000.0, -1.0, 1.5, guard)
+        let out = limited(mut l, 4.0) { t => 6.0 * (t * 45.0 * TAU).sin().to_f32() + 0.2 * (t * 2000.0 * TAU).sin().to_f32() }
+        let level = 20.0 * (tone_level(out.view_of()[96000..], 2000.0, 48000.0) / 0.2).log10()
+        if guard { assert(level > -5.0) } else { assert(level < -14.0) }
+    }
+}
+
+test "loudness matches the standard" {
+    // the standard's own check: a full-scale 997 Hz tone in one channel reads -3.01 LUFS
+    for rate in [44100.0f64, 48000.0, 96000.0] {
+        let k = k_weight(rate)
+        let b = Block.new(1)
+        b.len = CHUNK
+        let e: f64 = 0.0
+        for n in 0u64..400 {
+            for i in 0..CHUNK { b.data[0][i] = tone(n * CHUNK + i, 997.0, rate).to_f32() }
+            e = 0.98 * e + 0.02 * energy(mut k, b)
+        }
+        assert((lufs(e) + 3.01).abs() < 0.1)
+    }
+}
+
+priv fn smart_level(amp: f32, amount: f32) -> f32 {
+    let s = SmartVolume.new(48000.0)
+    s.set(true, amount, -20.0)
+    let b = Block.new(2)
+    let tail: Vec<f32> = []
+    b.len = CHUNK
+    for n in 0u64..2400 {
+        for i in 0..CHUNK {
+            let v = tone(n * CHUNK + i, 500.0, 48000.0).to_f32() * amp
+            b.data[0][i] = v
+            b.data[1][i] = v
+        }
+        s.process(mut b)
+        if n > 2000 {
+            for i in 0..CHUNK { tail.push(b.data[0][i]) }
+        }
+    }
+    rms_db(tail)
+}
+
+test "smart volume evens out loud and quiet" {
+    assert((smart_level(0.8, 1.0) - smart_level(0.04, 1.0)).abs() < 1.0)
+    // half of a 20 dB gap should stay
+    assert((smart_level(0.8, 0.5) - smart_level(0.08, 0.5) - 10.0).abs() < 1.0)
+}
+
+test "smart volume does not pull up silence" {
+    let s = SmartVolume.new(48000.0)
+    s.set(true, 1.0, -20.0)
+    let b = Block.new(2)
+    b.len = CHUNK
+    for _ in 0u64..4000 {
+        for i in 0..CHUNK { b.data[0][i] = if i % 2 == 0 { 1e-4 } else { -1e-4 } }
+        s.process(mut b)
+    }
+    assert(s.gain.abs() < 0.5)
+}
+
+priv fn squeezed(amp: f32) -> f32 {
+    let c = Compressor.new(48000.0)
+    c.set(true, 0.7)
+    let x: Vec<f32> = []
+    for i in 0u64..96000 { x.push(tone(i, 200.0, 48000.0).to_f32() * amp) }
+    c.process(mut x)
+    rms_db(x.view_of()[48000..])
+}
+
+test "compressor narrows the range" {
+    let gap = squeezed(0.5) - squeezed(0.05)
+    assert(gap < 9.0 && gap > 1.0)
+}
+
+test "gate closes on hiss and opens on voice" {
+    for auto in [false, true] {
+        let g = Gate.new(48000.0)
+        g.set(true, auto, -45.0)
+        let r = Rng.new(5)
+        let quiet: Vec<f32> = []
+        for _ in 0u64..240000 { quiet.push(r.next() * 0.002) }
+        g.process(mut quiet)
+        assert(rms_db(quiet.view_of()[200000..]) < -95.0)
+        let words: Vec<f32> = []
+        for i in 0u64..24000 { words.push(tone(i, 180.0, 48000.0).to_f32() * 0.2 + r.next() * 0.002) }
+        g.process(mut words)
+        assert(rms_db(words.view_of()[480..4800]) > -18.0)
+        let after: Vec<f32> = []
+        for _ in 0u64..48000 { after.push(r.next() * 0.002) }
+        g.process(mut after)
+        assert(rms_db(after.view_of()[40000..]) < -90.0)
+    }
+}
+
+test "test sounds are usable loops" {
+    for kind in TEST_SOUNDS {
+        let s = make_sound(kind, 48000.0)
+        assert(s.len() % 2 == 0)
+        for x in s { assert(x.is_finite()) }
+        assert(peak_of(s) <= 0.51 && rms_db(s) > -34.0)
+        // the step across the loop point is no bigger than steps inside it
+        let usual: f32 = 0.0
+        for i in 1..s.len() / 2 { usual = usual.max((s[2 * i] - s[2 * i - 2]).abs()) }
+        assert((s[0] - s[s.len() - 2]).abs() <= usual)
+    }
+}
+
+test "a tone shows up where it belongs" {
+    for hz in [40.0f32, 1000.0, 9000.0] {
+        let a = Analyzer.new()
+        let x: Vec<f32> = []
+        for i in 0..SPECTRUM_SIZE { x.push((i.to_f32() * hz / 48000.0 * TAU32).sin()) }
+        for _ in 0u64..200 { a.update(x, 48000.0, 0.016) }
+        let at: u64 = 0
+        for i in 0..POINTS {
+            if a.db[i] > a.db[at] { at = i }
+        }
+        assert((point_freq(at.to_f32()) / hz).log2().abs() < 0.12)
+        assert((a.db[at] - 4.0 * (hz / 1000.0).log2()).abs() < 1.6)
+    }
+}

@@ -1,0 +1,207 @@
+/// Undo, comparing, and presets from other programs.
+namespace app
+
+fn thing(id: str, name: str, output: bool) -> audio.Device {
+    audio.Device { id: id.clone(), name: name.clone(), output, active: true, kind: if output { audio.Kind.Headphones } else { audio.Kind.Microphone } }
+}
+
+/// A model with a pair of headphones and a microphone, and nobody at the other end.
+fn model() -> Model needs { win.Win } fails { win.Fault } {
+    let m = Model.new(Settings {}, Brain.new()?, "")
+    m.status = Status { devices: [thing("a", "Headphones (A)", true), thing("m", "Microphone (M)", false)], output: .Some("a"), input: .Some("m") }
+    m.meet()
+    m.after(0.01, .None, false)
+    let _ = m.brain().take_commands()
+    m
+}
+
+/// What has been sent, without the sound of outputs: that goes the same way here.
+fn wired(m: Model) -> Vec<Settings> {
+    let out: Vec<Settings> = []
+    for c in m.brain().take_commands() { if c is .Settings(s) { out.push(s.clone()) } }
+    out
+}
+
+fn preamp(mut m: Model, channel: u64, v: f32) { m.s.edit_tune(channel, { mut t => t.sound.preamp = v }) }
+
+test "a drag is one step and undo goes back" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let m = model()?
+        let spot = Spot.Channel(GAME)
+        m.after(0.01, .Some(spot.clone()), false)
+        for i in 1..11 {
+            preamp(mut m, GAME, i.to_f32())
+            m.after(0.2, .Some(spot.clone()), true)
+        }
+        assert(m.can_undo(spot))
+        for _ in 0..5 { m.after(0.2, .Some(spot.clone()), false) }
+        m.s.edit_tune(GAME, { mut t => t.sound.bands.push(dsp.Band.new(.Peak, 100.0, 3.0, 1.0)) })
+        m.undo(spot)
+        assert(m.s.tune(GAME).sound.bands.is_empty() && m.s.tune(GAME).sound.preamp == 10.0)
+        m.undo(spot)
+        assert(m.s.tune(GAME).sound.preamp == 0.0)
+        assert(!m.can_undo(spot) && m.can_redo(spot))
+        m.redo(spot)
+        m.redo(spot)
+        assert(m.s.tune(GAME).sound.bands.len() == 1 && m.s.tune(GAME).sound.preamp == 10.0)
+        // none of that concerns the brain
+        assert(wired(m).is_empty())
+        m.s.channels[MEDIA].sink = .Some("x")
+        m.after(0.01, .Some(spot.clone()), false)
+        let sent = wired(m)
+        assert(sent.len() == 1 && is_it(sent[0].channels[MEDIA].sink, "x"))
+        m.close()
+    } }
+}
+
+test "leaving a page finishes the step" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let m = model()?
+        let (game, chat) = (Spot.Channel(GAME), Spot.Channel(CHAT))
+        m.after(0.01, .Some(game.clone()), false)
+        preamp(mut m, GAME, 7.0)
+        m.after(0.01, .Some(game.clone()), true)
+        m.after(0.01, .Some(chat.clone()), false)
+        for _ in 0..10 { m.after(0.5, .Some(chat.clone()), false) }
+        assert(!m.is_pending() && m.can_undo(game))
+        m.undo(game)
+        assert(m.s.tune(GAME).sound.preamp == 0.0)
+        m.close()
+    } }
+}
+
+test "a deleted profile takes its history along" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let m = model()?
+        let (list, game) = (Spot.Output("a"), Spot.Channel(GAME))
+        let at = m.s.outputs.find(.Some("a")) ?? 99
+        m.s.outputs.v[at].profiles = []
+        for i in 0..3 { m.s.outputs.v[at].profiles.push(Profile { name: "$i", tunes: Tunes { v: [Tune {}, Tune {}, Tune {}, Tune {}] } }) }
+        m.after(0.01, .Some(list.clone()), false)
+        for i in 1..3 {
+            m.s.outputs.v[at].current = i
+            m.after(0.01, .Some(game.clone()), false)
+            preamp(mut m, GAME, i.to_f32() * 11.0)
+            m.after(0.01, .Some(game.clone()), false)
+            m.after(1.0, .Some(game.clone()), false)
+            assert(m.can_undo(game))
+        }
+        m.after(0.01, .Some(list.clone()), false)
+        let _ = m.s.outputs.v[at].profiles.try_remove(1)
+        m.s.outputs.v[at].current = 1
+        for _ in 0..4 { m.after(0.5, .Some(game.clone()), false) }
+        // number one is what used to be number two, untouched
+        assert(m.s.tune(GAME).sound.preamp == 22.0)
+        assert(!m.can_undo(game))
+        m.close()
+    } }
+}
+
+test "comparing keeps both versions" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let m = model()?
+        let spot = Spot.Channel(MEDIA)
+        let all = sounds()
+        m.after(0.01, .Some(spot.clone()), false)
+        m.s.edit_tune(MEDIA, { mut t => t.sound = all[1].sound.clone() })
+        m.swap_ab(spot)
+        assert(m.is_b(spot) && m.s.tune(MEDIA).sound == all[1].sound)
+        m.s.edit_tune(MEDIA, { mut t => t.sound = all[3].sound.clone() })
+        m.swap_ab(spot)
+        assert(!m.is_b(spot) && m.s.tune(MEDIA).sound == all[1].sound)
+        m.swap_ab(spot)
+        assert(m.s.tune(MEDIA).sound == all[3].sound)
+        m.close()
+    } }
+}
+
+test "device profiles have a history too" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let m = model()?
+        let spot = Spot.Output("a")
+        m.after(0.01, .Some(spot.clone()), false)
+        let at = m.s.outputs.find(.Some("a")) ?? 99
+        m.s.outputs.v[at].profiles.push(Profile { name: "IEM", preamp: -6.0 })
+        m.s.outputs.v[at].current = 1
+        for _ in 0..4 { m.after(0.3, .Some(spot.clone()), false) }
+        // only choosing is not a step
+        m.s.outputs.v[at].current = 0
+        m.after(0.6, .Some(spot.clone()), false)
+        m.after(0.6, .Some(spot.clone()), false)
+        assert(m.past.len() == 1 && m.past[0].back.len() == 1)
+        m.undo(spot)
+        assert(m.s.outputs.v[at].profiles.len() == 1)
+        m.redo(spot)
+        assert(m.s.outputs.v[at].profiles[1].name == "IEM")
+        m.close()
+    } }
+}
+
+test "a new device is not a step" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let m = model()?
+        m.after(0.01, .Some(.Mic), false)
+        assert(is_it(m.s.now_input, "m"))
+        m.refresh()
+        assert(!m.can_undo(.Mic))
+        m.s.edit_voice({ mut v => v.sound.clean = 0.5 })
+        m.settle(.Mic)
+        m.undo(.Mic)
+        assert(m.s.voice().sound.clean == 0.9)
+        m.close()
+    } }
+}
+
+test "news become settings and messages" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let m = model()?
+        m.power(true)
+        assert(m.is_on() && m.is_switching())
+        let now = m.status.clone()
+        now.on = true
+        m.brain().pretend(now, [.Power(true), .Learn("a"), .Input("m"), .Own { add: true, trouble: .Some(.NoDriver) }])
+        m.refresh()
+        assert(m.is_on() && !m.is_switching() && has(m.s.order, "a") && is_it(m.s.mic.input, "m"))
+        assert(m.toast is .Some(t) && t.bad)
+        m.close()
+    } }
+}
+
+test "reads AutoEq files" {
+    let text = "Preamp: -6.2 dB\r\nFilter 1: ON LSC Fc 105 Hz Gain 5.4 dB Q 0.70\nFilter 2: ON PK Fc 181.5 Hz Gain -3,1 dB Q 1.20\nFilter 3: OFF PK Fc 1000 Hz Gain 1 dB Q 2\nFilter 4: ON HSC Fc 10000 Hz Gain 2 dB Q 0.70\nFilter 5: ON HP Fc 30 Hz\n# a comment\nGraphicEQ: 20 0; 21 1\n"
+    let (b, p) = from_text(text) ?? (Vec<dsp.Band>.new(), 0.0f32)
+    assert(p == -6.2 && b.len() == 5)
+    assert(b[0] == dsp.Band.new(.LowShelf, 105.0, 5.4, 0.7))
+    assert(b[1] == dsp.Band.new(.Peak, 181.5, -3.1, 1.2))
+    assert(!b[2].on && b[4].kind == dsp.Kind.LowCut && b[4].q == dsp.BUTTERWORTH)
+    assert(from_text("hello\nthis is: not an equalizer") is .None)
+}
+
+test "exported text reads back the same" {
+    let bands = [dsp.Band.new(.LowShelf, 90.0, 6.0, 0.7), dsp.Band.new(.Peak, 1234.5, -4.3, 2.5), dsp.Band.new(.Notch, 50.0, 0.0, 10.0)]
+    let (back, preamp) = from_text(to_text(bands, -5.5)) ?? (Vec<dsp.Band>.new(), 0.0f32)
+    assert(preamp == -5.5 && back.len() == 3)
+    for i in 0..3 { assert(back[i] == bands[i]) }
+}
+
+/// The shape of a real Sonar preset.
+const SONAR: str = "{\"bassBoostState\":{\"enabled\":true,\"value\":-12},\"trebleBoostState\":{\"enabled\":true,\"value\":6.5},\"voiceClarityState\":{\"enabled\":true,\"value\":0},\"smartVolume\":{\"enabled\":false,\"volumeLevel\":0,\"loudness\":\"balanced\"},\"generalGain\":12,\"parametricEQ\":{\"enabled\":true,\"filter1\":{\"enabled\":true,\"qFactor\":0.7071,\"frequency\":20,\"gain\":12,\"type\":\"peakingEQ\"},\"filter2\":{\"enabled\":true,\"qFactor\":0.7071,\"frequency\":16781.5,\"gain\":10.16,\"type\":\"highShelving\"},\"filter3\":{\"enabled\":false,\"qFactor\":0.7071,\"frequency\":2000,\"gain\":0,\"type\":\"peakingEQ\"}}}"
+
+test "reads Sonar presets" {
+    let .Some(.Sound(s, ch)) = from_sonar("bass", 1, SONAR) else { return assert(false) }
+    assert(s.name == "bass" && ch == GAME && s.sound.preamp == 12.0 && s.sound.tone == Tone { v: [-12.0, 0.0, 6.5] })
+    assert(s.sound.bands.len() == 2)
+    assert(s.sound.bands[0] == dsp.Band.new(.Peak, 20.0, 12.0, 0.7071) && s.sound.bands[1] == dsp.Band.new(.HighShelf, 16781.5, 10.16, 0.7071))
+    let mic = "{\"noiseCancelingState\":{\"enabled\":true,\"value\":0.9588},\"noiseGateState\":{\"enabled\":false,\"value\":-60},\"automaticNoiseGateState\":{\"enabled\":false,\"value\":0},\"volumeStabilizerState\":{\"enabled\":true,\"value\":0.3}}"
+    let .Some(.Voice(v)) = from_sonar("Custom", 3, mic) else { return assert(false) }
+    assert(v.sound.clean_on && !v.sound.gate_on && v.sound.comp_on)
+    assert((v.sound.clean - 0.9588).abs() < 1e-6 && (v.sound.comp - 0.3).abs() < 1e-6)
+}
+
+test "Sonar's own file can be read, if there is one" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host } {
+        let found = read_sonar(SONAR_DATABASE)
+        std.sys.Stdio.eprintln(if found is .Some(all) { "${all.len()} presets" } else { "no Sonar here" })
+        assert(found is .Some(_) || !win.file_exists(SONAR_DATABASE))
+    } }
+}

@@ -1,0 +1,164 @@
+/// Starting and ending the threads that move sound.
+namespace audio
+
+/// What a thread is asked to do.
+priv enum Task {
+    /// Listen to what programs play on a device, for a channel.
+    Listen(str, u64)
+    /// Listen to one program by itself, for a channel.
+    Program(u32, u64, Format, u32)
+    /// Play channels on an output: the device and its outlet, and what is played.
+    Play(str, u64, Vec<Part>, Latency, bool)
+    /// The microphone.
+    Speak(str)
+    /// Listen at the other end of a cable and throw it away.
+    Keep(str)
+    /// Work out headphone rooms.
+    Rooms
+    /// Find out whether a device passes sound on: the device, its other end, and where the answer goes.
+    Try(str, Option<str>)
+}
+
+/// Everything a thread gets when it starts.
+priv struct Work {
+    hub: std.sync.Shared<Hub>
+    post: u64
+    /// The buffer that is written to.
+    ring: u64
+    task: Task
+}
+
+/// The threads that are running, each at the post with its number.
+pub struct Crew { threads: Vec<Option<std.sys.Thread<str>>> }
+
+pub fn Crew.new() -> Crew {
+    let threads: Vec<Option<std.sys.Thread<str>>> = Vec.new_linear()
+    for _ in 0..POSTS { threads.push_linear(.None) }
+    Crew { threads: move threads }
+}
+
+/// What went wrong on another thread, or nothing.
+const FINE: str = ""
+
+priv fn work(move w: Work) -> str needs { win.Win } {
+    let Work { hub, post, ring, task } = w
+    let com = win.com_begin()
+    win.flush_denormals()
+    // the rooms are only calculated, everything else is about sound
+    let first = if task is .Rooms { 0 } else { first_in_line() }
+    let said = hub.with { h =>
+        let r = try run_task(h, post, ring, task)
+        // whoever waits for us to get going doesn't have to any longer
+        let _ = win.Win.event_set(h.posts[post].answered)
+        match r {
+            .Ok(_) => FINE.clone()
+            .Err(e) => e.message()
+        }
+    }
+    if first != 0 { let _ = win.Win.pro_done(first) }
+    if com { win.Win.com_end() }
+    hub.release_with { move h => h.close() }
+    said
+}
+
+priv fn run_task(h: Hub, post: u64, ring: u64, task: Task) needs { win.Win } fails { win.Fault } {
+    match task {
+        .Listen(id, chan) => listen(h, post, ring, id, chan)?
+        .Program(pid, chan, format, mask) => listen_to_program(h, post, ring, pid, chan, format, mask)?
+        .Play(id, outlet, parts, latency, awake) => play(h, post, id, outlet, parts, latency, awake)?
+        .Speak(id) => speak(h, post, id)?
+        .Keep(id) => keep(h, post, id)?
+        .Rooms => build_rooms(h, post)
+        .Try(id, end) => h.posts[post].heard.set(try_out(id, end))
+    }
+}
+
+/// Starts a thread and waits until it says that it is running. Gives its post.
+fn Crew.start(mut c: Crew, hub: std.sync.Shared<Hub>, ring: u64, move task: Task) -> u64 needs { win.Win, std.sys.Threads } fails { win.Fault } {
+    let post = c.launch(hub, ring, move task)?
+    let ok = hub.with { h =>
+        let answered = win.wait([h.posts[post].answered], 4000) is .Some(_)
+        if !answered { h.tell_to_stop(post) }
+        answered
+    }
+    // stuck inside Windows; it leaves on its own once that returns, and until then its post stays taken
+    if !ok { fail win.Fault.new("Windows audio did not answer") }
+    if hub.with({ h => h.posts[post].ready.get() }) { return post }
+    // it ended before it got going, so there is an error to collect
+    fail win.Fault.new(c.stop(hub, post))
+}
+
+/// The same without waiting.
+fn Crew.launch(mut c: Crew, hub: std.sync.Shared<Hub>, ring: u64, move task: Task) -> u64 needs { win.Win, std.sys.Threads } fails { win.Fault } {
+    let post = c.free_post()
+    if post == POSTS { fail win.Fault.new("too many audio threads") }
+    hub.with { h => h.prepare(post) }
+    let w = Work { hub: hub.share(), post, ring, task: move task }
+    match std.sys.Thread.spawn(move w, std.sys.Thread.Options {}, { move w => work(move w) }) {
+        .Ok(t) => {
+            let old = std.mem.replace(mut c.threads[post], .Some(t))
+            finish_thread(move old)
+        }
+        .Err(e) => {
+            e.arg.hub.release_with { move h => h.close() }
+            fail win.Fault.new("no more threads")
+        }
+    }
+    post
+}
+
+priv fn finish_thread(move t: Option<std.sys.Thread<str>>) -> str {
+    match t {
+        .Some(t) => t.join()
+        .None => FINE.clone()
+    }
+}
+
+/// A place whose thread is done, whoever that was.
+fn Crew.free_post(c: Crew) -> u64 {
+    for i in 0..POSTS {
+        if c.finished(i) { return i }
+    }
+    POSTS
+}
+
+fn Crew.finished(c: Crew, post: u64) -> bool {
+    match c.threads[post] {
+        .Some(t) => t.is_finished()
+        .None => true
+    }
+}
+
+/// Ends a thread, or takes note that it has ended. Says what went wrong, if anything did.
+fn Crew.stop(mut c: Crew, hub: std.sync.Shared<Hub>, post: u64) -> str needs { win.Win } {
+    hub.with { h => h.tell_to_stop(post) }
+    let t = std.mem.replace(mut c.threads[post], .None)
+    finish_thread(move t)
+}
+
+fn Hub.tell_to_stop(h: Hub, post: u64) needs { win.Win } {
+    h.posts[post].stop.set(true)
+    let _ = win.Win.event_set(h.posts[post].nudge)
+}
+
+fn Hub.prepare(h: Hub, post: u64) needs { win.Win } {
+    let _ = win.wait([h.posts[post].nudge], 0)
+    let _ = win.wait([h.posts[post].answered], 0)
+    h.posts[post].stop.set(false)
+    h.posts[post].ready.set(false)
+    h.posts[post].heard.set(false)
+}
+
+/// Called by a thread once it runs.
+fn Hub.report(h: Hub, post: u64) needs { win.Win } {
+    h.posts[post].ready.set(true)
+    let _ = win.Win.event_set(h.posts[post].answered)
+}
+
+/// Ends all threads that are left.
+pub fn Crew.close(move c: Crew, hub: std.sync.Shared<Hub>) needs { win.Win } {
+    for i in 0..POSTS {
+        if !c.finished(i) { hub.with { h => h.tell_to_stop(i) } }
+    }
+    c.threads.drain_with { move t => { let _ = finish_thread(move t) } }
+}

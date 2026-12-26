@@ -1,0 +1,220 @@
+/// One mixer channel from start to finish, and the master bus they all meet in.
+namespace dsp
+
+/// How far the preamp goes in either direction, dB.
+pub const MAX_PREAMP: f32 = 30.0
+/// The highest peaks a channel and the output let through, dB.
+const CEILING: f32 = -1.0
+const MASTER_CEILING: f32 = -0.5
+
+/// An equalizer's settings, as the audio threads get them.
+@derive(Copy, std.Eq)
+pub struct EqParams {
+    pub on: bool = true
+    pub bands: [Band; 20] = [Band { on: false }; 20]
+    pub count: u64 = 0
+    pub tone: [f32; 3] = [0.0; 3]
+    /// Turned down by this much first so a boosted EQ has room, in dB (0 or negative).
+    pub headroom: f32 = 0.0
+    /// -30 to 30 dB. Comes after smart volume, which would otherwise undo it.
+    pub preamp: f32 = 0.0
+}
+
+/// Everything about a channel that can change while it plays.
+@derive(Copy, std.Eq)
+pub struct StripParams {
+    pub eq: EqParams = EqParams {}
+    pub smart_on: bool = false
+    pub smart_amount: f32 = 0.5
+    pub smart_goal: f32 = -20.0
+    pub spatial_on: bool = false
+    /// True for the headphone room, false for the speaker widener.
+    pub headphones: bool = true
+    pub widen: f32 = 0.5
+    /// Final level, 0 to 1 (already includes mute and ChatMix).
+    pub volume: f32 = 1.0
+}
+
+/// What the meters show: the highest values since somebody looked last.
+@derive(Copy)
+pub struct Levels {
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+    /// Limiter at work, dB.
+    pub limited: f32 = 0.0
+    /// What the EQ's boosts asked for beyond the room there is, dB.
+    pub held: f32 = 0.0
+    /// Smart volume's correction, dB.
+    pub smart: f32 = 0.0
+}
+
+/// Copies of the sound before and after, for the spectrum. Filled only while someone looks.
+pub struct Taps { pub before: Ring, pub after: Ring }
+
+pub fn Taps.new(rate: f64) -> Taps { Taps { before: Ring.new(rate, 1), after: Ring.new(rate, 1) } }
+
+/// Copies the sound for the spectrum, folded to one channel.
+priv fn tap(ring: Ring, mut mono: [f32], b: Block, now: u64) {
+    let stereo = b.chans > 1
+    for i in 0..b.len { mono[i] = if stereo { (b.data[0][i] + b.data[1][i]) * 0.5 } else { b.data[0][i] } }
+    let _ = ring.push(mono[0..b.len], now)
+}
+
+priv fn raise_peaks(mut l: Levels, b: Block) {
+    let left: f32 = 0.0
+    let right: f32 = 0.0
+    for i in 0..b.len { left = left.max(b.data[0][i].abs()) }
+    if b.chans > 1 {
+        for i in 0..b.len { right = right.max(b.data[1][i].abs()) }
+    }
+    l.left = l.left.max(left)
+    l.right = l.right.max(right)
+}
+
+pub struct Strip {
+    bus: u64
+    fold: [[f32; 8]; 8]
+    folded_from: u64
+    params: StripParams
+    head: Ramp
+    eq: Eq
+    smart: SmartVolume
+    preamp: Ramp
+    limiter: Limiter
+    volume: Ramp
+    pub conv: Convolver
+    wet: Ramp
+    ears: Block
+    widener: Widener
+    pub levels: Levels
+    mono: Vec<f32>
+}
+
+/// `bus` is how many channels the output has (at least 2).
+pub fn Strip.new(rate: f64, bus: u64) -> Strip {
+    let r = rate.to_f32()
+    Strip {
+        bus
+        fold: mix_matrix(2, bus)
+        folded_from: 2
+        params: StripParams {}
+        head: Ramp.new(1.0, 0.03, r)
+        eq: Eq.new(rate)
+        smart: SmartVolume.new(rate)
+        preamp: Ramp.new(1.0, 0.03, r)
+        limiter: Limiter.new(rate, CEILING, 1.5, true)
+        volume: Ramp.new(1.0, 0.02, r)
+        conv: Convolver.new(0, rate)
+        wet: Ramp.new(0.0, 0.03, r)
+        ears: Block.new(2)
+        widener: Widener.new(rate)
+        levels: Levels {}
+        mono: zeros(CHUNK)
+    }
+}
+
+pub fn Strip.latency(s: Strip) -> u64 { s.limiter.latency() }
+
+pub fn Strip.set(mut s: Strip, p: StripParams) {
+    s.params = p
+    s.eq.set(p.eq.bands[0..std.num.min(p.eq.count, MAX_BANDS)], p.eq.tone, p.eq.on)
+    s.head.set(db_to_lin(p.eq.headroom.min(0.0)))
+    s.preamp.set(db_to_lin(p.eq.preamp.clamp(-MAX_PREAMP, MAX_PREAMP)))
+    s.smart.set(p.smart_on, p.smart_amount, p.smart_goal)
+    s.volume.set(p.volume.clamp(0.0, 1.0))
+}
+
+/// Starts at the current settings instead of gliding there from the defaults.
+pub fn Strip.snap(mut s: Strip) {
+    s.head.snap(s.head.goal())
+    s.preamp.snap(s.preamp.goal())
+    s.volume.snap(s.volume.goal())
+}
+
+/// `src` in the source's own channels, `out` in the output's.
+pub fn Strip.process(mut s: Strip, src: Block, mut out: Block, taps: Taps, tapping: bool, now: u64) {
+    if s.folded_from != src.chans {
+        s.fold = mix_matrix(src.chans, s.bus)
+        s.folded_from = src.chans
+    }
+    let len = src.len
+    out.chans = s.bus
+    out.clear(len)
+    for o in 0..s.bus {
+        for c in 0..src.chans {
+            let g = s.fold[o][c]
+            if g == 0.0 { continue }
+            for i in 0..len { out.data[o][i] += src.data[c][i] * g }
+        }
+    }
+
+    // the headphone room
+    if s.conv.speakers() == src.chans {
+        let want = s.params.spatial_on && s.params.headphones && s.bus == 2
+        s.wet.set(if want && s.conv.ready() { 1.0 } else { 0.0 })
+        if s.wet.moving() || s.wet.value() > 0.0 {
+            s.conv.process(src, mut s.ears)
+            for i in 0..len {
+                let w = s.wet.next()
+                for c in 0u64..2 { out.data[c][i] += (s.ears.data[c][i] - out.data[c][i]) * w }
+            }
+        }
+    }
+    let widen = if s.params.spatial_on && !s.params.headphones { s.params.widen } else { 0.0 }
+    if s.bus == 2 && (widen > 0.0 || !s.widener.idle()) { s.widener.process(mut out, widen) }
+
+    if tapping { tap(taps.before, mut s.mono, out, now) }
+    s.head.apply(mut out)
+    s.eq.process(mut out, db_to_lin(CEILING - s.smart.gain) / s.preamp.value())
+    s.smart.process(mut out)
+    s.preamp.apply(mut out)
+    s.limiter.process(mut out)
+    if tapping { tap(taps.after, mut s.mono, out, now) }
+    s.volume.apply(mut out)
+
+    s.levels.limited = s.levels.limited.max(s.limiter.take_reduction())
+    s.levels.held = s.levels.held.max(s.eq.take_held())
+    s.levels.smart = s.smart.gain
+    raise_peaks(mut s.levels, out)
+}
+
+/// Where all channels meet, right before the device. The device profile sits here: it corrects the headphones
+/// or speakers themselves, whatever plays on them.
+pub struct Master {
+    eq: Eq
+    gain: Ramp
+    limiter: Limiter
+    pub levels: Levels
+    mono: Vec<f32>
+}
+
+pub fn Master.new(rate: f64) -> Master {
+    Master {
+        eq: Eq.new(rate)
+        gain: Ramp.new(1.0, 0.03, rate.to_f32())
+        limiter: Limiter.new(rate, MASTER_CEILING, 1.5, true)
+        levels: Levels {}
+        mono: zeros(CHUNK)
+    }
+}
+
+pub fn Master.latency(m: Master) -> u64 { m.limiter.latency() }
+
+pub fn Master.set(mut m: Master, p: EqParams) {
+    m.eq.set(p.bands[0..std.num.min(p.count, MAX_BANDS)], p.tone, p.on)
+    m.gain.set(db_to_lin(p.headroom.min(0.0) + p.preamp.clamp(-MAX_PREAMP, MAX_PREAMP)))
+}
+
+/// Starts at the current settings instead of gliding there from the defaults.
+pub fn Master.snap(mut m: Master) { m.gain.snap(m.gain.goal()) }
+
+pub fn Master.process(mut m: Master, mut b: Block, taps: Taps, tapping: bool, now: u64) {
+    if tapping { tap(taps.before, mut m.mono, b, now) }
+    m.eq.process(mut b, db_to_lin(MASTER_CEILING) / m.gain.value())
+    m.gain.apply(mut b)
+    m.limiter.process(mut b)
+    if tapping { tap(taps.after, mut m.mono, b, now) }
+    m.levels.limited = m.levels.limited.max(m.limiter.take_reduction())
+    m.levels.held = m.levels.held.max(m.eq.take_held())
+    raise_peaks(mut m.levels, b)
+}

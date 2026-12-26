@@ -1,0 +1,280 @@
+/// The real Windows, as the switching logic sees it.
+namespace app
+
+pub struct Real {
+    devices: audio.Devices
+    programs: audio.Programs
+    routes: Option<audio.Routes>
+    pub engine: audio.Engine
+    bell: audio.News
+    /// Devices whose volume we are told about, and those where we hear of new programs.
+    volumes: std.Map<str, audio.Slider> = Map.new()
+    sessions: std.Map<str, u64> = Map.new()
+    /// When somebody last looked whether Sonar runs, and whether it did.
+    sonar_asked: u64 = 0
+    sonar: bool = false
+    own_volume: std.Map<str, (bool, bool)> = Map.new()
+    paces: std.Map<str, audio.Pace> = Map.new()
+    /// Programs that could not be listened to by themselves.
+    refused: Vec<u32> = []
+    /// The devices as last seen, for the diary.
+    known: Vec<audio.Device> = []
+    /// The sound of every output, and what the engine has been given.
+    profiles: std.Map<str, dsp.EqParams> = Map.new()
+    given: Vec<Option<(str, dsp.EqParams)>> = []
+    last: str = ""
+}
+
+pub fn Real.new(hub: std.sync.Shared<audio.Hub>, bell: audio.News) -> Real needs { win.Win, std.sys.Threads } fails { win.Fault } {
+    let devices = audio.Devices.new()?
+    audio.keep_whole(devices)
+    devices.watch(bell, true)
+    let routes: Option<audio.Routes> = match try audio.Routes.new() { .Ok(r) => .Some(r), .Err(_) => .None }
+    Real { devices, programs: audio.Programs.new(), routes, engine: audio.Engine.new(hub), bell }
+}
+
+pub fn Real.close(move r: Real, hub: std.sync.Shared<audio.Hub>) needs { win.Win } {
+    let Real { devices, programs: _, routes, engine, bell, volumes, sessions, sonar_asked: _, sonar: _, own_volume: _, paces, refused: _, known: _, profiles: _, given: _, last: _ } = r
+    engine.close(hub)
+    for v in volumes.values_view() {
+        v.watch(bell, false)
+        v.close()
+    }
+    for m in sessions.values_view() { audio.end_session_watch(m, bell) }
+    for p in paces.values_view() { p.close() }
+    if routes is .Some(x) { x.close() }
+    devices.watch(bell, false)
+    devices.close()
+}
+
+/// A line for the diary, unless it says the same as the one before.
+fn Real.note(mut r: Real, line: str) needs { win.Win } {
+    if r.last == line { return }
+    r.last = line.clone()
+    win.note(line)
+}
+
+/// The name of a device.
+fn Real.call(r: Real, id: str) -> str {
+    for d in r.known { if d.id == id { return d.name.clone() } }
+    id.clone()
+}
+fn Real.call_or(r: Real, id: Option<str>) -> str { if id is .Some(x) { r.call(x) } else { "the default device" } }
+
+/// Does something with the volume of a device, if there is one.
+priv fn with_slider<T>(r: Real, id: str, f: |audio.Slider| -> T) -> Option<T> needs { win.Win } {
+    if r.volumes.lookup(id) is .Some(s) { return .Some(f(s)) }
+    let s = r.devices.volume(id) catch { _ => return .None }
+    defer s.close()
+    .Some(f(s))
+}
+
+/// Gives an output its sound before anything is played there.
+fn Real.give_profile(mut r: Real, hub: std.sync.Shared<audio.Hub>, id: str) needs { win.Win } {
+    let i = r.engine.outlet(id)
+    while r.given.len() <= i { r.given.push(.None) }
+    let p = r.profiles.lookup(id) ?? dsp.EqParams {}
+    if r.given[i] is .Some(x) && x.0 == id && x.1 == p { return }
+    hub.with { h => h.set_outlet(i, p) }
+    r.given[i] = .Some((id.clone(), p))
+}
+
+/// The sound of an output has changed.
+pub fn Real.set_profile(mut r: Real, hub: std.sync.Shared<audio.Hub>, id: str, p: dsp.EqParams) needs { win.Win } {
+    r.profiles.insert(id.clone(), p)
+    if r.engine.find_outlet(id) is .Some(_) { r.give_profile(hub, id) }
+}
+
+fn Real.list(mut r: Real) -> Vec<audio.Device> needs { win.Win } {
+    let now = r.devices.list()
+    let before = std.mem.replace(mut r.known, now.clone())
+    for d in now {
+        let changed = if device(before, d.id) is .Some(i) { before[i].active != d.active } else { true }
+        if changed { r.note("${if d.output { "output" } else { "input" }} ${d.name}: ${if d.active { "there" } else { "off" }}") }
+    }
+    for d in before { if device(now, d.id) is .None { r.note("${d.name} is gone") } }
+    now
+}
+
+fn Real.own_volume_of(mut r: Real, id: str) -> (bool, bool) needs { win.Win } {
+    if r.own_volume.lookup(id) is .Some(x) { return x }
+    let said = with_slider(r, id) { s => s.own() } ?? Option<(bool, bool)>.None
+    let .Some(x) = said else { return (true, true) }
+    r.note("${r.call(id)}: turns down ${if x.0 { "by itself" } else { "in Windows" }}, mutes ${if x.1 { "by itself" } else { "in Windows" }}")
+    r.own_volume.insert(id.clone(), x)
+    x
+}
+
+fn Real.pace_of(mut r: Real, id: str) -> bool needs { win.Win } {
+    if r.paces.index_of_str_opt(id) is .Some(i) { return r.paces.values_view()[i].can_be_fast }
+    let p = audio.Pace.of(r.devices, id) catch { _ => return false }
+    let can = p.can_be_fast
+    r.paces.insert(id.clone(), p)
+    can
+}
+
+fn Real.fast_now(mut r: Real, id: str) -> bool needs { win.Win } {
+    if !r.pace_of(id) { return false }
+    let .Some(i) = r.paces.index_of_str_opt(id) else { return false }
+    let said = try r.paces.values_view()[i].is_fast()
+    if said is .Ok(fast) { return fast }
+    // the device has been away, so ask it anew the next time
+    r.paces.values_view()[i].close()
+    r.paces.retain { k, _ => k != id }
+    false
+}
+
+fn Real.look_after(mut r: Real, volumes: [str], sessions: [str]) needs { win.Win } {
+    for id in r.volumes.keys() {
+        if has(volumes, id) { continue }
+        if r.volumes.lookup(id) is .Some(s) {
+            s.watch(r.bell, false)
+            s.close()
+        }
+        r.volumes.retain { k, _ => k != id }
+    }
+    for id in volumes {
+        if r.volumes.contains(id) { continue }
+        let s = r.devices.volume(id) catch { _ => continue }
+        s.watch(r.bell, true)
+        r.volumes.insert(id.clone(), s)
+    }
+    for id in r.sessions.keys() {
+        if has(sessions, id) { continue }
+        if r.sessions.lookup(id) is .Some(m) { audio.end_session_watch(m, r.bell) }
+        r.sessions.retain { k, _ => k != id }
+    }
+    for id in sessions {
+        if r.sessions.contains(id) { continue }
+        let m = r.devices.watch_sessions(id, r.bell) catch { _ => continue }
+        r.sessions.insert(id.clone(), m)
+    }
+}
+
+fn Real.play(mut r: Real, hub: std.sync.Shared<audio.Hub>, plan: audio.Plan, mic: audio.MicPlan) needs { win.Win, std.sys.Threads } {
+    for c in plan.channels { if c.source is .Some(_) && c.output is .Some(id) { r.give_profile(hub, id) } }
+    r.engine.apply(hub, plan, mic)
+    for c in plan.channels {
+        for p in c.programs {
+            if r.refused.contains(p.0) { continue }
+            if r.engine.deaf_to(p.0) is .Some(why) {
+                r.note("program ${p.0} can't be listened to by itself: $why")
+                r.refused.push(p.0)
+            }
+        }
+    }
+}
+
+priv fn verdict(e: Option<win.Fault>) -> str needs { win.Win } { if e is .Some(x) { x.message() } else { "ok" } }
+
+/// What went wrong, if anything did.
+priv fn wrong(move r: Result<(), win.Fault>) -> Option<win.Fault> { match move r { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+/// The program with this name is running.
+priv fn runs(exe: str) -> bool needs { win.Win } { audio.all_programs({ _, _, name => std.text.ascii_lower_str(name) == exe }) }
+
+pub layer World.Live(real: view std.sync.Mutex<Real>, hub: view std.sync.Shared<audio.Hub>): World needs { win.Win, std.sys.Threads } {
+    fn devices() -> Vec<audio.Device> { real.with({ mut r => r.list() }) }
+    fn default(output: bool, role: u64) -> Option<str> { real.with({ mut r => r.devices.default(output, role.to_u32()) }) }
+    fn set_default(id: str, role: u64) fails { win.Fault } {
+        let e = wrong(try audio.set_default(id, role.to_u32()))
+        real.with({ mut r => r.note("default for ${["the system", "media", "calls"][role]} is now ${r.call(id)}: ${verdict(e)}") })
+        if e is .Some(x) { fail x }
+    }
+    fn set_active(id: str, on: bool) fails { win.Fault } {
+        let e = real.with({ mut r => wrong(try r.devices.set_active(id, on)) })
+        real.with({ mut r => r.note("switched ${if on { "on" } else { "off" }} ${r.call(id)}: ${verdict(e)}") })
+        if e is .Some(x) { fail x }
+    }
+    fn volume(id: str) -> Option<Volume> { real.with({ mut r => with_slider(r, id) { s => Volume { level: s.level(), muted: s.muted() } } }) }
+    fn set_volume(id: str, v: Volume) { real.with({ mut r => { let _ = with_slider(r, id) { s => s.set(v.level, v.muted) } } }) }
+    fn volume_db(id: str) -> f32 { real.with({ mut r => with_slider(r, id) { s => s.db() } ?? 0.0 }) }
+    fn own_volume(id: str) -> (bool, bool) { real.with({ mut r => r.own_volume_of(id) }) }
+    fn lift(channel: u64, db: f32) { hub.with { h => h.chans[channel].lift.set(db) } }
+    fn sessions(ids: [str]) -> Vec<audio.Session> { real.with({ mut r => r.programs.sessions(r.devices, ids) }) }
+    fn name(exe: str) -> str { real.with({ mut r => r.programs.name(exe) }) }
+    fn route(pid: u32) -> audio.Route { real.with({ mut r => if r.routes is .Some(x) { x.get(pid) } else { audio.Route {} } }) }
+    fn set_route(pid: u32, to: audio.Route) fails { win.Fault } {
+        let e = real.with({ mut r =>
+            if r.routes is .Some(x) { wrong(try x.set(pid, to)) } else { Option.Some(win.Fault.new("this version of Windows cannot send single programs to a device")) }
+        })
+        real.with({ mut r => r.note("program $pid goes to ${r.call_or(to.media)}: ${verdict(e)}") })
+        if e is .Some(x) { fail x }
+    }
+    fn set_route_closed(exe: str, from: [str], to: audio.Route) {
+        let e = wrong(try audio.set_closed(exe, from, to))
+        real.with({ mut r => r.note("${audio.file_name(exe)} is not running, next time it goes to ${r.call_or(to.media)}: ${verdict(e)}") })
+    }
+    fn recorded(id: str) -> bool { real.with({ mut r => audio.is_recorded(r.devices, id) }) }
+    fn pass_on(what: [(str, Option<str>)]) -> Vec<bool> {
+        let start = win.now()
+        real.with({ mut r =>
+            let done = r.engine.pass_on(hub, what)
+            let all = ""
+            for i in 0..what.len() { all = "$all ${r.call(what[i].0)}: ${if done[i] { "yes" } else { "no" }}," }
+            r.note("passes sound on?$all ${(win.now() - start) / 1000000} ms")
+            done
+        })
+    }
+    fn is_fast(id: str) -> bool { real.with({ mut r => r.fast_now(id) }) }
+    fn can_be_fast(id: str) -> bool { real.with({ mut r => r.pace_of(id) }) }
+    fn arrives(channel: u64, pid: u32, volume: f32) -> Option<dsp.Finding> { real.with({ mut r => r.engine.arrives(hub, channel, pid, volume) }) }
+    fn own_pid() -> u32 { win.Win.own_pid() }
+    fn origins(pid: u32) -> Vec<u32> { started_by(pid) }
+    fn copies(outputs: [str]) -> Vec<Copy> {
+        real.with({ mut r =>
+            let v: Vec<Copy> = []
+            for id in outputs { for c in audio.copies(r.devices, id) { v.push(Copy { output: id.clone(), number: c.0, muted: c.1 }) } }
+            v
+        })
+    }
+    fn mute_copy(output: str, number: u32, muted: bool) -> bool {
+        real.with({ mut r =>
+            let done = audio.mute_copy(r.devices, output, number, muted)
+            if done { r.note("what Sonar's plugin plays on ${r.call(output)} by itself ($number) is ${if muted { "muted" } else { "heard again" }}") }
+            done
+        })
+    }
+    fn sonar_runs() -> bool {
+        real.with({ mut r =>
+            let t = win.now()
+            if r.sonar_asked == 0 || t - r.sonar_asked > 2000000000 {
+                r.sonar_asked = t
+                r.sonar = runs("steelseriessonar.exe")
+            }
+            r.sonar
+        })
+    }
+    fn play(plan: audio.Plan, mic: audio.MicPlan) { real.with({ mut r => r.play(hub, plan, mic) }) }
+    fn tick() { real.with({ mut r => r.engine.tick(hub) }) }
+    fn try_sound(channel: u64, sound: Option<dsp.TestSound>) { real.with({ mut r => r.engine.test_sound(hub, channel, sound) }) }
+    fn set_profile(id: str, p: dsp.EqParams) { real.with({ mut r => r.set_profile(hub, id, p) }) }
+    fn outlets() -> Vec<str> { real.with({ mut r => r.engine.outlet_names() }) }
+    fn health(id: str) -> audio.Health { real.with({ mut r => r.engine.health(id) }) }
+    fn mic_health() -> audio.Health { real.with({ mut r => r.engine.mic_health() }) }
+    fn remember(m: Memory) fails { win.Fault } { m.save()? }
+    fn watch(volumes: [str], sessions: [str]) { real.with({ mut r => r.look_after(volumes, sessions) }) }
+    fn pause(ms: u64) { win.Win.sleep(ms.to_u32()) }
+    fn now_ms() -> u64 { win.now() / 1000000 }
+    fn reason(f: win.Fault) -> str { f.message() }
+    fn note(line: str) { real.with({ mut r => r.note(line) }) }
+}
+
+/// The programs this one was started by, directly and through others.
+fn started_by(pid: u32) -> Vec<u32> needs { win.Win } {
+    let all: Vec<(u32, u32)> = []
+    let _ = audio.all_programs({ id, by, _ =>
+        all.push((id, by))
+        false
+    })
+    let line: Vec<u32> = []
+    let at = pid
+    loop {
+        let next: u32 = 0
+        for x in all { if x.0 == at { next = x.1 } }
+        // numbers get used again, so this could go round in circles
+        if next == 0 || next == pid || line.contains(next) { return line }
+        line.push(next)
+        at = next
+    }
+}

@@ -1,0 +1,46 @@
+/// The look of the whole program.
+namespace theme
+
+@derive(Copy, std.Eq, Show)
+pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+pub fn hex(v: u32) -> Color {
+    Color { r: (v >> 16 & 255).to_f32() / 255.0, g: (v >> 8 & 255).to_f32() / 255.0, b: (v & 255).to_f32() / 255.0, a: 1.0 }
+}
+
+/// The same colour, but this much see-through.
+pub fn Color.a(c: Color, a: f32) -> Color { Color { r: c.r, g: c.g, b: c.b, a: c.a * a } }
+
+pub fn Color.mix(c: Color, o: Color, t: f32) -> Color {
+    Color { r: c.r + (o.r - c.r) * t, g: c.g + (o.g - c.g) * t, b: c.b + (o.b - c.b) * t, a: c.a + (o.a - c.a) * t }
+}
+
+pub const BACK: Color = hex(0x0F1113)
+pub const RAIL: Color = hex(0x0B0D0E)
+pub const CARD: Color = hex(0x17191C)
+pub const WELL: Color = hex(0x0C0E0F)
+pub const RAISED: Color = hex(0x23262A)
+pub const HOVER: Color = hex(0x2D3136)
+pub const LINE: Color = hex(0x2A2E32)
+pub const INK: Color = hex(0xEEF0F1)
+pub const SOFT: Color = hex(0xA3AAB1)
+pub const FAINT: Color = hex(0x6F777F)
+pub const DARK: Color = hex(0x0B0D0E)
+pub const GOOD: Color = hex(0x45D483)
+pub const WARN: Color = hex(0xFFB03A)
+pub const BAD: Color = hex(0xFF5A4F)
+
+pub const MIC: Color = hex(0xFFA23A)
+pub const DEVICE: Color = hex(0x35D0C5)
+/// Game, chat, media and aux.
+pub const CHANNEL: [Color; 4] = [hex(0x45D483), hex(0x3FB6FF), hex(0xFF6B7A), hex(0xE8D44D)]
+
+/// Bass is warm, treble is cold: the colour of a frequency, from 20 Hz to 20 kHz.
+pub const STOPS: [f32; 6] = [0.0, 0.23, 0.47, 0.67, 0.87, 1.0]
+pub const SPECTRUM: [Color; 6] = [hex(0xFF5D3A), hex(0xFF9A3D), hex(0xFFD34D), hex(0x86E07A), hex(0x35D0E0), hex(0x4AA8FF)]
+
+pub fn spectrum(at: f32) -> Color {
+    let x = at.clamp(0.0, 1.0)
+    for i in 0u64..5 { if x <= STOPS[i + 1] { return SPECTRUM[i].mix(SPECTRUM[i + 1], (x - STOPS[i]) / (STOPS[i + 1] - STOPS[i])) } }
+    SPECTRUM[5]
+}

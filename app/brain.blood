@@ -1,0 +1,301 @@
+/// Runs the switching logic and the engine, away from the window.
+namespace app
+
+pub enum Command {
+    Settings(Settings)
+    Power(bool)
+    Volume(Volume)
+    Test(u64, Option<dsp.TestSound>)
+    /// How an output has to sound.
+    Profile(str, dsp.EqParams)
+    Eyes(Eyes)
+    /// Our own devices are being added or removed.
+    Own(audio.Job)
+    Quit
+}
+
+/// What the window and the brain leave for each other.
+pub struct Mail {
+    commands: Vec<Command> = []
+    status: Status = Status {}
+    news: Vec<News> = []
+    /// Everything has been put back.
+    done: bool = false
+}
+
+/// The connection between the window and everything that makes sound.
+///
+/// Settings of the sound itself go straight to the audio threads through `hub`. Everything that means
+/// switching something in Windows goes through `send`.
+pub struct Brain {
+    pub hub: std.sync.Shared<audio.Hub>
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>
+    /// Wakes up the brain.
+    bell: audio.News
+    /// Raised whenever there is a new status or news.
+    pub told: u64
+}
+
+pub fn Brain.new() -> Brain needs { win.Win } fails { win.Fault } {
+    let told = win.event()?
+    let hub = audio.Hub.new()?
+    let bell = hub.news
+    Brain { hub: std.sync.Shared.new(move hub), mail: std.sync.Shared.new_mutex(move Mail {}), bell, told }
+}
+
+/// Another end of the same connection.
+pub fn Brain.share(b: Brain) -> Brain { Brain { hub: b.hub.share(), mail: b.mail.share(), bell: b.bell, told: b.told } }
+
+pub fn Brain.close(move b: Brain) {
+    let Brain { hub, mail, bell: _, told: _ } = b
+    hub.release_with { move h => h.close() }
+    std.sync.Shared.release_mutex(move mail)
+}
+
+pub fn Brain.bell(b: Brain) -> audio.News { b.bell }
+
+pub fn Brain.send(b: Brain, c: Command) needs { win.Win } {
+    b.mail.with_mutex({ mut m => m.commands.push(c.clone()) })
+    let _ = win.Win.event_set(b.bell.wake)
+}
+
+pub fn Brain.status(b: Brain) -> Status { b.mail.with_mutex({ mut m => m.status.clone() }) }
+
+pub fn Brain.take_news(b: Brain) -> Vec<News> { b.mail.with_mutex({ mut m => std.mem.replace(mut m.news, []) }) }
+
+/// What has been sent, for whoever plays the brain.
+pub fn Brain.take_commands(b: Brain) -> Vec<Command> { b.mail.with_mutex({ mut m => std.mem.replace(mut m.commands, []) }) }
+
+/// Makes the window believe this is what is going on. Only useful without a brain at work.
+pub fn Brain.pretend(b: Brain, s: Status, news: Vec<News>) needs { win.Win } {
+    b.mail.with_mutex({ mut m =>
+        m.status = s.clone()
+        for n in news { m.news.push(n.clone()) }
+    })
+    let _ = win.Win.event_set(b.told)
+}
+
+/// Everything has been put back, or there was nothing to put back.
+pub fn Brain.is_done(b: Brain) -> bool { b.mail.with_mutex({ mut m => m.done }) }
+pub fn Brain.set_done(b: Brain) needs { win.Win } {
+    b.mail.with_mutex({ mut m => m.done = true })
+    let _ = win.Win.event_set(b.told)
+}
+
+/// Adds or removes our own devices. Windows asks the user for permission first, in front of `window`.
+/// How it went is in the news. This takes as long as the user does, so it needs a thread of its own.
+pub fn Brain.own_devices(b: Brain, add: bool, window: u64) needs { win.Win } {
+    b.send(.Own(.Asking(add)))
+    let trouble = audio.ask_for_own(add, window) { b.send(.Own(.Working(add))) }
+    b.send(.Own(.Done { add, trouble }))
+}
+
+const PARTS: u64 = CHANNELS + 1
+
+/// How it went while it was on, for the diary. The last part is the output.
+priv struct Tally {
+    since: u64
+    /// Dropouts as last seen. They start again when a stream does.
+    seen: [u32; 5] = [0; 5]
+    drops: [u32; 5] = [0; 5]
+    /// Most the limiters have held back, and what the boosts asked for beyond that, dB.
+    limited: [f32; 5] = [0.0; 5]
+    held: [f32; 5] = [0.0; 5]
+    delay: f32 = 0.0
+    /// Dropouts and holes of the microphone, at the start and now.
+    mic_first: [u32; 2] = [0; 2]
+    mic: [u32; 2] = [0; 2]
+    /// When the microphone was last mentioned, and with which numbers.
+    told_at: u64
+    told: [u32; 2] = [0; 2]
+}
+
+fn Tally.new(h: audio.Hub, outlet: Option<u64>) -> Tally needs { win.Win } {
+    let t = Tally { since: win.now(), told_at: win.now() }
+    t.look(h, outlet)
+    t.drops = [0; 5]
+    t.limited = [0.0; 5]
+    t.held = [0.0; 5]
+    t.delay = 0.0
+    t.mic_first = t.mic
+    t.told = t.mic
+    t
+}
+
+fn Tally.look(mut t: Tally, h: audio.Hub, outlet: Option<u64>) {
+    t.mic = [h.mic.drops.get(), h.mic.holes.get()]
+    for i in 0..PARTS {
+        let (drops, limited, held) = if i < CHANNELS {
+            (h.chans[i].drops.get(), h.chans[i].limited.get(), h.chans[i].held.get())
+        } else if outlet is .Some(o) {
+            (h.outlets[o].late.get(), h.outlets[o].limited.get(), h.outlets[o].held.get())
+        } else { (0u32, 0.0f32, 0.0f32) }
+        t.drops[i] += if drops >= t.seen[i] { drops - t.seen[i] } else { drops }
+        t.seen[i] = drops
+        t.limited[i] = t.limited[i].max(limited.abs())
+        t.held[i] = t.held[i].max(held.abs())
+    }
+    for i in 0..CHANNELS { t.delay = t.delay.max(h.chans[i].delay.get()) }
+}
+
+/// Others hear these and we don't, so the diary says so while it happens.
+fn Tally.tell(mut t: Tally) -> Option<str> needs { win.Win } {
+    if t.told == t.mic || win.now() - t.told_at < 60000000000 { return .None }
+    let line = "microphone: ${t.mic[0] - t.told[0]} dropouts, ${t.mic[1] - t.told[1]} holes from its driver"
+    t.told = t.mic
+    t.told_at = win.now()
+    .Some(line)
+}
+
+priv fn whole(x: [f32]) -> str {
+    let s = ""
+    for v in x { s = "$s ${v.round().to_i32()}" }
+    s
+}
+
+fn Tally.sum_up(t: Tally) -> str needs { win.Win } {
+    let drops = ""
+    for n in t.drops { drops = "$drops $n" }
+    "was on for ${(win.now() - t.since) / 1000000000} s: dropouts per channel and output$drops, delay up to ${t.delay.round().to_u64()} ms, limiters up to${whole(t.limited)} dB, boosts held back up to${whole(t.held)} dB, microphone: ${t.mic[0] - t.mic_first[0]} dropouts, ${t.mic[1] - t.mic_first[1]} holes from its driver"
+}
+
+/// Where the meters of an output are, if it has been in use.
+pub fn Status.meter(s: Status, id: Option<str>) -> Option<u64> {
+    for i in 0..s.meters.len() { if is_it(id, s.meters[i]) { return .Some(i) } }
+    .None
+}
+
+fn Status.call(s: Status, id: Option<str>) -> str {
+    let .Some(x) = id else { return "nothing" }
+    if device(s.devices, x) is .Some(i) { s.devices[i].name.clone() } else { x.clone() }
+}
+fn Status.call_all(s: Status, ids: [Option<str>]) -> str {
+    let all = ""
+    for id in ids { all = "$all ${s.call(id)}," }
+    all
+}
+priv fn direct_ones(s: Status) -> str {
+    let all = ""
+    for a in s.apps { if a.direct { all = "$all ${a.name}," } }
+    all
+}
+priv fn feels(h: audio.Health) -> str {
+    match h {
+        .Off => "off"
+        .Fine => "fine"
+        .Broken(why) => "broken ($why)"
+    }
+}
+
+/// Notes what has changed.
+priv fn write_down(old: Status, new: Status) needs { World } {
+    if new.on != old.on { World.note(if new.on { "on" } else { "off" }) }
+    if new.problem is .Some(p) && new.problem != old.problem { World.note("switched itself off: $p") }
+    if new.sonar != old.sonar { World.note(if new.sonar { "Sonar is running" } else { "Sonar has ended" }) }
+    if new.output != old.output || new.outputs != old.outputs || new.on != old.on { World.note("heard on ${new.call(new.output)}, channels on${new.call_all(new.outputs)}") }
+    if new.sinks != old.sinks { World.note("silent devices:${new.call_all(new.sinks)}") }
+    if direct_ones(new) != direct_ones(old) { World.note("in Windows' fast mode, listened to by themselves:${direct_ones(new)}") }
+    if new.stuck != old.stuck {
+        let all = ""
+        for x in new.stuck { all = "$all ${if x is .Some(db) { "$db" } else { "-" }}" }
+        World.note("volume of the silent devices stuck at, in dB:$all")
+    }
+    if new.input != old.input || new.mic_on != old.mic_on || new.mic_open != old.mic_open {
+        World.note("microphone ${new.call(new.input)}, passed on through ${if new.cable is .Some(c) { c.name.clone() } else { "nothing" }}: ${new.mic_on}, open: ${new.mic_open}")
+    }
+    if new.health != old.health || new.output_health != old.output_health || new.mic_health != old.mic_health {
+        let all = ""
+        for h in new.health { all = "$all ${feels(h)}," }
+        World.note("channels$all output ${feels(new.output_health)}, microphone ${feels(new.mic_health)}")
+    }
+}
+
+/// True if the event was raised since the last time.
+priv fn rang(event: u64) -> bool needs { win.Win } { win.wait([event], 0) is .Some(_) }
+
+/// Thinks until it is told to quit. `helpers` is for the real thing: a second process and an entry in
+/// Windows then make sure that everything is put back whatever happens.
+pub fn Brain.think(b: Brain, settings: Settings, helpers: bool) needs { World, win.Win } {
+    let guard: Option<Guard> = .None
+    let a = Arranger.new(settings, Memory.load())
+    let eyes = Eyes {}
+    let (looked, listed) = (0u64, 0u64)
+    let before = Status {}
+    let tally: Option<Tally> = .None
+    let quit = false
+    while !quit {
+        let pause: u32 = if a.hurries(win.now() / 1000000) { 25 } else if a.is_on() || eyes.window { 250 } else { 1500 }
+        // whatever has ended the wait is not raised any more
+        let first = win.wait([b.bell.wake, b.bell.devices, b.bell.defaults, b.bell.volume, b.bell.sessions, b.bell.sounds], pause) ?? 99
+        let look = Look {
+            devices: first == 1 || rang(b.bell.devices)
+            defaults: first == 2 || rang(b.bell.defaults)
+            volume: first == 3 || rang(b.bell.volume)
+            apps: first == 4 || rang(b.bell.sessions)
+            sounds: first == 5 || rang(b.bell.sounds)
+        }
+        let t = win.now()
+        // some programs never announce themselves, and drivers can forget to
+        if t - looked > if eyes.window { 1000000000 } else { 3000000000 } { look.apps = true }
+        if t - listed > 15000000000 { look.devices = true }
+        for c in b.take_commands() {
+            match c {
+                .Settings(s) => a.set_settings(s)
+                .Power(want) => {
+                    if want && !a.is_on() && helpers {
+                        if guard is .None { guard = Guard.start() }
+                        let _ = clean_up_at_sign_in(true)
+                    }
+                    a.set_power(want)
+                }
+                .Volume(v) => a.set_volume(v)
+                .Test(channel, sound) => World.try_sound(channel, sound)
+                .Profile(id, p) => World.set_profile(id, p)
+                .Eyes(e) => {
+                    if e.window && !eyes.window { look.apps = true }
+                    eyes = e
+                    a.set_eyes(e)
+                }
+                .Own(job) => {
+                    World.note("own devices: $job")
+                    look.devices = true
+                    a.set_job(job)
+                }
+                .Quit => { quit = true }
+            }
+        }
+        if look.devices {
+            listed = t
+            look.apps = true
+        }
+        if look.apps { looked = t }
+        if quit {
+            a.set_power(false)
+        } else {
+            World.tick()
+            a.tick(look)
+        }
+        if !a.is_on() && guard is .Some(g) {
+            g.close()
+            guard = .None
+            let _ = clean_up_at_sign_in(false)
+        }
+        write_down(before, a.status)
+        let outlet = a.status.meter(a.status.output)
+        if a.is_on() {
+            let now = if tally is .Some(x) { x } else { b.hub.with { h => Tally.new(h, outlet) } }
+            b.hub.with { h => now.look(h, outlet) }
+            if now.tell() is .Some(line) { World.note(line) }
+            tally = .Some(now)
+        } else if tally is .Some(x) {
+            World.note(x.sum_up())
+            tally = .None
+        }
+        if a.status != before || !a.news.is_empty() {
+            before = a.status.clone()
+            let news = std.mem.replace(mut a.news, [])
+            b.pretend(before, news)
+        }
+    }
+    b.set_done()
+}

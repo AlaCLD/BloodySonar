@@ -1,0 +1,508 @@
+/// A pretend user who looks for words on the screen and clicks on them.
+namespace ui
+
+struct Hand { ui: Ui, m: app.Model, v: View, com: bool }
+
+fn Hand.new(page: Page, s: app.Settings, status: app.Status) -> Hand needs { win.Win } fails { win.Fault } {
+    let com = win.com_begin()
+    let g = Gfx.new()?
+    g.picture(1240.0, 820.0, 1.0)?
+    g.watched = true
+    let brain = app.Brain.new()?
+    brain.pretend(status, [])
+    let m = app.Model.new(app.Settings { lang: .Some(.En), ..s.clone() }, brain, "")
+    m.refresh()
+    let ui = Ui.new(g)
+    ui.pretend = .Some("")
+    ui.io.dt = 1.0 / 60.0
+    let h = Hand { ui, m, v: View.new(page), com }
+    h.v.visible = true
+    h.frames(3)
+    let _ = h.m.brain().take_commands()
+    h
+}
+
+fn Hand.usual(page: Page) -> Hand needs { win.Win } fails { win.Fault } { Hand.new(page, app.demo_settings(), app.demo_status())? }
+
+fn Hand.close(move h: Hand) needs { win.Win } {
+    let Hand { ui, m, v: _, com } = h
+    ui.close()
+    m.close()
+    if com { win.Win.com_end() }
+}
+
+fn Hand.frame(mut h: Hand) needs { win.Win } {
+    h.ui.begin(1240.0, 820.0)
+    h.ui.g.seen.clear()
+    assert((try h.ui.g.begin(theme.BACK)) is .Ok(_))
+    draw_frame(mut h.ui, mut h.m, mut h.v)
+    assert((try h.ui.g.end()) is .Ok(_))
+    h.ui.io.next()
+}
+
+fn Hand.frames(mut h: Hand, n: u64) needs { win.Win } { for _ in 0..n { h.frame() } }
+
+/// Where a text is. What was drawn last lies on top.
+fn Hand.find(h: Hand, text: str) -> Option<P> {
+    let out: Option<P> = .None
+    for s in h.ui.g.seen { if s.text == text { out = .Some(s.at.center()) } }
+    out
+}
+
+fn Hand.at(h: Hand, text: str) -> P needs { win.Win } {
+    if h.find(text) is .Some(q) { return q }
+    let all = ""
+    for s in h.ui.g.seen { all = "$all | ${s.text}" }
+    win.note("no \"$text\" among$all")
+    assert(false)
+    P {}
+}
+
+fn Hand.to(mut h: Hand, q: P) needs { win.Win } {
+    h.ui.io.mouse = q
+    h.ui.io.inside = true
+    h.frames(2)
+}
+
+fn Hand.press(mut h: Hand) {
+    h.ui.io.pressed = true
+    h.ui.io.down = true
+}
+fn Hand.let_go(mut h: Hand) {
+    h.ui.io.released = true
+    h.ui.io.down = false
+}
+
+fn Hand.click_at(mut h: Hand, q: P) needs { win.Win } {
+    h.to(q)
+    h.press()
+    h.frames(2)
+    h.let_go()
+    h.frames(2)
+}
+
+fn Hand.click(mut h: Hand, text: str) needs { win.Win } {
+    let q = h.at(text)
+    h.click_at(q)
+}
+
+fn Hand.double_click(mut h: Hand, q: P) needs { win.Win } {
+    h.click_at(q)
+    h.press()
+    h.ui.io.double = true
+    h.frame()
+    h.let_go()
+    h.frames(2)
+}
+
+fn Hand.pull(mut h: Hand, from: P, to: P) needs { win.Win } {
+    h.to(from)
+    h.press()
+    h.frame()
+    for i in 1u64..11 {
+        let u = i.to_f32() / 10.0
+        h.ui.io.mouse = p(from.x + (to.x - from.x) * u, from.y + (to.y - from.y) * u)
+        h.frame()
+    }
+    h.let_go()
+    h.frames(2)
+}
+
+fn Hand.key(mut h: Hand, k: Key) needs { win.Win } {
+    h.ui.io.keys.push(k)
+    h.frames(2)
+}
+
+fn Hand.ctrl(mut h: Hand, c: u8) needs { win.Win } {
+    h.ui.io.ctrl = true
+    h.key(.Letter(c))
+    h.ui.io.ctrl = false
+}
+
+fn Hand.write(mut h: Hand, s: str) needs { win.Win } {
+    h.ui.io.typed = "${h.ui.io.typed}$s"
+    h.frames(2)
+}
+
+/// Long enough for the last change to become a step of its own.
+fn Hand.rest(mut h: Hand) needs { win.Win } { h.frames(35) }
+
+/// Where a frequency is on the graph of the page that is open.
+fn Hand.hz(h: Hand, f: f32) -> f32 needs { win.Win } {
+    let (a, b) = (h.at("20").x - 6.0, h.at("20k").x + 9.0)
+    a + (b - a) * (f / 20.0).ln() / (1000.0f32).ln()
+}
+
+fn Hand.band(h: Hand, channel: u64) -> dsp.Band { h.m.s.tune(channel).sound.bands[0] }
+
+/// Whether something like this was sent to the brain. Forgets what was.
+fn Hand.sent(h: Hand, like: |app.Command| -> bool) -> bool {
+    let found = false
+    for c in h.m.brain().take_commands() { if like(c) { found = true } }
+    found
+}
+
+test "every page opens with a click" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Mixer)?
+        for (word, page) in [("Chat", Page.Channel(app.CHAT)), ("Mic", Page.Mic), ("Devices", Page.Devices), ("Settings", Page.Options), ("Mixer", Page.Mixer)] {
+            // the rail is drawn after the page
+            h.click(word)
+            assert(h.v.page == page)
+        }
+        h.ctrl('2')
+        assert(h.v.page == .Channel(app.GAME))
+        // nothing of this is a reason to bother the brain, except for who is looking
+        assert(!h.sent({ c => !(c is .Eyes(_)) }))
+        h.close()
+    } }
+}
+
+test "bands follow the mouse" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Channel(app.CHAT))?
+        h.m.s.edit_tune(app.CHAT, { mut t => t.sound = app.Sound {} })
+        h.rest()
+        let y = h.at("Double-click to add a band").y - 24.0
+        let x = h.hz(1000.0)
+        h.double_click(p(x, y))
+        let b = h.band(app.CHAT)
+        assert((b.freq / 1000.0 - 1.0).abs() < 0.03 && b.gain.abs() < 0.7 && b.kind == dsp.Kind.Peak)
+        h.rest()
+        // up and to the left
+        let there = p(h.hz(250.0), y - 60.0)
+        h.pull(p(x, y), there)
+        b = h.band(app.CHAT)
+        assert((b.freq / 250.0 - 1.0).abs() < 0.05 && b.gain > 2.0)
+        h.rest()
+        // the wheel changes the width, and the arrows move it
+        h.ui.io.wheel = 2.0
+        h.frames(2)
+        assert(h.band(app.CHAT).q > b.q * 1.2)
+        h.key(.Up)
+        assert((h.band(app.CHAT).gain - b.gain - 0.5).abs() < 0.001)
+        h.rest()
+        h.ctrl('Z')
+        h.ctrl('Z')
+        assert((h.band(app.CHAT).freq / 1000.0 - 1.0).abs() < 0.03)
+        h.ctrl('Y')
+        assert((h.band(app.CHAT).freq / 250.0 - 1.0).abs() < 0.05)
+        // deleting, through the menu of the right button
+        h.to(there)
+        h.ui.io.right = true
+        h.frames(2)
+        h.click("Delete")
+        assert(h.m.s.tune(app.CHAT).sound.bands.is_empty())
+        h.close()
+    } }
+}
+
+test "looking at a number does not change it" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Channel(app.CHAT))?
+        h.m.s.edit_tune(app.CHAT, { mut t => t.sound = app.Sound { bands: [dsp.Band.new(.Peak, 63.5, 3.0, 1.41)] } })
+        h.rest()
+        h.click("1")
+        for text in ["Q 1.41", "64 Hz", "+3.0 dB"] {
+            h.click(text)
+            // and away again; the band stays chosen
+            h.click("Chat")
+            let b = h.band(app.CHAT)
+            assert(b.freq == 63.5 && b.gain == 3.0 && b.q == 1.41)
+        }
+        h.click("Q 1.41")
+        h.write("0,7")
+        h.key(.Enter)
+        assert(h.band(app.CHAT).q == 0.7)
+        h.close()
+    } }
+}
+
+test "the preamp goes from minus thirty to thirty" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Channel(app.GAME))?
+        let (from, to) = (p(h.at("0").x - 38.0, h.at("0").y), p(h.at("+30").x - 38.0, h.at("+30").y))
+        h.pull(from, to)
+        let got = h.m.s.tune(app.GAME).sound.preamp
+        assert(got > 24.0)
+        // the number can be typed as well
+        let field = h.at("${signed(got, 1)} dB")
+        for (typed, want) in [("-17,5", -17.5f32), ("99", 30.0f32), ("-99", -30.0f32)] {
+            h.click_at(field)
+            h.write(typed)
+            h.key(.Enter)
+            assert(h.m.s.tune(app.GAME).sound.preamp == want)
+        }
+        // and it arrives where the sound is made
+        assert(h.m.s.strip(app.GAME).eq.preamp == -30.0)
+        h.close()
+    } }
+}
+
+priv fn saved(h: Hand, name: str) -> Option<app.Sound> {
+    for s in h.m.s.sounds { if s.name == name { return .Some(s.sound.clone()) } }
+    .None
+}
+priv fn saved_preamp(h: Hand, name: str) -> f32 { if saved(h, name) is .Some(s) { s.preamp } else { 99.0 } }
+
+test "presets are found, saved and deleted" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Channel(app.MEDIA))?
+        h.click("Bright and lean")
+        assert(h.v.sheet is .Some(.Presets(_)))
+        h.frames(3)
+        h.write("more")
+        h.click("More bass")
+        assert(h.m.s.tune(app.MEDIA).preset == .Some("More bass"))
+        assert(h.m.s.tune(app.MEDIA).sound == h.m.s.sounds[0].sound)
+        h.click("Save as a new preset")
+        h.frames(2)
+        h.write("Night")
+        h.key(.Enter)
+        assert(saved(h, "Night") is .Some(_))
+        h.key(.Escape)
+        assert(h.v.sheet is .None)
+        // a change is noticed, and can be written over the old one
+        h.m.s.edit_tune(app.MEDIA, { mut t => t.sound.preamp = 3.0 })
+        h.frames(2)
+        h.click("Night (changed)")
+        h.frames(3)
+        h.click("Save changes to “Night”")
+        assert(saved_preamp(h, "Night") == 3.0)
+        // the note slides in first
+        h.frames(20)
+        h.click("Undo")
+        assert(saved_preamp(h, "Night") != 3.0)
+        h.close()
+    } }
+}
+
+test "a device gets profiles of its own" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Devices)?
+        assert(h.v.device is .Some((out, dev)) && out && dev == "dac")
+        h.click("Studio headphones")
+        assert(h.m.s.outputs.v[0].current == 2 && h.m.s.outputs.v[0].profile().bands.is_empty())
+        // from the text of a measurement site
+        h.ui.pretend = .Some("Preamp: -6.1 dB\nFilter 1: ON PK Fc 2500 Hz Gain -4.5 dB Q 1.41\nFilter 2: ON LSC Fc 105 Hz Gain 6.0 dB Q 0.70\n")
+        h.click("Paste")
+        let one = h.m.s.outputs.v[0].profile().clone()
+        assert(one.bands.len() == 2 && one.preamp == -6.1 && one.name == "Studio headphones")
+        // its own channel sounds start as they are now
+        let game = h.m.s.tune(app.GAME)
+        let line = h.at("Own channel sounds")
+        let edge: f32 = 0.0
+        for s in h.ui.g.seen { if s.text == "Correction from a measurement" { edge = s.at.x } }
+        h.click_at(p(edge - 27.0 - 14.0 - 16.0 - 20.0, line.y))
+        assert(h.m.s.outputs.v[0].profile().tunes.v.len() == 4 && h.m.s.outputs.v[0].profile().tunes.v[app.GAME] == game)
+        h.m.s.edit_tune(app.GAME, { mut t => t.sound.preamp = 11.0 })
+        h.click("In-ears")
+        assert(h.m.s.tune(app.GAME).sound.preamp != 11.0)
+        h.click("Studio headphones")
+        assert(h.m.s.tune(app.GAME).sound.preamp == 11.0)
+        // listening somewhere else changes the profile too
+        h.click("Headphones (Wireless Headset)")
+        h.click("Listen on this")
+        assert(h.m.s.order[0] == "headset")
+        h.rest()
+        assert(h.sent({ c => c is .Settings(s) && s.order[0] == "headset" }))
+        h.close()
+    } }
+}
+
+test "programs move between channels" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Mixer)?
+        let to = h.at("Spotify")
+        let from = h.at("Space Shooter")
+        h.pull(from, p(to.x, to.y - 200.0))
+        assert(h.m.s.apps.lookup("space shooter.exe") == .Some(app.MEDIA))
+        h.click("Discord")
+        h.click("Media")
+        assert(h.m.s.apps.lookup("discord.exe") == .Some(app.MEDIA))
+        // Windows' own sounds stay
+        let system = h.at("System sounds")
+        h.pull(system, p(to.x, to.y - 200.0))
+        assert(h.m.s.apps.lookup("system sounds.exe") is .None && h.m.s.apps.len() == 2)
+        // the volume of the main output belongs to Windows
+        h.click("62%")
+        h.write("50")
+        h.key(.Enter)
+        assert(h.sent({ c => c is .Volume(v) && !v.muted && (v.level - 0.5).abs() < 0.001 }))
+        h.close()
+    } }
+}
+
+test "the first start explains itself" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.new(.Mixer, app.Settings {}, app.Status { on: false, sonar: true, ..app.demo_status() })?
+        let off = h.at("Off")
+        h.click_at(p(off.x, off.y - 40.0))
+        assert(h.v.sheet is .Some(.Start))
+        h.click("Not now")
+        assert(h.v.sheet is .None && !h.m.s.welcomed)
+        h.click("Turn on")
+        h.click("Turn on anyway")
+        assert(h.m.s.welcomed && h.m.s.power && h.sent({ c => c is .Power(on) && on }))
+        // off again without questions, once it is on
+        h.m.brain().pretend(app.demo_status(), [])
+        h.m.refresh()
+        h.frames(2)
+        let on = h.at("On")
+        h.click_at(p(on.x, on.y - 40.0))
+        assert(h.sent({ c => c is .Power(on) && !on }))
+        h.close()
+    } }
+}
+
+test "the language changes at once" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Options)?
+        h.click("Türkçe")
+        assert(h.find("Ayarlar") is .Some(_) && h.m.s.lang == .Some(app.Lang.Tr))
+        h.close()
+    } }
+}
+
+/// Drawing the same picture over and over is a waste of power.
+test "everything comes to rest" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.new(.Mixer, app.demo_settings(), app.Status { on: false, mic_open: false, ..app.demo_status() })?
+        for (word, page) in [("Game", Page.Channel(app.GAME)), ("Chat", Page.Channel(app.CHAT)), ("Mic", Page.Mic), ("Devices", Page.Devices), ("Settings", Page.Options), ("Mixer", Page.Mixer)] {
+            h.click(word)
+            assert(h.v.page == page)
+            // over everything, and out of the window
+            let all: Vec<P> = []
+            for s in h.ui.g.seen { all.push(s.at.center()) }
+            for q in all {
+                h.ui.io.mouse = q
+                h.frame()
+            }
+            for inside in [true, false] {
+                h.ui.io.inside = inside
+                h.frames(120)
+                assert(!h.ui.again)
+            }
+        }
+        h.close()
+    } }
+}
+
+test "own presets never replace built-in ones" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Mic)?
+        h.click("Radio host (changed)")
+        h.frames(3)
+        h.click("Natural")
+        h.m.s.edit_voice({ mut t => t.sound.preamp = 7.0 })
+        h.frames(2)
+        h.click("Save as a new preset")
+        h.frames(2)
+        // the key of a built-in preset, and the button instead of the enter key
+        h.write("phone")
+        h.click("Save")
+        assert(h.m.s.voice().preset == .Some("Phone"))
+        h.click("Old telephone")
+        assert(app.find_voice([], "phone") == .Some(h.m.s.voice().sound))
+        h.click("Phone")
+        assert(h.m.s.voice().sound.preamp == 7.0)
+        // saved by an earlier version
+        h.m.s.voices[0].name = "natural"
+        let file = "${win.variable("TEMP")}\\tizbas-own.json"
+        assert((try h.m.s.save(file)) is .Ok(_))
+        let back = app.Settings.load(file)
+        assert(back.voices[0].name == "Natural")
+        assert(app.find_voice(back.voices, "natural") == .Some(app.Voice {}))
+        h.close()
+    } }
+}
+
+test "searching and naming" {
+    provide { std.Unsafe } { provide { win.Win } {
+        assert(plain("Isı İĞNE") == plain("isi iğne"))
+        assert(free_name("A", ["A", "A 2"]) == "A 3")
+    } }
+}
+
+/// Nothing a user can do in any order may break the program.
+struct Dice { x: u32 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, n: u32) -> u32 {
+    d.x = d.x ^ (d.x << 13)
+    d.x = d.x ^ (d.x >> 17)
+    d.x = d.x ^ (d.x << 5)
+    d.x % n
+}
+
+const MONKEY_KEYS: [Key; 15] = [Key.Left, Key.Right, Key.Up, Key.Down, Key.Enter, Key.Space, Key.Escape, Key.Tab, Key.Delete, Key.Back, Key.Home, Key.End, Key.PageUp, Key.PageDown, Key.Tab]
+const MONKEY_TEXTS: [str; 8] = ["7", "-", ",5", "ğ", "bass", " ", "1e9", "\u{1F600}"]
+const MONKEY_CLIPS: [str; 3] = ["", "nothing", "Preamp: -400 dB\nFilter 1: ON PK Fc 1e12 Hz Gain 99 dB Q 0\nFilter 2: ON PK Fc -5 Hz Gain nan dB Q inf"]
+
+/// Things change in Windows as well.
+fn shaken(mut d: Dice) -> app.Status {
+    let s = app.demo_status()
+    s.on = d.roll(3) != 0
+    s.sonar = d.roll(4) == 0
+    s.devices.truncate(d.roll(11).to_u64())
+    if d.roll(2) == 0 {
+        s.output = if s.devices.is_empty() { .None } else { .Some(s.devices[0].id.clone()) }
+        s.input = .None
+    }
+    s.apps.truncate(d.roll(8).to_u64())
+    let what = d.roll(4)
+    if what == 2 { s.problem = .Some(.NoSink) } else if what == 3 { s.problem = .Some(.Stuck("A", "B")) }
+    s
+}
+
+/// `TIZBAS_MONKEY` makes it go on for longer than the usual number of pictures.
+fn monkey(seed: u32) needs { win.Win } fails { win.Fault } {
+    let frames = std.text.parse_u64(win.variable("TIZBAS_MONKEY")) catch { _ => 1500u64 }
+    let h = Hand.usual(.Mixer)?
+    let d = Dice { x: seed }
+    let visited = [false; 200]
+    for n in 0..frames {
+        h.ui.io.dt = [0.005f32, 0.016, 0.1][d.roll(3).to_u64()]
+        h.ui.io.shift = d.roll(8) == 0
+        h.ui.io.ctrl = d.roll(8) == 0
+        let what = d.roll(12)
+        if what <= 2 {
+            // things to click on have words on them, most of the time
+            let words = h.ui.g.seen.len()
+            h.ui.io.mouse = if words == 0 || d.roll(3) == 0 { p(d.roll(1240).to_f32(), d.roll(820).to_f32()) } else { h.ui.g.seen[d.roll(words.to_u32()).to_u64()].at.center() }
+            h.ui.io.inside = true
+        } else if what <= 4 {
+            h.press()
+            h.ui.io.double = d.roll(4) == 0
+        } else if what <= 6 { if h.ui.io.down { h.let_go() } } else if what == 7 { h.ui.io.right = true } else if what == 8 {
+            h.ui.io.wheel = d.roll(7).to_f32() - 3.0
+        } else if what == 9 { h.ui.io.keys.push(MONKEY_KEYS[d.roll(15).to_u64()]) } else if what == 10 {
+            h.ui.io.keys.push(.Letter('0' + d.roll(43).to_u8()))
+        } else { h.ui.io.typed = "${h.ui.io.typed}${MONKEY_TEXTS[d.roll(8).to_u64()]}" }
+        if d.roll(60) == 0 {
+            h.m.brain().pretend(shaken(mut d), [])
+            h.m.refresh()
+        }
+        if n % 7 == 0 { h.ui.pretend = .Some(MONKEY_CLIPS[d.roll(3).to_u64()].clone()) }
+        h.frame()
+        h.v.wish = .None
+        visited[page_number(h.v.page)] = true
+        // nothing impossible may be left in the settings
+        let sane = h.m.s.clone()
+        sane.sane()
+        assert(sane == h.m.s)
+        for i in 0..app.CHANNELS {
+            let x = h.m.s.strip(i)
+            assert(x.eq.preamp.abs() <= dsp.MAX_PREAMP && x.volume.is_finite())
+        }
+    }
+    let pages: u64 = 0
+    for v in visited { if v { pages += 1 } }
+    assert(pages >= 2)
+    h.close()
+}
+
+test "survives a monkey" { provide { std.Unsafe } { provide { win.Win } { monkey(0x9E3779B9)? } } }
+test "survives another monkey" { provide { std.Unsafe } { provide { win.Win } { monkey(0x3C6EF372)? } } }
+test "survives a third monkey" { provide { std.Unsafe } { provide { win.Win } { monkey(0xDAA66D2B)? } } }
+test "survives a fourth monkey" { provide { std.Unsafe } { provide { win.Win } { monkey(0x78DDE6E4)? } } }

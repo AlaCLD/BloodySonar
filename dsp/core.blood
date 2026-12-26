@@ -1,0 +1,251 @@
+/// Everything that touches samples. No Windows code in here, so all of it can be tested on its own.
+namespace dsp
+
+/// Most channels a stream can have (7.1).
+pub const MAX_CH: u64 = 8
+/// Most frames handled in one go. Longer device buffers are split into chunks of this size.
+pub const CHUNK: u64 = 256
+
+pub const LN_10: f32 = 2.302585092994046
+pub const SQRT_2: f32 = 1.4142135623730951
+
+/// A short piece of sound, one array per channel.
+pub struct Block {
+    pub data: [[f32; 256]; 8]
+    pub len: u64
+    pub chans: u64
+}
+
+pub fn Block.new(chans: u64) -> Block { Block { data: [[0.0; 256]; 8], len: 0, chans } }
+
+pub fn Block.clear(mut b: Block, len: u64) {
+    b.len = len
+    for c in 0..b.chans {
+        for i in 0..len { b.data[c][i] = 0.0 }
+    }
+}
+
+pub fn Block.peak(b: Block) -> f32 {
+    let p: f32 = 0.0
+    for c in 0..b.chans {
+        for i in 0..b.len { p = p.max(b.data[c][i].abs()) }
+    }
+    p
+}
+
+pub fn db_to_lin(db: f32) -> f32 { (db * 0.05 * LN_10).exp() }
+
+pub fn lin_to_db(x: f32) -> f32 { 20.0 * x.max(1e-9).log10() }
+
+/// Smoothing factor of a one-pole filter that reaches 63% of a step after `seconds`.
+pub fn one_pole(seconds: f64, rate: f64) -> f64 { 1.0 - (-1.0 / (seconds * rate).max(1e-9)).exp() }
+
+/// The highest peaks of a sound: up, a pause, and then slowly down.
+pub struct Peaks {
+    pub level: f32
+    rise: f32
+    pause: u32
+    left: u32
+    fall: f32
+}
+
+/// Peaks this close to the highest one are as high.
+const SAME: f32 = 0.98
+
+/// All times in seconds. With a `rise` of 0 it is never below the sound.
+pub fn Peaks.new(rise: f64, pause: f64, fall: f64, rate: f64) -> Peaks {
+    Peaks {
+        level: 0.0
+        rise: if rise > 0.0 { one_pole(rise, rate).to_f32() } else { 1.0 }
+        pause: (pause * rate).to_u32()
+        left: 0
+        fall: 1.0 - one_pole(fall, rate).to_f32()
+    }
+}
+
+@inline
+pub fn Peaks.push(mut p: Peaks, x: f32) -> f32 { p.follow(x, 1.0) }
+
+/// `go` from 0 to 1 slows down the way down.
+@inline
+pub fn Peaks.follow(mut p: Peaks, x: f32, go: f32) -> f32 {
+    if x >= p.level {
+        p.level += (x - p.level) * p.rise
+        p.left = p.pause
+    } else if x > p.level * SAME {
+        // the next wave of a steady tone is never exactly as high as the last one
+        p.left = p.pause
+    } else if p.left > 0 {
+        p.left -= 1
+    } else {
+        p.level *= 1.0 - (1.0 - p.fall) * go
+    }
+    p.level
+}
+
+/// Notices when a sound is dying away, such as the room behind a voice or a shot. Whatever was turned
+/// down for the sound itself has to stay down that long, or its room gets as loud as the sound was.
+pub struct Tail {
+    top: f32
+    count: u32
+    /// Peaks of the last moments in dB, one for every `TAIL_STEP` samples.
+    levels: Vec<f32>
+    at: u64
+    go: f32
+}
+
+const TAIL_STEP: u32 = 32
+/// What counts as one moment, in seconds. Covers half a wave of the deepest bass.
+pub const MOMENT: f64 = 0.026
+/// Dying away means that it was this many dB louder 0.1 s ago: a little, and for certain.
+const FALL_A: f32 = 0.5
+const FALL_B: f32 = 1.5
+
+pub fn Tail.new(rate: f64) -> Tail {
+    let steps = (0.1 * rate / 32.0).ceil().to_u64() + (MOMENT * rate / 32.0).ceil().to_u64()
+    Tail { top: 0.0, count: 0, levels: Vec.filled(steps, -120.0), at: 0, go: 1.0 }
+}
+
+/// Takes the next peak. 1 if turning up again is fine, 0 while the sound is dying away.
+@inline
+pub fn Tail.push(mut t: Tail, x: f32) -> f32 {
+    t.top = t.top.max(x)
+    t.count += 1
+    if t.count == TAIL_STEP { tail_step(mut t) }
+    t.go
+}
+
+@inline(never)
+priv fn tail_step(mut t: Tail) {
+    let n = t.levels.len()
+    t.levels[t.at] = lin_to_db(t.top.max(1e-6))
+    t.at = (t.at + 1) % n
+    t.top = 0.0
+    t.count = 0
+    // the oldest fifth is the moment 0.1 s ago, the newest one is now
+    let moment = n / 5
+    let then: f32 = -120.0
+    let now: f32 = -120.0
+    for i in 0..moment {
+        then = then.max(t.levels[(t.at + i) % n])
+        now = now.max(t.levels[(t.at + n - moment + i) % n])
+    }
+    t.go = ((FALL_B - (then - now)) / (FALL_B - FALL_A)).clamp(0.0, 1.0)
+}
+
+/// A value that glides to its target over a fixed time instead of jumping (jumps click).
+@derive(Copy)
+pub struct Ramp {
+    cur: f32
+    target: f32
+    step: f32
+    left: u32
+    len: u32
+}
+
+pub fn Ramp.new(value: f32, seconds: f32, rate: f32) -> Ramp {
+    Ramp { cur: value, target: value, step: 0.0, left: 0, len: std.num.max((seconds * rate).to_u32(), 1) }
+}
+
+pub fn Ramp.set(mut r: Ramp, target: f32) {
+    if target != r.target {
+        r.target = target
+        r.left = r.len
+        r.step = (target - r.cur) / r.len.to_f32()
+    }
+}
+
+pub fn Ramp.snap(mut r: Ramp, value: f32) {
+    r.cur = value
+    r.target = value
+    r.left = 0
+}
+
+pub fn Ramp.value(r: Ramp) -> f32 { r.cur }
+pub fn Ramp.goal(r: Ramp) -> f32 { r.target }
+pub fn Ramp.moving(r: Ramp) -> bool { r.left > 0 }
+
+@inline
+pub fn Ramp.next(mut r: Ramp) -> f32 {
+    if r.left > 0 {
+        r.left -= 1
+        r.cur = if r.left == 0 { r.target } else { r.cur + r.step }
+    }
+    r.cur
+}
+
+/// Multiplies every channel of the block by the ramp.
+pub fn Ramp.apply(mut r: Ramp, mut b: Block) {
+    if !r.moving() {
+        if r.cur != 1.0 { b.scale(r.cur) }
+        return
+    }
+    for i in 0..b.len {
+        let g = r.next()
+        for c in 0..b.chans { b.data[c][i] *= g }
+    }
+}
+
+pub fn Block.scale(mut b: Block, g: f32) {
+    for c in 0..b.chans {
+        for i in 0..b.len { b.data[c][i] *= g }
+    }
+}
+
+/// A gain that moves evenly in dB, faster down than up, so that large steps are never too loud.
+pub struct Glide {
+    db: f32
+    gain: f32
+    /// Milliseconds per sample.
+    ms: f32
+}
+
+pub fn Glide.new(db: f32, rate: f32) -> Glide { Glide { db, gain: db_to_lin(db), ms: 1000.0 / rate } }
+
+/// Goes on towards `to` and multiplies the block by the gain on the way.
+pub fn Glide.apply(mut g: Glide, mut b: Block, to: f32) {
+    if g.db == to {
+        if g.gain != 1.0 { b.scale(g.gain) }
+        return
+    }
+    let ms = b.len.to_f32() * g.ms
+    g.db += (to - g.db).clamp(-8.0 * ms, 1.2 * ms)
+    let from = g.gain
+    let gain = db_to_lin(g.db)
+    let step = (gain - from) / b.len.to_f32()
+    for c in 0..b.chans {
+        for i in 0..b.len { b.data[c][i] *= from + step * (i + 1).to_f32() }
+    }
+    g.gain = gain
+}
+
+/// Sum of the products of `n` values, eight at a time.
+@inline
+pub fn dot(a: [f32], at: u64, b: [f32], bt: u64, n: u64) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, at + i), std.simd.f32x8.load_slice(b, bt + i), acc)
+        i += 8
+    }
+    let s = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        s += a[at + i] * b[bt + i]
+        i += 1
+    }
+    s
+}
+
+/// Random numbers from -1 to 1, the same ones every time.
+@derive(Copy)
+pub struct Rng { s: u32 }
+
+pub fn Rng.new(seed: u32) -> Rng { Rng { s: seed } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> f32 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 17
+    r.s ^= r.s << 5
+    r.s.to_f32() / 4294967295.0 * 2.0 - 1.0
+}

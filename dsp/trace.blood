@@ -1,0 +1,166 @@
+/// Finds a sound inside another one, to tell whether a program can be heard on the device it plays into.
+namespace dsp
+
+/// How much sound is compared, seconds.
+const LONGEST: f64 = 0.3
+const SHORTEST: f64 = 0.025
+/// A program that is listened to by itself arrives 30 to 50 ms later than what is picked up on its device,
+/// depending on how the two happened to start. This is how much later or earlier it may be.
+const TRACE_LATER: f64 = 0.070
+const TRACE_EARLIER: f64 = 0.010
+/// Nothing has come in for this long: the device has nothing to play.
+const STILL: u64 = 45000000
+
+@derive(Copy, std.Eq, Show)
+pub enum Finding {
+    /// It isn't in there at all.
+    Missing
+    /// It is, with this volume, if nothing gets in the way of measuring that.
+    There(Option<f32>)
+}
+
+priv fn nanos(s: f64) -> u64 { (s * 1e9).to_u64() }
+
+/// Whether `sound` arrives in `mix`, where it should have the volume `expected`. None as long as that can't
+/// be told, because there is too little of it, or too much of everything else.
+pub fn arrives(sound: Ring, mix: Ring, expected: f32, now: u64) -> Option<Finding> {
+    let rate = sound.rate()
+    if mix.rate() != rate || !sound.sounds(now) { return .None }
+    let (s_end, s_time) = sound.stamp()
+    let (m_end, m_time) = mix.stamp()
+    // only times both sides know about, and not too close to where the mix has stopped or started
+    let still = less(now, m_time) > STILL
+    let from = if still { m_time } else { mix.whole_since() } + nanos(TRACE_LATER)
+    let to = if still { less(s_time, nanos(0.012)) } else { less(std.num.min(s_time, m_time), nanos(TRACE_EARLIER)) }
+    from = std.num.max(from, sound.whole_since())
+    let seconds = (less(to, from).to_f64() * 1e-9).min(LONGEST)
+    if seconds < SHORTEST { return .None }
+    let n = (seconds * rate).to_u64()
+    let s = zeros(n)
+    sound.mono(s_end.to_i64() - frames_in(s_time, to, rate) - n.to_i64(), mut s)
+    let m = zeros(n + ((TRACE_LATER + TRACE_EARLIER) * rate).to_u64())
+    if !still {
+        let end = m_end.to_i64() - frames_in(m_time, to, rate)
+        mix.mono(end - n.to_i64() - (TRACE_LATER * rate).to_i64(), mut m)
+    }
+    find(s, m, rate, expected)
+}
+
+/// How many frames lie between two times.
+priv fn frames_in(late: u64, early: u64, rate: f64) -> i64 { ((late - early).to_f64() * 1e-9 * rate).round().to_i64() }
+
+/// Only every `k`th sample, after smoothing.
+priv fn thin(x: [f32], k: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len() / k)
+    for i in 0..x.len() / k {
+        let sum: f32 = 0.0
+        for j in 0..k { sum += x[i * k + j] }
+        out.push(sum / k.to_f32())
+    }
+    out
+}
+
+priv fn mean_power(x: [f32]) -> f32 { dot(x, 0, x, 0, x.len()) / std.num.max(x.len(), 1).to_f32() }
+
+/// How well `s` matches `m` at every place it fits.
+priv fn at_all_shifts(s: [f32], m: [f32], energy: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(m.len() - s.len() + 1)
+    for i in 0..=m.len() - s.len() { out.push(dot(s, 0, m, i, s.len()) / energy) }
+    out
+}
+
+/// The same for two pieces of sound. The mix is longer by as much as the sound may be shifted in there.
+pub fn find(sound: [f32], mix: [f32], rate: f64, expected: f32) -> Option<Finding> {
+    // looking twelve times in a millisecond is enough to find it
+    let k = std.num.max((rate / 12000.0).round().to_u64(), 1)
+    let s = thin(sound, k)
+    let m = thin(mix, k)
+    if s.len() < 200 || m.len() < s.len() || mean_power(s) < 1e-13 { return .None }
+    // next to nothing is playing there
+    if mean_power(m) < 1e-4 * expected * expected * mean_power(s) { return .Some(.Missing) }
+    // Where the mix is loud, chance is, too. So look most closely at the pitches it leaves free.
+    let flat = Whitener.new(m)
+    s = flat.apply(s)
+    let energy = dot(s, 0, s, 0, s.len())
+    let rough = at_all_shifts(s, flat.apply(m), energy)
+    let near: u64 = 0
+    for i in 0..rough.len() {
+        if rough[i] > rough[near] { near = i }
+    }
+    near *= k
+    // the exact shift lies somewhere between the steps
+    let shift: u64 = 0
+    let part: f32 = -1e30
+    let rest: f32 = 0.0
+    for i in less(near, k)..=std.num.min(near + k, mix.len() - sound.len()) {
+        let m = flat.apply(thin(mix[i..i + sound.len()], k))
+        let p = dot(s, 0, m, 0, s.len()) / energy
+        if p >= part {
+            shift = i
+            part = p
+            rest = dot(m, 0, m, 0, m.len()) / energy
+        }
+    }
+    // hardly anything else is in there, or nothing at all
+    if part > 0.0 && part * part > 0.7 * rest { return .Some(.There(if part * part > 0.97 * rest { .Some(part) } else { .None })) }
+    // too short to be sure with something else playing
+    if sound.len() < (rate * 0.08).to_u64() { return .None }
+    // How well do other shifts match, apart from what the sound has in common with itself there? That much is
+    // chance.
+    let found = at_all_shifts(s, flat.apply(thin(mix[shift % k..], k)), energy)
+    let left: f32 = 0.0
+    for i in 0..found.len() {
+        let at = shift / k
+        let d = if i > at { i - at } else { at - i }
+        let own = dot(s, d, s, 0, s.len() - d) / energy * s.len().to_f32() / (s.len() - d).to_f32()
+        let x = found[i] - part * own
+        left += x * x
+    }
+    let chance = (left / found.len().to_f32()).sqrt()
+    if part > 7.0 * chance && part > 0.5 * expected { return .Some(.There(.None)) }
+    // it would have stood out clearly
+    if part + 4.0 * chance < 0.5 * expected { .Some(.Missing) } else { .None }
+}
+
+/// A filter that makes all pitches of a sound about equally loud, up to a few kHz.
+priv struct Whitener { a: [f32; 17] }
+
+const GUESSES: u64 = 14
+
+/// Learns to predict the sound from the moments before; what can't be predicted is what's left.
+priv fn Whitener.new(x: [f32]) -> Whitener {
+    let r: [f64; 15] = [0.0; 15]
+    for lag in 0..=GUESSES { r[lag] = dot(x, lag, x, 0, x.len() - lag).to_f64() * (if lag == 0 { 1.0003 } else { 1.0 }) }
+    let a: [f64; 15] = [0.0; 15]
+    let left = r[0].max(1e-30)
+    a[0] = 1.0
+    for i in 1..=GUESSES {
+        let k: f64 = 0.0
+        for j in 0..i { k -= a[j] * r[i - j] }
+        k /= left
+        let old = a
+        for j in 1..=i { a[j] = old[j] + k * old[i - j] }
+        left *= 1.0 - k * k
+    }
+    // The highest pitches would not survive being half a step off. Turned around, because it is laid over the
+    // sound from its oldest sample on.
+    let w = Whitener { a: [0.0; 17] }
+    for n in 0..GUESSES + 3 {
+        let i = GUESSES + 2 - n
+        let v = if i <= GUESSES { 0.25 * a[i] } else { 0.0 }
+        if i >= 1 && i - 1 <= GUESSES { v += 0.5 * a[i - 1] }
+        if i >= 2 { v += 0.25 * a[i - 2] }
+        w.a[n] = v.to_f32()
+    }
+    w
+}
+
+priv fn Whitener.apply(w: Whitener, x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..less(x.len(), GUESSES + 2) {
+        let sum: f32 = 0.0
+        for j in 0..GUESSES + 3 { sum += x[i + j] * w.a[j] }
+        out.push(sum)
+    }
+    out
+}

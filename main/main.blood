@@ -1,0 +1,142 @@
+/// Tizbas: equalizer, mixer and microphone for everything Windows plays.
+///
+/// Without arguments the window opens. `--tray` starts with only the icon in the notification area.
+/// `--guard <process>` and `--recover` are for the helpers described in `app/rescue.blood`,
+/// `--devices add` and `--devices remove` for the one described in `audio/own.blood`. `--quiet` is for
+/// checks: everything works as usual, but nobody gets to see the window.
+namespace tizbas
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let first = if args.is_empty() { "" } else { args[0].clone() }
+        let second = if args.len() < 2 { "" } else { args[1].clone() }
+        win.write_down_crashes()
+        if first == "--devices" {
+            let code = audio.work_on_own(second)
+            win.no_crash()
+            win.Win.exit(code)
+        } else if first == "--guard" || first == "--recover" {
+            if first == "--guard" { app.wait_for((std.text.parse_u64(second) catch { _ => 0u64 }).to_u32()) }
+            // another one may have been started already, and then it is up to that one
+            let only = app.Only.take(2000)
+            if only is .Some(o) {
+                let m = app.Memory.load()
+                let com = win.com_begin()
+                for _ in 0u64..60 {
+                    if !m.on { break }
+                    let brain = app.Brain.new() catch { _ => break }
+                    let done = false
+                    match try app.Real.new(brain.hub, brain.bell()) {
+                        .Ok(x) => {
+                            let real = std.sync.Mutex.new(move x)
+                            provide { app.World.Live(real, brain.hub) } { done = app.clean_up(mut m) }
+                            std.sync.Mutex.into_inner(move real).close(brain.hub)
+                        }
+                        .Err(_) => {}
+                    }
+                    brain.close()
+                    if done { break }
+                    win.Win.sleep(500)
+                }
+                let _ = app.clean_up_at_sign_in(false)
+                if com { win.Win.com_end() }
+                o.close()
+            }
+        } else {
+            let tray = args.contains("--tray")
+            let quiet = args.contains("--quiet")
+            if wait_for_turn(tray) is .Some(only) {
+                win.note("Tizbas ${app.VERSION} starts, $args")
+                stay_awake()
+                let com = win.com_begin()
+                let trouble = ""
+                match try app.Brain.new() {
+                    .Ok(brain) => match try app.Real.new(brain.hub, brain.bell()) {
+                        .Ok(x) => {
+                            let start = ui.Start { tray, quiet, settings: first_settings(quiet), file: "${win.folder()}\\settings.json" }
+                            let settings = start.settings.clone()
+                            let real = std.sync.Mutex.new(move x)
+                            // the window gets a thread, and what makes the sound stays on this one
+                            let front = Front { brain: brain.share(), start: move start }
+                            match std.sys.Thread.spawn(move front, std.sys.Thread.Options {}, { move f => show_front(move f) }) {
+                                .Ok(t) => {
+                                    provide { app.World.Live(real, brain.hub) } { brain.think(settings, !quiet) }
+                                    trouble = t.join()
+                                }
+                                .Err(e) => {
+                                    e.arg.brain.close()
+                                    trouble = "no more threads"
+                                }
+                            }
+                            std.sync.Mutex.into_inner(move real).close(brain.hub)
+                            brain.close()
+                        }
+                        .Err(e) => {
+                            trouble = e.message()
+                            brain.close()
+                        }
+                    }
+                    .Err(e) => { trouble = e.message() }
+                }
+                if trouble != "" {
+                    win.note(trouble)
+                    if !quiet { let _ = win.Win.message_box(0, win.wide("Tizbas\n\n$trouble"), 0, 0x10) }
+                }
+                if com { win.Win.com_end() }
+                win.note("ends")
+                only.close()
+            }
+        }
+        win.no_crash()
+    } }
+    0
+}
+
+struct Front { brain: app.Brain, start: ui.Start }
+
+/// The thread of the window. Says what went wrong, if anything did.
+priv fn show_front(move f: Front) -> str needs { win.Win, std.sys.Threads } {
+    let Front { brain, start } = f
+    match try ui.run_window(start, move brain) {
+        .Ok(_) => ""
+        .Err(e) => e.message()
+    }
+}
+
+/// The first start goes on with the headphones and the microphone that were used in Sonar.
+priv fn first_settings(quiet: bool) -> app.Settings needs { win.Win } {
+    let s = app.Settings.load("${win.folder()}\\settings.json")
+    if !quiet && s == (app.Settings {}) {
+        let (output, input) = app.sonar_devices(app.SONAR_DATABASE)
+        if output is .Some(id) { s.order.push(id.clone()) }
+        s.mic.input = input
+    }
+    s
+}
+
+/// Only one Tizbas runs at a time. A second start brings the first one to the front.
+priv fn wait_for_turn(tray: bool) -> Option<app.Only> needs { win.Win } {
+    // it may also be a helper that is cleaning up, and that takes only a moment
+    for _ in 0u64..80 {
+        let only = app.Only.take(250)
+        if only is .Some(_) { return only }
+        let h = win.Win.window_find(win.wide(ui.class_name()), 0)
+        if h != 0 {
+            if !tray {
+                let pid: u32 = 0
+                let _ = win.Win.window_pid(h, mut pid)
+                let _ = win.Win.window_let_front(pid)
+                let _ = win.Win.message_post(h, win.SHOW, 0, 0)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Windows slows down programs without a visible window. The sound must not suffer from that.
+priv fn stay_awake() needs { win.Win } {
+    // version 1, in charge of speed and timers, and both without limits
+    let _ = win.Win.process_info(win.Win.own_process(), 4, [1, 5, 0], 12)
+}

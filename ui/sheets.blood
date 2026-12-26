@@ -1,0 +1,432 @@
+/// Things that open above the page: the list of presets, the word before the first start, licences.
+namespace ui
+
+pub enum Sheet {
+    Presets(PresetList)
+    Start
+    Licences
+}
+
+pub struct PresetList {
+    spot: app.Spot
+    anchor: R
+    search: str = ""
+    /// The name of a new preset, while it is being typed.
+    new: Option<str> = .None
+    rename: Option<(str, str)> = .None
+    /// Opened by a click that is still going on.
+    fresh: bool = true
+}
+
+pub fn preset_sheet(spot: app.Spot, anchor: R) -> Sheet { .Presets(PresetList { spot: spot.clone(), anchor }) }
+
+fn draw_sheet(mut ui: Ui, mut m: app.Model, mut v: View) needs { win.Win } {
+    let .Some(sheet) = std.mem.replace(mut v.sheet, .None) else { return }
+    ui.sheet_begin()
+    let keep: Option<Sheet> = match move sheet {
+        .Presets(x) => {
+            let list = x
+            if presets_open(mut ui, mut m, mut list) { .Some(.Presets(list)) } else { .None }
+        }
+        .Start => if start_open(mut ui, mut m, v.can_add, mut v.wish) { .Some(.Start) } else { .None }
+        .Licences => if licences_open(mut ui) { .Some(.Licences) } else { .None }
+    }
+    if keep is .Some(_) && ui.io.hit(.Escape) { keep = .None }
+    ui.sheet_end()
+    // a click on the page may have opened another one meanwhile
+    if v.sheet is .None { v.sheet = keep }
+    ui.again = true
+}
+
+priv struct Row { key: str, name: str, own: bool, low: str }
+
+priv fn rows(m: app.Model, spot: app.Spot) -> Vec<Row> needs { win.Win } {
+    let l = m.lang
+    let mic = spot is .Mic
+    let names: Vec<str> = []
+    if mic { for s in m.s.voices { names.push(s.name.clone()) } } else { for s in m.s.sounds { names.push(s.name.clone()) } }
+    let out: Vec<Row> = []
+    for n in names { out.push(Row { key: n.clone(), name: n.clone(), own: true, low: plain(n) }) }
+    out.sort_by({ a, b => std.text.cmp(a.low, b.low) })
+    let built: Vec<(str, str)> = []
+    if mic { for x in app.voices() { built.push((x.key.clone(), x.name(l))) } } else { for x in app.sounds() { built.push((x.key.clone(), x.name(l))) } }
+    for (key, name) in built { out.push(Row { key: key.clone(), name: name.clone(), own: false, low: plain(name) }) }
+    out
+}
+
+priv fn current_preset(m: app.Model, spot: app.Spot) -> Option<str> {
+    match spot {
+        .Channel(i) => m.s.tune(i).preset.clone()
+        .Mic => m.s.voice().preset.clone()
+        .Output(_) => .None
+    }
+}
+
+/// Lower case for searching, without tripping over the Turkish I.
+pub fn plain(s: str) -> str needs { win.Win } { win.lower(s.replace("İ", "i")).replace("\u{307}", "").replace("ı", "i") }
+
+priv fn save_as(mut m: app.Model, spot: app.Spot, typed: str) {
+    let short = first_chars(typed.trim(), 60)
+    if short == "" { return }
+    let name = app.own_name(short)
+    let shelf = m.own_presets()
+    let replaced = false
+    match spot {
+        .Channel(i) => {
+            let sound = m.s.tune(i).sound.clone()
+            for k in 0..m.s.sounds.len() {
+                if m.s.sounds[k].name == name {
+                    m.s.sounds[k].sound = sound.clone()
+                    replaced = true
+                }
+            }
+            if !replaced { m.s.sounds.push(app.SavedSound { name: name.clone(), sound }) }
+            m.s.edit_tune(i, { mut t => t.preset = .Some(name.clone()) })
+        }
+        .Mic => {
+            let sound = m.s.voice().sound.clone()
+            for k in 0..m.s.voices.len() {
+                if m.s.voices[k].name == name {
+                    m.s.voices[k].sound = sound.clone()
+                    replaced = true
+                }
+            }
+            if !replaced { m.s.voices.push(app.SavedVoice { name: name.clone(), sound }) }
+            m.s.edit_voice({ mut t => t.preset = .Some(name.clone()) })
+        }
+        .Output(_) => return
+    }
+    if replaced { m.say_undo(m.lang.tf("“{}” replaced", [name]), shelf) } else { m.say(m.lang.tf("Saved as “{}”", [name])) }
+}
+
+/// At most so many characters of a text.
+priv fn first_chars(s: str, most: u64) -> str {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        // every byte but the following ones of a longer character
+        if s.byte(i) & 0xC0 != 0x80 {
+            if n == most { return s[0..i].clone() }
+            n += 1
+        }
+    }
+    s.clone()
+}
+
+priv fn delete_preset(mut m: app.Model, spot: app.Spot, name: str) {
+    let shelf = m.own_presets()
+    if spot is .Mic { m.s.voices.retain({ s => s.name != name }) } else { m.s.sounds.retain({ s => s.name != name }) }
+    m.s.favourites.retain({ f => f != name })
+    m.say_undo(m.lang.tf("“{}” deleted", [name.clone()]), shelf)
+}
+
+priv fn renamed(x: Option<str>, old: str, new: str) -> Option<str> { if x is .Some(n) && n == old { .Some(new.clone()) } else { x.clone() } }
+
+/// Every place that refers to a preset by name.
+priv fn rename_preset(mut m: app.Model, spot: app.Spot, old: str, typed: str) needs { win.Win } {
+    let new = app.own_name(typed.trim())
+    if new == "" || new == old || rows(m, spot).view_of().any({ x => x.key == new }) { return }
+    if spot is .Mic {
+        for i in 0..m.s.voices.len() { if m.s.voices[i].name == old { m.s.voices[i].name = new.clone() } }
+        for i in 0..m.s.inputs.v.len() { m.s.inputs.v[i].tune.preset = renamed(m.s.inputs.v[i].tune.preset, old, new) }
+    } else {
+        for i in 0..m.s.sounds.len() { if m.s.sounds[i].name == old { m.s.sounds[i].name = new.clone() } }
+        for i in 0..m.s.channels.len() { m.s.channels[i].tune.preset = renamed(m.s.channels[i].tune.preset, old, new) }
+        for i in 0..m.s.outputs.v.len() {
+            for k in 0..m.s.outputs.v[i].profiles.len() {
+                for c in 0..m.s.outputs.v[i].profiles[k].tunes.v.len() {
+                    m.s.outputs.v[i].profiles[k].tunes.v[c].preset = renamed(m.s.outputs.v[i].profiles[k].tunes.v[c].preset, old, new)
+                }
+            }
+        }
+    }
+    for i in 0..m.s.favourites.len() { if m.s.favourites[i] == old { m.s.favourites[i] = new.clone() } }
+}
+
+/// What a click in the list asks for.
+priv enum Wanted { Load(str), Delete(str), Star(str) }
+
+/// The rows that fit the search, with their section: favourites, own ones, the ones that come with the program.
+priv fn in_order(list: [Row], favourites: [str], search: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for part in 0u64..3 {
+        for i in 0..list.len() {
+            let x = list[i]
+            let of: u64 = if favourites.any({ f => f == x.key }) { 0 } else if x.own { 1 } else { 2 }
+            if of == part && (search == "" || x.low.contains(search)) { out.push((part, i)) }
+        }
+    }
+    out
+}
+
+/// The list of presets. False when it is to be closed.
+priv fn presets_open(mut ui: Ui, mut m: app.Model, mut s: PresetList) -> bool needs { win.Win } {
+    let l = m.lang
+    let list = rows(m, s.spot)
+    let now = current_preset(m, s.spot)
+    let (_, changed) = preset_of(m, s.spot)
+    let own_changed: Option<str> = if changed && now is .Some(n) && list.view_of().any({ x => x.own && x.key == n }) { .Some(n.clone()) } else { .None }
+
+    let foot_h: f32 = if own_changed is .Some(_) && s.new is .None { 92.0 } else { 54.0 }
+    let w: f32 = 330.0
+    let x = (s.anchor.center().x - w * 0.5).clamp(8.0, ui.size.x - w - 8.0)
+    let y = s.anchor.bottom() + 6.0
+    let h = (58.0 + foot_h + 34.0 * list.len().to_f32() + 90.0).min(ui.size.y - y - 14.0).min(600.0)
+    let a = r(x, y, w, h)
+    ui.g.shadow(a, 12.0)
+    ui.g.round(a, 12.0, theme.CARD.mix(theme.RAISED, 0.35))
+    ui.g.frame(a, 12.0, 1.0, theme.LINE)
+    let b = a.pad(10.0, 10.0)
+
+    // stepping through the list by keyboard, to hear one after the other
+    let order = in_order(list, m.s.favourites, plain(s.search))
+    let (down, up) = (ui.io.hit(.Down), ui.io.hit(.Up))
+    if down != up && !order.is_empty() {
+        let n = order.len()
+        let at: Option<u64> = .None
+        for i in 0..n { if now == .Some(list[order[i].1].key.clone()) { at = .Some(i) } }
+        let to = if at is .Some(i) { if down { (i + 1) % n } else { (i + n - 1) % n } } else if down { 0 } else { n - 1 }
+        load_preset(mut m, s.spot, list[order[to].1].key)
+    }
+
+    let field = b.top(34.0)
+    let _ = b.top(8.0)
+    let me = id("preset search")
+    if s.fresh && !ui.io.down {
+        s.fresh = false
+        ui.focus = .Some(me)
+        ui.edit = .None
+    }
+    let _ = ui.text_field(me, r(field.x + 28.0, field.y, field.w - 28.0, field.h), mut s.search, l.t("Search"), .Left)
+    ui.g.icon(r(field.x + 2.0, field.y, 18.0, field.h), icons.SEARCH, theme.FAINT)
+
+    let foot = b.take_bottom(foot_h - 10.0)
+    let scroll = id("preset list")
+    let y = b.y + ui.scroll_begin(scroll, b)
+    let start = y
+    let section: u64 = 9
+    let wanted: Option<Wanted> = .None
+    if order.is_empty() {
+        let _ = ui.g.text(r(b.x, y, b.w, 40.0), l.t("Nothing found"), SMALL, theme.FAINT, .Center)
+        y += 40.0
+    }
+    for (part, i) in order {
+        if part != section {
+            section = part
+            let name = if part == 0 { l.t("Favourites") } else if part == 1 { l.t("My presets") } else { l.t("Built in") }
+            let _ = ui.g.text(r(b.x + 10.0, y, b.w - 20.0, 26.0), name, style(11.5, 600), theme.FAINT, .Left)
+            y += 26.0
+        }
+        let row = list[i]
+        let line = r(b.x, y, b.w - 8.0, 34.0)
+        y += 34.0
+        if s.rename is .Some((key, so_far)) && key == row.key {
+            let text = so_far.clone()
+            let f = sub(12, row.key, 0)
+            if ui.focus != .Some(f) && !(ui.edit is .Some(e) && e.id == f) { ui.focus = .Some(f) }
+            let done = ui.text_field(f, line.pad(4.0, 2.0), mut text, l.t("Name"), .Left)
+            if done.enter || done.left {
+                s.rename = .None
+                rename_preset(mut m, s.spot, row.key, text)
+            } else { s.rename = if done.escape { .None } else { .Some((row.key.clone(), text)) } }
+            continue
+        }
+        let star = r(line.right() - 32.0, line.y + 2.0, 30.0, 30.0)
+        let fav = part == 0
+        let over = ui.over(line)
+        let tools = over && row.own
+        let (bin, pen, fan) = (sub(13, row.key, 1), sub(13, row.key, 2), sub(13, row.key, 3))
+        // the small buttons lie on top of the line, so they go first
+        if tools {
+            if ui.icon_button(bin, star.moved(-32.0, 0.0), icons.TRASH, false, l.t("Delete")) { wanted = .Some(.Delete(row.key.clone())) }
+            if ui.icon_button(pen, star.moved(-64.0, 0.0), icons.PEN, false, l.t("Rename")) { s.rename = .Some((row.key.clone(), row.name.clone())) }
+        }
+        if over || fav {
+            let keep = ui.accent
+            ui.accent = theme.CHANNEL[app.AUX]
+            if ui.icon_button(fan, star, icons.STAR, fav, if fav { l.t("No longer a favourite") } else { l.t("Favourite") }) { wanted = .Some(.Star(row.key.clone())) }
+            if fav { ui.g.icon_filled(star.mid(19.0, 19.0), icons.STAR, theme.CHANNEL[app.AUX]) }
+            ui.accent = keep
+        }
+        let taken = ui.active == .Some(bin) || ui.active == .Some(pen) || ui.active == .Some(fan)
+        let here = now == .Some(row.key.clone())
+        if !taken && ui.act(sub(13, row.key, 0), line).clicked { wanted = .Some(.Load(row.key.clone())) }
+        // only as wide as the name needs
+        let free = r(line.x, line.y + 1.0, line.w - if tools { 98.0 } else { 34.0 }, line.h - 2.0)
+        if here || over { ui.g.round(free, 8.0, if here { ui.accent.a(0.15) } else { theme.HOVER.a(0.8) }) }
+        let _ = ui.g.text(free.pad(10.0, 0.0), row.name, if here { STRONG } else { BODY }, if here { ui.accent } else { theme.INK }, .Left)
+    }
+    ui.scroll_end(scroll, b, y - start)
+    match wanted {
+        .Some(.Load(key)) => load_preset(mut m, s.spot, key)
+        .Some(.Delete(key)) => delete_preset(mut m, s.spot, key)
+        .Some(.Star(key)) => if m.s.favourites.contains(key) { m.s.favourites.retain({ f => f != key }) } else { m.s.favourites.push(key.clone()) }
+        .None => {}
+    }
+
+    // --- saving ---
+    let _ = foot.top(8.0)
+    if s.new is .Some(so_far) {
+        let name = so_far.clone()
+        let line = foot.top(34.0)
+        let bw = ui.button_width(l.t("Save"), false)
+        let go = ui.button(id("save new"), line.take_right(bw), l.t("Save"), "", .Main)
+        line.w -= 8.0
+        let f = id("new preset")
+        if ui.focus != .Some(f) && !(ui.edit is .Some(e) && e.id == f) && !go && !ui.io.down { ui.focus = .Some(f) }
+        let done = ui.text_field(f, line, mut name, l.t("Name"), .Left)
+        if (go || done.enter) && name.trim() != "" {
+            save_as(mut m, s.spot, name)
+            s.new = .None
+        } else { s.new = if done.escape { .None } else { .Some(name) } }
+    } else {
+        if own_changed is .Some(name) {
+            if ui.button(id("save over"), foot.top(34.0), l.tf("Save changes to “{}”", [name.clone()]), "", .Main) { save_as(mut m, s.spot, name) }
+            let _ = foot.top(4.0)
+        }
+        if ui.button(id("save as"), foot.top(34.0), l.t("Save as a new preset"), icons.PLUS, .Ghost) {
+            s.new = .Some("")
+            ui.edit = .None
+        }
+    }
+
+    // a click next to it closes it
+    !(ui.io.pressed && !a.has(ui.io.mouse) && !s.fresh && ui.active is .None)
+}
+
+/// Copies the user's presets from Sonar's own file.
+fn bring_from_sonar(mut m: app.Model) needs { win.Win } {
+    let l = m.lang
+    let .Some(found) = app.read_sonar(app.SONAR_DATABASE) else {
+        m.warn(l.t("Sonar's presets could not be read."))
+        return
+    }
+    let shelf = m.own_presets()
+    let n: u64 = 0
+    for f in found {
+        match f {
+            .Sound(s, channel) => {
+                if s.sound == (app.Sound {}) || m.s.sounds.view_of().any({ x => x.sound == s.sound }) { continue }
+                // Sonar calls the first one of every channel the same
+                let name = if s.name == "Custom" || m.s.sounds.view_of().any({ x => x.name == s.name }) { "${channel_name(l, channel)} (Sonar)" } else { s.name.clone() }
+                let taken: Vec<str> = []
+                for x in m.s.sounds { taken.push(x.name.clone()) }
+                m.s.sounds.push(app.SavedSound { name: free_name(name, taken), sound: s.sound.clone() })
+            }
+            .Voice(s) => {
+                if m.s.voices.view_of().any({ x => x.sound == s.sound }) { continue }
+                let name = if s.name == "Custom" { "${l.t("Microphone")} (Sonar)" } else { s.name.clone() }
+                let taken: Vec<str> = []
+                for x in m.s.voices { taken.push(x.name.clone()) }
+                m.s.voices.push(app.SavedVoice { name: free_name(name, taken), sound: s.sound.clone() })
+            }
+        }
+        n += 1
+    }
+    if n == 0 { m.say(l.t("Nothing new in Sonar. All of its presets are here already.")) } else { m.say_undo(l.tf("{} presets brought over. You find them in the preset lists.", ["$n"]), shelf) }
+}
+
+fn free_name(name: str, taken: [str]) -> str {
+    let (out, n) = (name.clone(), 2u64)
+    while taken.any({ t => t == out }) {
+        out = "$name $n"
+        n += 1
+    }
+    out
+}
+
+/// A panel in the middle, with everything behind it dimmed. Returns its inside.
+priv fn panel(mut ui: Ui, w: f32, h: f32) -> R needs { win.Win } {
+    let all = r(0.0, 0.0, ui.size.x, ui.size.y)
+    ui.g.rect(all, theme.RAIL.a(0.7))
+    let a = all.mid(w.min(all.w - 40.0), h.min(all.h - 40.0))
+    ui.g.shadow(a, 16.0)
+    ui.g.round(a, 16.0, theme.CARD)
+    ui.g.frame(a, 16.0, 1.0, theme.LINE)
+    a.pad(28.0, 24.0)
+}
+
+/// What a channel plays into, in words.
+priv fn sink_words(m: app.Model, i: u64) -> str {
+    let l = m.lang
+    if m.status.sinks[i] is .Some(dev) && find_device(m, dev) is .Some(n) {
+        let d = m.status.devices[n]
+        return if !d.active && m.status.fit(d) >= 2 { l.tf("{} · gets switched on", [device_title(m, d)]) } else { device_title(m, d) }
+    }
+    if i == app.GAME { l.t("no silent device found") } else { l.t("plays through Game for now") }
+}
+
+/// What is about to happen, before it happens for the first time. False when it is done.
+priv fn start_open(mut ui: Ui, mut m: app.Model, can_add: bool, mut wish: Option<Wish>) -> bool needs { win.Win } {
+    let l = m.lang
+    ui.accent = theme.GOOD
+    let sonar = m.status.sonar
+    let shown = shown_channels(m)
+    let words = l.t("Programs will play into silent devices. Tizbas picks the sound up there, shapes it, and plays it on your headphones or speakers. For that it switches Windows' default devices. Turning it off puts everything back, and so does the next start after a crash.")
+    let warning = l.t("SteelSeries Sonar is running. Turn Sonar off in SteelSeries GG first: two mixers would fight over the default device, and the sound would go through both. Once it is off, Tizbas uses its devices as the silent ones.")
+    // the friendlier way: names of our own in every program
+    let (channels, _) = audio.own_there(m.status.devices)
+    let offer = can_add && !channels
+    let offer_text = job_text(m) ?? l.t("Tizbas can add devices of its own, so that you can pick a channel right in Discord or a game.")
+    let words_h = ui.g.para_height(words, BODY, 504.0)
+    let warning_h = if sonar { ui.g.para_height(warning, BODY, 446.0) + 24.0 } else { 0.0 }
+    let b = panel(mut ui, 560.0, 48.0 + 52.0 + words_h + 16.0 + 30.0 * (shown.len() + 1).to_f32() + if sonar { warning_h + 12.0 } else { 0.0 } + if offer { 12.0 + 62.0 } else { 0.0 } + 26.0 + 38.0)
+    let head = b.top(40.0)
+    logo(mut ui, r(head.x, head.y + 6.0, 44.0, 24.0), 2.8)
+    let _ = ui.g.text(r(head.x + 60.0, head.y, head.w - 60.0, head.h), l.t("Before Tizbas takes over"), TITLE, theme.INK, .Left)
+    let _ = b.top(12.0)
+    let foot = b.take_bottom(38.0)
+    let _ = ui.g.para(b.top(words_h), words, BODY, theme.SOFT)
+    let _ = b.top(16.0)
+
+    let lines: Vec<(str, theme.Color, str, str)> = [(icons.HEADPHONES, theme.DEVICE, l.t("You listen on"), title_or(m, m.status.output, l.t("Nothing plugged in")))]
+    for i in shown { lines.push((CHANNEL_ICONS[i].clone(), theme.CHANNEL[i], channel_name(l, i), sink_words(m, i))) }
+    for (icon, c, name, what) in lines {
+        let line = b.top(30.0)
+        let k = line.left(150.0)
+        ui.g.icon(r(k.x, k.y, 19.0, k.h), icon, c)
+        let _ = ui.g.text(r(k.x + 30.0, k.y, k.w - 34.0, k.h), name, BODY, theme.INK, .Left)
+        let _ = ui.g.text(line, what, BODY, theme.SOFT, .Left)
+    }
+    if sonar {
+        let _ = b.top(12.0)
+        let w = b.top(warning_h)
+        ui.g.round(w, 10.0, theme.WARN.a(0.13))
+        ui.g.icon(r(w.x + 14.0, w.y, 20.0, w.h), icons.WARNING, theme.WARN)
+        let _ = ui.g.para(r(w.x + 46.0, w.y + 12.0, w.w - 58.0, w.h - 24.0), warning, BODY, theme.INK)
+    }
+    if offer {
+        let _ = b.top(12.0)
+        let w = b.top(62.0)
+        ui.g.round(w, 10.0, theme.GOOD.a(0.1))
+        w = w.pad(14.0, 0.0)
+        let bw = ui.button_width(l.t("Add devices"), true)
+        let at = w.take_right(bw).mid(bw, 32.0)
+        add_devices(mut ui, m, mut wish, at, .Plain)
+        let _ = ui.g.para(r(w.x, w.y + 12.0, w.w - 14.0, w.h - 24.0), offer_text, BODY, theme.INK)
+    }
+
+    let label = if sonar { l.t("Turn on anyway") } else { l.t("Turn on") }
+    let w = ui.button_width(label, false).max(110.0)
+    if ui.button(id("start"), foot.take_right(w), label, "", if sonar { .Plain } else { .Main }) {
+        m.s.welcomed = true
+        m.power(true)
+        return false
+    }
+    foot.w -= 8.0
+    let w = ui.button_width(l.t("Not now"), false)
+    !ui.button(id("not now"), foot.take_right(w), l.t("Not now"), "", .Ghost)
+}
+
+priv fn licences_open(mut ui: Ui) -> bool needs { win.Win } {
+    let b = panel(mut ui, 720.0, 620.0)
+    let head = b.top(34.0)
+    let x = head.take_right(34.0)
+    let _ = ui.g.text(head, ui.lang.t("Licences"), TITLE, theme.INK, .Left)
+    let done = ui.icon_button(id("close licences"), x, icons.CLOSE, false, "")
+    let _ = b.top(10.0)
+    let me = id("licence text")
+    let dy = ui.scroll_begin(me, b)
+    let h = ui.g.para(r(b.x, b.y + dy, b.w - 16.0, 1000000.0), NOTICES, SMALL, theme.SOFT)
+    ui.scroll_end(me, b, h)
+    !done
+}

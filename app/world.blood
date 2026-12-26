@@ -1,0 +1,100 @@
+/// Everything the switching logic can see and do, so that it can be tried out on a make-believe
+/// Windows before it touches a real one.
+namespace app
+
+/// Windows keeps three default devices each for playing and recording: for the system, for media and
+/// for calls. These are its own numbers for them.
+pub const SYSTEM_ROLE: u64 = 0
+pub const MEDIA_ROLE: u64 = 1
+pub const CALLS_ROLE: u64 = 2
+pub const ROLES: u64 = 3
+
+/// Slider position from 0 to 1, and whether it is muted.
+@derive(Copy, std.Eq, Show)
+pub struct Volume { pub level: f32 = 1.0, pub muted: bool = false }
+
+/// Something Sonar's plugin plays by itself on an output.
+@derive(std.Eq, Show)
+pub struct Copy { pub output: str, pub number: u32, pub muted: bool = false }
+
+pub service World {
+    fn devices() -> Vec<audio.Device>;
+    fn default(output: bool, role: u64) -> Option<str>;
+    fn set_default(id: str, role: u64) fails { win.Fault };
+    fn set_active(id: str, on: bool) fails { win.Fault };
+    fn volume(id: str) -> Option<Volume>;
+    fn set_volume(id: str, v: Volume);
+    /// The same slider in dB.
+    fn volume_db(id: str) -> f32;
+    /// Whether the device itself turns down, and mutes. Where it doesn't, Windows does it, and then the
+    /// sound that arrives at us is turned down as well.
+    fn own_volume(id: str) -> (bool, bool);
+    /// Turns a channel up by this many dB before anything else.
+    fn lift(channel: u64, db: f32);
+    fn sessions(ids: [str]) -> Vec<audio.Session>;
+    fn name(exe: str) -> str;
+    /// The devices a program has been sent to.
+    fn route(pid: u32) -> audio.Route;
+    fn set_route(pid: u32, to: audio.Route) fails { win.Fault };
+    /// The same for a program that isn't running, if it is still sent to one of `from`. Windows only
+    /// takes notice when it starts the next time.
+    fn set_route_closed(exe: str, from: [str], to: audio.Route);
+    fn recorded(id: str) -> bool;
+    /// Whether what is played into these outputs arrives: at the other end of a cable where one is
+    /// given, otherwise where we pick it up.
+    fn pass_on(what: [(str, Option<str>)]) -> Vec<bool>;
+    /// A program plays on this output in shorter steps than usual, so that it can't be picked up there.
+    fn is_fast(id: str) -> bool;
+    /// Whether programs can ask for that there at all.
+    fn can_be_fast(id: str) -> bool;
+    /// Whether what a program plays can be picked up on the silent device of a channel, where it should
+    /// have the given volume. The plan has to say that it is listened to by itself. None as long as that
+    /// can't be told.
+    fn arrives(channel: u64, pid: u32, volume: f32) -> Option<dsp.Finding>;
+    fn own_pid() -> u32;
+    /// The programs this one was started by, directly and through others.
+    fn origins(pid: u32) -> Vec<u32>;
+    fn copies(outputs: [str]) -> Vec<Copy>;
+    /// Mutes one of those or brings it back. False if it isn't there.
+    fn mute_copy(output: str, number: u32, muted: bool) -> bool;
+    /// The program of SteelSeries Sonar is running.
+    fn sonar_runs() -> bool;
+    fn play(plan: audio.Plan, mic: audio.MicPlan);
+    /// Repairs streams that broke. Cheap if all is well.
+    fn tick();
+    /// Plays a test sound through a channel, or stops it.
+    fn try_sound(channel: u64, sound: Option<dsp.TestSound>);
+    /// How an output has to sound.
+    fn set_profile(id: str, p: dsp.EqParams);
+    /// The outputs in the order of their meters.
+    fn outlets() -> Vec<str>;
+    fn health(id: str) -> audio.Health;
+    fn mic_health() -> audio.Health;
+    /// Writes down what has to be put back if the program dies.
+    fn remember(m: Memory) fails { win.Fault };
+    /// Asks to be told about volume changes and new programs on these devices.
+    fn watch(volumes: [str], sessions: [str]);
+    fn pause(ms: u64);
+    fn now_ms() -> u64;
+    /// What Windows says about a failure, in words.
+    fn reason(f: win.Fault) -> str;
+    /// A line for the diary.
+    fn note(line: str);
+}
+
+/// Whether this is that device.
+pub fn is_it(a: Option<str>, id: str) -> bool { if a is .Some(x) { x == id } else { false } }
+
+/// `a`, or nothing if it isn't good enough.
+priv fn only(a: Option<str>, good: |str| -> bool) -> Option<str> {
+    if a is .Some(x) && good(x) { .Some(x.clone()) } else { .None }
+}
+
+/// All that are there.
+priv fn there(all: [Option<str>]) -> Vec<str> {
+    let v: Vec<str> = []
+    for x in all { if x is .Some(id) { v.push(id.clone()) } }
+    v
+}
+
+pub fn has(all: [str], id: str) -> bool { all.any({ x => x == id }) }

@@ -1,0 +1,231 @@
+/// A picture of every page, with make-believe devices and sound, in both languages. They are saved if
+/// `TIZBAS_PICTURES` names a folder. A text of ours that does not fit into its place is a
+/// failure; names of devices, programs and presets may be cut short.
+namespace ui
+
+struct Shot {
+    name: str
+    page: Page
+    small: bool = false
+    /// Clicks here halfway through, with the right button if so.
+    click: Option<P> = .None
+    right: bool = false
+    /// The mouse rests here from then on.
+    rest: Option<P> = .None
+}
+
+/// With our own devices, or while they are on their way.
+fn with_own(mut m: app.Model, job: Option<audio.Job>) needs { win.Win } {
+    let s = app.demo_status()
+    if job is .None {
+        let names = ["Gaming", "Chat", "Media", "Aux", "Microphone"]
+        for i in 0u64..5 {
+            for output in [true, false] {
+                let label = "Tizbas - ${names[i]}"
+                s.devices.push(audio.Device { id: if output { "t${i}true" } else { "t${i}false" }, name: "$label (Tizbas Virtual Audio)", label, output, active: true, kind: .Own(i) })
+            }
+        }
+        s.sinks = [.Some("t0true"), .Some("t1true"), .Some("t2true"), .None]
+        s.cable = .Some(s.devices[s.devices.len() - 1].clone())
+        m.s.forget_devices()
+    }
+    s.job = job
+    m.brain().pretend(s, [])
+    m.refresh()
+}
+
+fn prepare(shot: Shot, mut m: app.Model, mut v: View) needs { win.Win } {
+    let n = shot.name
+    let s = app.demo_status()
+    if n == "options-own" || n == "mic-own" { with_own(mut m, .None) } else if n == "options-own-busy" { with_own(mut m, .Some(.Working(true))) } else if n == "game-band" {
+        v.graph.selected = .Some(3)
+    } else if n == "presets" { v.sheet = .Some(preset_sheet(.Channel(app.GAME), r(760.0, 74.0, 230.0, 34.0))) } else if n == "start" {
+        m.s.power = false
+        s.on = false
+        s.sonar = true
+        s.sinks = [.Some("steam"), .Some("spdif"), .None, .None]
+        m.brain().pretend(s, [])
+        m.refresh()
+    } else if n == "problem" {
+        s.on = false
+        s.problem = .Some(.Contested)
+        m.brain().pretend(s, [])
+        m.refresh()
+        m.warn(m.lang.t("Windows did not allow that."))
+    } else if n == "start-ready" {
+        // the moment after Sonar was switched off
+        s.on = false
+        s.sinks = [.Some("sg"), .Some("sc"), .Some("sm"), .Some("sa")]
+        for (id, name) in [("sg", "Gaming"), ("sc", "Chat"), ("sm", "Media"), ("sa", "Aux")] {
+            let (label, maker) = ("SteelSeries Sonar - $name", "SteelSeries Sonar Virtual Audio Device")
+            s.devices.push(audio.Device { id: id.clone(), name: "$label ($maker)", label, maker, output: true, active: id != "sa", kind: .Sonar })
+        }
+        m.s.power = false
+        m.s.welcomed = false
+        m.s.channels[app.AUX].shown = true
+        m.brain().pretend(s, [])
+        m.refresh()
+    } else if n == "sonar" {
+        s.sonar = true
+        for i in 0..s.apps.len() { if s.apps[i].channel == app.CHAT { s.apps[i].stays = true } }
+        m.brain().pretend(s, [])
+        m.refresh()
+    } else if n == "direct" || n == "direct-delay" {
+        s.apps[0].direct = true
+        m.brain().pretend(s, [])
+        m.refresh()
+    } else if n == "licences" { v.sheet = .Some(.Licences) } else if n == "device-mic" { v.device = .Some((false, "mic2")) } else if n == "small-mixer" { m.s.channels[app.AUX].shown = true }
+}
+
+/// Sound for the pictures behind the curves.
+fn pretend_sound(h: audio.Hub, part: [f32], soft: [f32], outlet: u64, n: u64) needs { win.Win } {
+    let now = win.now()
+    let peak: f32 = 0.0
+    for x in part { peak = peak.max(x.abs()) }
+    for i in 0u64..4 {
+        let _ = h.chans[i].taps.before.push(soft, now)
+        let _ = h.chans[i].taps.after.push(part, now)
+        h.chans[i].left.raise(peak * [0.5f32, 0.2, 0.7, 0.0][i])
+        h.chans[i].right.raise(peak * [0.42f32, 0.21, 0.6, 0.0][i])
+        h.chans[i].limited.raise(if n > 90 { 3.5 } else { 0.0 })
+    }
+    let _ = h.outlets[outlet].taps.before.push(soft, now)
+    let _ = h.outlets[outlet].taps.after.push(part, now)
+    let _ = h.mic.taps.before.push(soft, now)
+    let _ = h.mic.taps.after.push(part, now)
+    h.mic.input.raise(0.18)
+    h.mic.output.raise(0.4)
+    h.mic.gate_input.set(-31.0)
+    h.mic.gate_threshold.set(-52.0)
+    h.mic.voice.set(18.0)
+    h.mic.compressed.raise(5.0)
+    h.chans[app.GAME].delay.set(36.0)
+    h.outlets[outlet].left.raise(0.6)
+    h.outlets[outlet].right.raise(0.55)
+    h.outlets[outlet].asleep.set(false)
+}
+
+/// Takes the pictures and returns every text that was cut short.
+fn take_shots(shots: [Shot]) -> str needs { win.Win } fails { win.Fault } {
+    let com = win.com_begin()
+    let to = win.variable("TIZBAS_PICTURES")
+    let stereo = dsp.make_sound(.Music, 48000.0)
+    let mono: Vec<f32> = Vec.with_capacity(stereo.len() / 2)
+    for i in 0..stereo.len() / 2 { mono.push(stereo[i * 2]) }
+    let cut = ""
+    for lang in [app.Lang.En, app.Lang.Tr] {
+        let code = if lang == .En { "en" } else { "tr" }
+        for x in shots {
+            let (w, h) = if x.small { (1060.0f32, 680.0f32) } else { (1240.0f32, 820.0f32) }
+            let g = Gfx.new()?
+            g.picture(w, h, 1.0)?
+            let brain = app.Brain.new()?
+            let status = app.demo_status()
+            status.meters = ["dac"]
+            brain.pretend(status, [])
+            let m = app.Model.new(app.Settings { lang: .Some(lang), ..app.demo_settings() }, brain, "")
+            m.refresh()
+            let ui = Ui.new(g)
+            let v = View.new(x.page)
+            v.visible = true
+            ui.io.dt = 1.0 / 60.0
+            prepare(x, mut m, mut v)
+            if m.status.meters.is_empty() {
+                // `prepare` starts from the plain status
+                m.status.meters = ["dac"]
+            }
+            let good = true
+            for n in 0u64..110 {
+                let from = (48000 + n * 800) % (mono.len() - 800)
+                let part = mono[from..from + 800]
+                let soft: Vec<f32> = Vec.with_capacity(800)
+                for s in part { soft.push(s * 0.4) }
+                m.hub({ hub => pretend_sound(hub, part, soft, 0, n) })
+                if x.click is .Some(q) {
+                    ui.io.mouse = q
+                    ui.io.inside = n >= 60
+                    if n == 70 {
+                        ui.io.right = x.right
+                        ui.io.pressed = !x.right
+                        ui.io.down = !x.right
+                    }
+                    if n == 72 {
+                        ui.io.released = !x.right
+                        ui.io.down = false
+                    }
+                }
+                if x.rest is .Some(q) {
+                    ui.io.mouse = q
+                    ui.io.inside = n >= 50
+                }
+                ui.g.watched = n == 109
+                ui.begin(w, h)
+                good = good && (try ui.g.begin(theme.BACK)) is .Ok(_)
+                draw_frame(mut ui, mut m, mut v)
+                good = good && (try ui.g.end()) is .Ok(_)
+                ui.io.next()
+            }
+            for s in ui.g.seen { if s.needs > s.has && app.is_our_text(s.text) { cut = "$cut\n$code ${x.name}: ${s.text} needs ${fixed(s.needs, 0)}, has ${fixed(s.has, 0)}" } }
+            if to != "" { good = good && (try ui.g.save_png("$to\\$code-${x.name}.png")) is .Ok(_) }
+            ui.close()
+            m.close()
+            if !good { cut = "$cut\n$code ${x.name}: no picture" }
+        }
+    }
+    if com { win.Win.com_end() }
+    if cut != "" { win.note("cut short:$cut") }
+    cut
+}
+
+test "pictures of the pages" {
+    provide { std.Unsafe } { provide { win.Win } {
+        assert(take_shots([
+            Shot { name: "mixer", page: .Mixer }
+            Shot { name: "game", page: .Channel(app.GAME) }
+            Shot { name: "media", page: .Channel(app.MEDIA) }
+            Shot { name: "mic", page: .Mic }
+            Shot { name: "devices", page: .Devices }
+            Shot { name: "options", page: .Options }
+        ])? == "")
+    } }
+}
+
+test "pictures of our own devices" {
+    provide { std.Unsafe } { provide { win.Win } {
+        assert(take_shots([
+            Shot { name: "options-own", page: .Options }
+            Shot { name: "options-own-busy", page: .Options }
+            Shot { name: "mic-own", page: .Mic }
+            Shot { name: "device-mic", page: .Devices }
+            Shot { name: "licences", page: .Options }
+        ])? == "")
+    } }
+}
+
+test "pictures of what opens" {
+    provide { std.Unsafe } { provide { win.Win } {
+        assert(take_shots([
+            Shot { name: "game-band", page: .Channel(app.GAME), click: .Some(p(813.0, 293.0)) }
+            Shot { name: "presets", page: .Channel(app.GAME) }
+            Shot { name: "menu", page: .Channel(app.MEDIA), click: .Some(p(500.0, 260.0)), right: true }
+            Shot { name: "start", page: .Mixer, click: .Some(p(46.0, 760.0)) }
+            Shot { name: "start-ready", page: .Mixer, click: .Some(p(46.0, 760.0)) }
+            Shot { name: "problem", page: .Mixer }
+        ])? == "")
+    } }
+}
+
+test "pictures of small windows" {
+    provide { std.Unsafe } { provide { win.Win } {
+        assert(take_shots([
+            Shot { name: "sonar", page: .Mixer, small: true }
+            Shot { name: "direct", page: .Mixer, rest: .Some(p(397.0, 560.0)) }
+            Shot { name: "direct-delay", page: .Mixer, rest: .Some(p(220.0, 558.0)) }
+            Shot { name: "small-mixer", page: .Mixer, small: true }
+            Shot { name: "small-game", page: .Channel(app.GAME), small: true }
+            Shot { name: "small-mic", page: .Mic, small: true }
+            Shot { name: "small-devices", page: .Devices, small: true }
+            Shot { name: "small-options", page: .Options, small: true }
+        ])? == "")
+    } }
+}

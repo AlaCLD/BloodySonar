@@ -1,0 +1,799 @@
+/// What the window shows.
+namespace ui
+
+@derive(Copy, std.Eq, Show)
+pub enum Page { Mixer, Channel(u64), Mic, Devices, Options }
+
+/// Where the user is, and other things that don't have to be remembered.
+pub struct View {
+    pub page: Page = .Mixer
+    pub sheet: Option<Sheet> = .None
+    pub graph: Graph
+    /// The device whose profile is shown, and whether it is an output.
+    pub device: Option<(bool, str)> = .None
+    /// The window can be seen.
+    pub visible: bool = false
+    /// Asks the window to open a file dialog, or something else only it can do.
+    pub wish: Option<Wish> = .None
+    /// A name being changed: whose it is, and the text so far.
+    rename: Option<(str, str)> = .None
+    /// The highest samples of every channel since the last frame.
+    peaks: [[f32; 2]; 4] = [[0.0; 2]; 4]
+    /// Windows has the driver for devices of our own, and Sonar has left presets. Looked up once in a while.
+    can_add: bool = false
+    has_sonar: bool = false
+    looked: f32 = 99.0
+}
+
+pub fn View.new(page: Page) -> View { View { page, graph: Graph.new() } }
+
+@derive(std.Eq)
+pub enum Wish {
+    OpenEq(app.Spot)
+    SaveEq(app.Spot)
+    OpenFolder
+    /// Add our own devices, or remove them.
+    OwnDevices(bool)
+    Web(str)
+}
+
+pub const CHANNEL_ICONS: [str; 4] = [icons.GAME, icons.CHAT, icons.MEDIA, icons.AUX]
+
+pub fn channel_name(l: app.Lang, i: u64) -> str { l.t(["Game", "Chat", "Media", "Aux"][i]) }
+
+pub fn device_icon(k: audio.Kind) -> str {
+    match k {
+        .Headphones => icons.HEADPHONES
+        .Speakers => icons.SPEAKERS
+        .Display => icons.DISPLAY
+        .Digital => icons.DIGITAL
+        .Microphone => icons.MIC
+        .Virtual | .Sonar | .Own(_) => icons.CABLE
+    }
+}
+
+pub fn View.go(mut v: View, mut ui: Ui, page: Page) {
+    if v.page == page { return }
+    v.page = page
+    v.sheet = .None
+    v.rename = .None
+    ui.edit = .None
+    ui.focus = .None
+    ui.scroll_to_top(id("page"))
+}
+
+/// What Ctrl+Z works on.
+pub fn View.spot(v: View, m: app.Model) -> Option<app.Spot> {
+    match v.page {
+        .Channel(i) => .Some(.Channel(i))
+        .Mic => if m.s.now_input is .Some(_) { Option.Some(app.Spot.Mic) } else { .None }
+        .Devices => if v.device is .Some((out, dev)) && out { Option.Some(app.Spot.Output(dev.clone())) } else { .None }
+        _ => .None
+    }
+}
+
+/// Draws everything and does what the user asks for. The window calls this for every picture.
+pub fn draw_frame(mut ui: Ui, mut m: app.Model, mut v: View) needs { win.Win } {
+    let (w, h) = (ui.size.x, ui.size.y)
+    ui.lang = m.lang
+    v.looked += ui.io.dt
+    if v.looked > 3.0 {
+        v.looked = 0.0
+        v.can_add = audio.possible()
+        v.has_sonar = win.file_exists(app.SONAR_DATABASE)
+    }
+    if v.page is .Channel(i) && !m.s.channels[i].shown { v.page = .Mixer }
+    shortcuts(mut ui, mut m, mut v)
+    look_at(mut m, v)
+    v.peaks = m.hub({ h => peaks_of(h) })
+    let a = r(0.0, 0.0, w, h)
+    let side = a.left(92.0)
+    a = r(a.x + 24.0, a.y + 18.0, a.w - 48.0, a.h - 36.0)
+    banner(mut ui, mut m, mut v, mut a)
+    match v.page {
+        .Mixer => mixer_page(mut ui, mut m, mut v, a)
+        .Channel(i) => channel_page(mut ui, mut m, mut v, a, i)
+        .Mic => mic_page(mut ui, mut m, mut v, a)
+        .Devices => devices_page(mut ui, mut m, mut v, a)
+        .Options => options_page(mut ui, mut m, mut v, a)
+    }
+    rail(mut ui, mut m, mut v, side)
+    draw_sheet(mut ui, mut m, mut v)
+    toast(mut ui, mut m, w, h)
+    ui.end()
+    let busy = ui.active is .Some(_) || ui.edit is .Some(_)
+    m.after(ui.io.dt, v.spot(m), busy)
+    if m.is_pending() { ui.again = true }
+}
+
+priv fn peaks_of(h: audio.Hub) -> [[f32; 2]; 4] {
+    let out: [[f32; 2]; 4] = [[0.0; 2]; 4]
+    for i in 0u64..4 { out[i] = [h.chans[i].left.take(), h.chans[i].right.take()] }
+    out
+}
+
+/// Tells the audio side what is being looked at. Pictures nobody sees are not worth any work.
+pub fn look_at(mut m: app.Model, v: View) needs { win.Win } {
+    let shown: Option<u64> = if v.visible && v.page == .Devices && v.device is .Some((out, dev)) && out { m.status.meter(.Some(dev.clone())) } else { .None }
+    let mic_page = v.visible && v.page == .Mic
+    let hear_test = m.hub({ h =>
+        for i in 0u64..4 { h.chans[i].watched.set(v.visible && v.page == .Channel(i)) }
+        for i in 0..h.outlets.len() { h.outlets[i].watched.set(shown == .Some(i)) }
+        h.mic.watched.set(mic_page)
+        if !mic_page && h.mic_test() != .Off { h.set_mic_test(.Off) }
+        h.mic_test() == .Play
+    })
+    m.look(app.Eyes { window: v.visible, mic_page, hear_test })
+}
+
+priv fn shortcuts(mut ui: Ui, mut m: app.Model, mut v: View) needs { win.Win } {
+    if ui.edit is .Some(_) || v.sheet is .Some(_) || !ui.io.ctrl { return }
+    if v.spot(m) is .Some(spot) {
+        if ui.io.hit(.Letter('Z')) { if ui.io.shift { m.redo(spot) } else { m.undo(spot) } }
+        if ui.io.hit(.Letter('Y')) { m.redo(spot) }
+        if ui.io.hit(.Letter('V')) { paste_eq(mut ui, mut m, spot) }
+        if ui.io.hit(.Letter('C')) { copy_eq(mut ui, mut m, spot) }
+    }
+    let all = pages(m)
+    for i in 0..std.num.min(all.len(), 9) { if ui.io.hit(.Letter('1' + i.to_u8())) { v.go(mut ui, all[i]) } }
+}
+
+priv fn pages(m: app.Model) -> Vec<Page> {
+    let p: Vec<Page> = [.Mixer]
+    for i in shown_channels(m) { p.push(.Channel(i)) }
+    p.push(.Mic)
+    p.push(.Devices)
+    p.push(.Options)
+    p
+}
+
+pub fn shown_channels(m: app.Model) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..app.CHANNELS { if m.s.channels[i].shown { v.push(i) } }
+    v
+}
+
+// ---- around the page ----
+
+fn page_number(page: Page) -> u64 {
+    match page {
+        .Mixer => 100
+        .Channel(i) => i
+        .Mic => 101
+        .Devices => 102
+        .Options => 103
+    }
+}
+
+priv fn rail(mut ui: Ui, mut m: app.Model, mut v: View, side: R) needs { win.Win } {
+    let l = m.lang
+    ui.g.rect(side, theme.RAIL)
+    let a = side
+    let top = a.top(64.0)
+    logo(mut ui, top.mid(44.0, 26.0).moved(0.0, 2.0), 2.6)
+    let foot = a.take_bottom(94.0)
+    let all = pages(m)
+    let step = (a.h / all.len().to_f32()).min(64.0)
+    for page in all {
+        let (icon, name, c) = match page {
+            .Mixer => (icons.MIXER, l.t("Mixer"), theme.INK)
+            .Channel(i) => (CHANNEL_ICONS[i], channel_name(l, i), theme.CHANNEL[i])
+            .Mic => (icons.MIC, l.t("Mic"), theme.MIC)
+            .Devices => (icons.HEADPHONES, l.t("Devices"), theme.DEVICE)
+            .Options => (icons.GEAR, l.t("Settings"), theme.INK)
+        }
+        let cell = a.top(step).pad(8.0, 2.0)
+        let here = v.page == page
+        let me = sub(1, "rail", page_number(page))
+        ui.accent = c
+        let hit = ui.act(me, cell)
+        if hit.clicked { v.go(mut ui, page) }
+        let k = ui.glide(me, if here { 1.0 } else if hit.hover { 0.5 } else { 0.0 }, 20.0)
+        ui.g.round(cell, 11.0, theme.RAISED.a(k))
+        let ink = if here { c } else { theme.SOFT.mix(theme.INK, k) }
+        let y = cell.center().y - 11.0
+        ui.g.icon(r(cell.center().x - 11.0, y - 11.0, 22.0, 22.0), icon, ink)
+        let _ = ui.g.text(r(cell.x, y + 12.0, cell.w, 16.0), name, style(11.0, if here { 600 } else { 400 }), if here { theme.INK } else { ink }, .Center)
+        // a hint of what is going on in there
+        if page is .Channel(i) {
+            let (level, _) = ui.follow(sub(1, "rail level", i), v.peaks[i][0].max(v.peaks[i][1]))
+            let u = ((level + 60.0) / 60.0).clamp(0.0, 1.0)
+            if u > 0.0 {
+                ui.g.round(r(cell.center().x - 13.0, cell.bottom() - 5.5, 26.0 * u, 2.5), 1.2, c)
+                ui.again = true
+            }
+        }
+    }
+
+    // the switch
+    let on = m.is_on()
+    let c = foot.top(62.0).mid(46.0, 46.0)
+    ui.accent = theme.GOOD
+    let hit = ui.act(id("power"), c)
+    let k = ui.glide(id("power"), if on { 1.0 } else { 0.0 }, 9.0)
+    if hit.clicked { press_power(mut m, mut v) }
+    if k > 0.0 { for i in 1u64..6 { ui.g.disc(c.center(), 23.0 + i.to_f32() * 2.6, theme.GOOD.a(0.045 * k)) } }
+    let back = theme.RAISED.mix(theme.GOOD, k)
+    ui.g.disc(c.center(), 23.0, if hit.hover { back.mix(theme.INK, 0.12) } else { back })
+    ui.g.icon(c.mid(24.0, 24.0), icons.POWER, theme.SOFT.mix(theme.DARK, k))
+    let word = if m.is_switching() { l.t("One moment…") } else if on { l.t("On") } else { l.t("Off") }
+    let _ = ui.g.text(r(side.x, foot.y, side.w, 16.0), word, TINY, if on { theme.GOOD } else { theme.FAINT }, .Center)
+    ui.hint(c, hit.hover, if on { l.t("Turn off and put Windows back the way it was") } else { l.t("Turn on") })
+}
+
+/// Bass rises, treble rises, and the colour says which is which.
+pub fn logo(mut ui: Ui, a: R, width: f32) needs { win.Win } {
+    let v: Vec<P> = []
+    for i in 0u64..61 {
+        let x = i.to_f32() / 60.0
+        v.push(p(a.x + a.w * x, a.bottom() - a.h * logo_curve(x)))
+    }
+    ui.g.stroke(v, width, .Spectrum { from: a.x, to: a.right(), alpha: 1.0 })
+}
+
+pub fn logo_curve(x: f32) -> f32 {
+    let u = (x - 0.2) / 0.17
+    0.12 + 0.88 * (-u * u).exp() + 0.62 / (1.0 + (-(x - 0.8) * 16.0).exp())
+}
+
+/// Turning on for the first time, or next to Sonar, deserves a word first.
+pub fn press_power(mut m: app.Model, mut v: View) needs { win.Win } {
+    if m.is_on() { m.power(false) } else if !m.s.welcomed || m.status.sonar { v.sheet = .Some(.Start) } else { m.power(true) }
+}
+
+/// Why something doesn't play, if anything doesn't.
+priv fn broken(m: app.Model) -> Option<str> {
+    for h in m.status.health { if h is .Broken(why) { return .Some(why.clone()) } }
+    if m.status.output_health is .Broken(why) { return .Some(why.clone()) }
+    .None
+}
+
+priv fn banner(mut ui: Ui, mut m: app.Model, mut v: View, mut a: R) needs { win.Win } {
+    let l = m.lang
+    let (text, c) = if m.status.problem is .Some(p) { (explain(l, p), theme.BAD) } else if !m.is_on() {
+        (l.t("Tizbas is off and programs play as usual. The test sounds work anyway."), theme.FAINT)
+    } else if broken(m) is .Some(why) {
+        (l.tf("A device does not answer. Trying again… ({})", [why]), theme.WARN)
+    } else if m.status.sonar {
+        (l.t("SteelSeries Sonar is running too. Turn it off in SteelSeries GG, or it will take programs away from Tizbas."), theme.WARN)
+    } else { return }
+    let b = a.top(42.0)
+    let _ = a.top(14.0)
+    ui.g.round(b, 10.0, c.a(0.13))
+    b = b.pad(14.0, 0.0)
+    if !m.is_on() {
+        ui.accent = theme.GOOD
+        let w = ui.button_width(l.t("Turn on"), false)
+        let at = b.take_right(w).mid(w, 28.0).moved(6.0, 0.0)
+        if ui.button(id("banner on"), at, l.t("Turn on"), "", .Main) { press_power(mut m, mut v) }
+        b.w -= 12.0
+    }
+    let icon = b.left(30.0)
+    let faint = c == theme.FAINT
+    ui.g.icon(r(icon.x, icon.y, 19.0, icon.h), if faint { icons.INFO } else { icons.WARNING }, if faint { theme.SOFT } else { c })
+    let _ = ui.g.text(b, text, BODY, theme.INK, .Left)
+}
+
+pub fn explain(l: app.Lang, p: app.Problem) -> str {
+    match p {
+        .NoOutput => l.t("No headphones or speakers are plugged in.")
+        .NoSink => l.t("There is no silent device for programs to play into. Choose one in the settings.")
+        .Stuck(name, why) => l.tf("{} did not let itself be switched: {}", [name.clone(), why.clone()])
+        .Contested => l.t("Another program keeps changing the default device. Is Sonar or another mixer still running?")
+        .NoMemory(why) => l.tf("The settings folder cannot be written to, so nothing was changed: {}", [why.clone()])
+    }
+}
+
+priv fn toast(mut ui: Ui, mut m: app.Model, w: f32, h: f32) needs { win.Win } {
+    let .Some(x) = std.mem.replace(mut m.toast, .None) else { return }
+    let back = x.undo is .Some(_)
+    let life: f32 = if back || x.bad { 9.0 } else { 4.5 }
+    x.age += ui.io.dt
+    ui.again = true
+    if x.age > life { return }
+    let k = (x.age / 0.18).min((life - x.age) / 0.3).clamp(0.0, 1.0)
+    let label = m.lang.t("Undo")
+    let bw = if back { ui.button_width(label, false) } else { 0.0 }
+    let tw = (ui.g.width(x.text, BODY) + 2.0).min(w - 220.0)
+    let b = r((w - tw - bw - 54.0) * 0.5 + 46.0, h - 40.0 - 32.0 * k, tw + bw + 54.0, 44.0)
+    let gone = false
+    let layer = ui.float_begin(b)
+    ui.g.fade = k
+    ui.g.shadow(b, 12.0)
+    ui.g.round(b, 12.0, theme.HOVER)
+    ui.g.icon(r(b.x + 14.0, b.y, 19.0, b.h), if x.bad { icons.WARNING } else { icons.CHECK }, if x.bad { theme.WARN } else { theme.GOOD })
+    let _ = ui.g.text(r(b.x + 42.0, b.y, tw, b.h), x.text, BODY, theme.INK, .Left)
+    if back {
+        ui.accent = theme.GOOD
+        gone = ui.button(id("toast undo"), r(b.right() - bw - 8.0, b.y + 8.0, bw, 28.0), label, "", .Plain)
+    }
+    ui.g.fade = 1.0
+    ui.float_end(layer)
+    if gone { if x.undo is .Some(u) { m.take_back(u) } } else { m.toast = .Some(x) }
+}
+
+// ---- things several pages have ----
+
+pub fn card_title(mut ui: Ui, mut b: R, icon: str, text: str) -> R needs { win.Win } {
+    let row = b.top(26.0)
+    let _ = b.top(10.0)
+    let i = row.left(27.0)
+    ui.g.icon(r(i.x, i.y, 19.0, i.h), icon, ui.accent)
+    let _ = ui.g.text(row, text, HEAD, theme.INK, .Left)
+    row
+}
+
+/// Title with a switch at the right end.
+pub fn card_switch(mut ui: Ui, mut b: R, me: u64, icon: str, text: str, mut on: bool) needs { win.Win } {
+    let line = r(b.x, b.y, b.w, 26.0)
+    let s = line.take_right(40.0)
+    let keep = b.w
+    b.w -= 44.0
+    let _ = card_title(mut ui, mut b, icon, text)
+    b.w = keep
+    let _ = ui.toggle(me, p(s.x + 2.0, s.center().y), mut on)
+}
+
+/// Name, slider and number in one line.
+pub fn slider_row(mut ui: Ui, me: u64, line: R, label: str, label_w: f32, mut value: f32, g: Range, show: |f32| -> str) needs { win.Win } {
+    let a = line
+    let l = a.left(label_w)
+    let _ = ui.g.text(l, label, BODY, theme.SOFT, .Left)
+    let n = a.take_right(48.0)
+    a.w -= 6.0
+    let _ = ui.slider(me, a, mut value, g)
+    let _ = ui.number(sub(me, "number", 0), n.mid(48.0, 26.0), mut value, g, show)
+}
+
+/// The width of the longest of these names.
+pub fn widest(mut ui: Ui, names: [str]) -> f32 needs { win.Win } {
+    let w: f32 = 0.0
+    for n in names { w = w.max(ui.g.width(n, BODY)) }
+    w
+}
+
+pub const HALF: Range = share(0.5)
+
+pub fn percent(l: app.Lang, v: f32) -> str {
+    // Turkish puts the sign in front
+    let n = fixed((v * 100.0).round(), 0)
+    if l == .Tr { "%$n" } else { "$n%" }
+}
+
+/// How a device is called: the user's name for it, or Windows' one.
+pub fn device_title(m: app.Model, d: audio.Device) -> str {
+    if d.output {
+        if m.s.outputs.find(.Some(d.id.clone())) is .Some(i) && m.s.outputs.v[i].name is .Some(n) { return n.clone() }
+    } else if m.s.inputs.find(.Some(d.id.clone())) is .Some(i) && m.s.inputs.v[i].name is .Some(n) { return n.clone() }
+    d.short()
+}
+
+pub fn find_device(m: app.Model, dev: str) -> Option<u64> {
+    for i in 0..m.status.devices.len() { if m.status.devices[i].id == dev { return .Some(i) } }
+    .None
+}
+
+/// What stands for an output: what the user says it is, unless it is a screen.
+pub fn output_icon(m: app.Model, dev: Option<str>) -> str {
+    let .Some(dev) = dev else { return icons.HEADPHONES }
+    let kind: Option<audio.Kind> = if find_device(m, dev) is .Some(i) { .Some(m.status.devices[i].kind) } else { .None }
+    if kind is .Some(.Display) { return icons.DISPLAY }
+    if kind is .Some(.Digital) { return icons.DIGITAL }
+    if m.s.outputs.find(.Some(dev.clone())) is .Some(i) { return if m.s.outputs.v[i].profile().headphones { icons.HEADPHONES } else { icons.SPEAKERS } }
+    if kind is .Some(k) { device_icon(k) } else { icons.HEADPHONES }
+}
+
+pub fn title_of(m: app.Model, dev: str) -> str {
+    if find_device(m, dev) is .Some(i) { return device_title(m, m.status.devices[i]) }
+    if m.s.outputs.find(.Some(dev.clone())) is .Some(i) { return m.s.outputs.v[i].title() }
+    if m.s.inputs.find(.Some(dev.clone())) is .Some(i) { return m.s.inputs.v[i].title() }
+    ""
+}
+
+pub fn title_or(m: app.Model, dev: Option<str>, or: str) -> str { if dev is .Some(d) { title_of(m, d) } else { or.clone() } }
+
+pub fn profile_title(l: app.Lang, x: app.Profile) -> str { if x.name == "" { l.t("Standard") } else { x.name.clone() } }
+
+/// Used as a silent device, now or in the settings.
+pub fn is_silent(m: app.Model, dev: str) -> bool {
+    for c in m.s.channels { if c.shown && c.sink is .Some(d) && d == dev { return true } }
+    if m.status.on { for s in m.status.sinks { if s is .Some(d) && d == dev { return true } } }
+    false
+}
+
+/// Outputs one can listen on: plugged in and not used as a silent device.
+pub fn listenable(m: app.Model) -> Vec<audio.Device> {
+    let out: Vec<audio.Device> = []
+    for d in m.status.devices {
+        if d.output && d.active && !(d.kind is .Sonar | .Virtual | .Own(_)) && !is_silent(m, d.id) { out.push(d.clone()) }
+    }
+    out
+}
+
+/// Everything the equalizer card edits, wherever it comes from.
+@derive(std.Eq)
+struct Shape {
+    on: bool = true
+    bands: Vec<dsp.Band> = []
+    tone: app.Tone = app.Tone {}
+    preamp: f32 = 0.0
+    headroom: Option<bool> = .None
+}
+
+fn eq_of(m: app.Model, spot: app.Spot) -> Shape {
+    match spot {
+        .Channel(i) => {
+            let t = m.s.tune(i)
+            Shape { on: t.eq_on, bands: t.sound.bands.clone(), tone: t.sound.tone, preamp: t.sound.preamp, headroom: .Some(t.sound.headroom) }
+        }
+        .Mic => {
+            let t = m.s.voice()
+            Shape { on: t.eq_on, bands: t.sound.bands.clone(), tone: t.sound.tone, preamp: t.sound.preamp }
+        }
+        .Output(dev) => {
+            let .Some(i) = m.s.outputs.find(.Some(dev.clone())) else { return Shape { headroom: .Some(false) } }
+            let x = m.s.outputs.v[i].profile()
+            Shape { on: x.eq_on, bands: x.bands.clone(), tone: x.tone, preamp: x.preamp, headroom: .Some(x.headroom) }
+        }
+    }
+}
+
+fn set_eq(mut m: app.Model, spot: app.Spot, e: Shape) {
+    match spot {
+        .Channel(i) => m.s.edit_tune(i, { mut t =>
+            t.eq_on = e.on
+            t.sound.bands = e.bands.clone()
+            t.sound.tone = e.tone
+            t.sound.preamp = e.preamp
+            t.sound.headroom = e.headroom ?? false
+        })
+        .Mic => m.s.edit_voice({ mut t =>
+            t.eq_on = e.on
+            t.sound.bands = e.bands.clone()
+            t.sound.tone = e.tone
+            t.sound.preamp = e.preamp
+        })
+        .Output(dev) => {
+            let .Some(i) = m.s.outputs.find(.Some(dev.clone())) else { return }
+            let n = m.s.outputs.v[i].current
+            m.s.outputs.v[i].profiles[n].eq_on = e.on
+            m.s.outputs.v[i].profiles[n].bands = e.bands.clone()
+            m.s.outputs.v[i].profiles[n].tone = e.tone
+            m.s.outputs.v[i].profiles[n].preamp = e.preamp
+            m.s.outputs.v[i].profiles[n].headroom = e.headroom ?? false
+        }
+    }
+}
+
+const PREAMP: Range = range(-dsp.MAX_PREAMP, dsp.MAX_PREAMP, 0.1, 0.0)
+
+/// What the equalizer of a spot is doing right now.
+priv struct Now { live: bool = false, rate: f32 = 48000.0, limited: f32 = 0.0, held: f32 = 0.0 }
+
+priv fn listen_in(taps: dsp.Taps, rate: u32, limited: audio.Level, held: audio.Level, mut before: [f32], mut after: [f32]) -> Now needs { win.Win } {
+    let heard = std.num.max(taps.before.last_heard(), taps.after.last_heard())
+    let live = heard != 0 && dsp.less(win.now(), heard) < 700_000_000
+    if live {
+        taps.before.tail(mut before)
+        taps.after.tail(mut after)
+    }
+    Now { live, rate: rate.to_f32(), limited: limited.take().abs(), held: held.take().abs() }
+}
+
+/// The equalizer with its preamp, for a channel, the microphone or a device.
+fn eq_card(mut ui: Ui, mut m: app.Model, mut v: View, spot: app.Spot, a: R) needs { win.Win } {
+    let l = m.lang
+    let me = id("eq")
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let e = eq_of(m, spot)
+    let was = eq_of(m, spot)
+
+    let head = b.top(24.0)
+    let _ = b.top(10.0)
+    let side = b.take_right(104.0)
+    b.w -= 10.0
+    let w = ui.g.width(l.t("Equalizer"), HEAD) + 56.0
+    let sw = head.left(w)
+    let _ = ui.toggle(sub(me, "on", 0), p(sw.x, sw.center().y), mut e.on)
+    let _ = ui.g.text(r(sw.x + 48.0, sw.y, sw.w - 48.0, sw.h), l.t("Equalizer"), HEAD, theme.INK, .Left)
+    if e.headroom is .Some(now) {
+        let on = now
+        let text = l.t("Prevent clipping")
+        let w = ui.g.width(text, BODY) + 52.0
+        let at = head.take_right(w)
+        let _ = ui.switch_row(sub(me, "headroom", 0), at, text, mut on)
+        e.headroom = .Some(on)
+        let over = ui.over(at)
+        ui.hint(at, over, l.t("Turns everything down by as much as the curve goes up, so that the limiter never has to step in. Quieter, but untouched."))
+    }
+
+    // where the sound can be watched
+    let outlet: Option<u64> = if spot is .Output(dev) { m.status.meter(.Some(dev.clone())) } else { .None }
+    let (of, now) = match spot {
+        .Channel(i) => ("channel $i", m.hub({ h => listen_in(h.chans[i].taps, h.chans[i].rate.get(), h.chans[i].limited, h.chans[i].held, mut v.graph.recent_in, mut v.graph.recent_out) }))
+        .Mic => ("mic", m.hub({ h => listen_in(h.mic.taps, 48000, h.mic.limited, h.mic.held, mut v.graph.recent_in, mut v.graph.recent_out) }))
+        .Output(dev) => ("output $dev", if outlet is .Some(i) { m.hub({ h => listen_in(h.outlets[i].taps, h.outlets[i].rate.get(), h.outlets[i].limited, h.outlets[i].held, mut v.graph.recent_in, mut v.graph.recent_out) }) } else { Now {} })
+    }
+    let editor = b.take_bottom(34.0)
+    b.h -= 10.0
+    v.graph.draw(mut ui, sub(me, "graph", 0), b, Scene { of: of.clone(), tone: e.tone.v, on: e.on, live: now.live, rate: now.rate }, mut e.bands)
+    v.graph.editor(mut ui, sub(me, "row", 0), editor, of, mut e.bands)
+
+    // --- the preamp ---
+    let _ = ui.g.text(side.top(16.0), l.t("Preamp"), SMALL, theme.SOFT, .Center)
+    let number = side.take_bottom(34.0)
+    let _ = side.top(8.0)
+    side.h -= 10.0
+    let x = side.center().x
+    let f = r(x - 17.0, side.y, 34.0, side.h)
+    let (top, len) = (f.y + 7.5, f.h - 15.0)
+    for db in [30.0f32, 20.0, 10.0, 0.0, -10.0, -20.0, -30.0] {
+        let y = top + len * (0.5 - db / 60.0)
+        ui.g.hair_h(x + 8.0, y, if db == 0.0 { 11.0 } else { 7.0 }, theme.FAINT.a(0.7))
+        let _ = ui.g.text(r(x + 22.0, y - 8.0, 28.0, 16.0), signed(db, 0), TINY_NUMBER, theme.FAINT, .Right)
+    }
+    let _ = ui.fader(sub(me, "preamp", 0), f, mut e.preamp, PREAMP)
+    let _ = ui.number(sub(me, "preamp number", 0), number.mid(92.0, 30.0), mut e.preamp, PREAMP, { v => "${signed(v, 1)} dB" })
+    // the limiter at work, from the top down, and in front of it the boosts there is no room for
+    let bar = r(x - 35.0, top, 5.0, len)
+    ui.g.round(bar, 2.5, theme.WELL)
+    let cut = ui.glide(sub(me, "limited", 0), if now.live { now.limited } else { 0.0 }, 14.0)
+    let held = ui.glide(sub(me, "held", 0), if now.live { now.held } else { 0.0 }, 14.0)
+    if cut + held > 0.1 { ui.g.round(r(bar.x, bar.y, bar.w, ((cut + held) / 18.0).clamp(0.02, 1.0) * bar.h), 2.5, theme.WARN) }
+    let over = ui.over(bar.grow(8.0))
+    ui.hint(bar, over, if held > 0.1 {
+        l.tf("No more room: the boosts are held back by {} dB, everything together by {} dB", [fixed(held, 1), fixed(cut, 1)])
+    } else { l.tf("The limiter holds back {} dB so that nothing distorts", [fixed(cut, 1)]) })
+
+    if e != was { set_eq(mut m, spot, e) }
+}
+
+const TONE: Range = range(-12.0, 12.0, 0.1, 0.0)
+
+/// Bass, voice and treble. Returns what is left of the card.
+fn tone_card(mut ui: Ui, mut m: app.Model, spot: app.Spot, a: R) -> R needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let _ = card_title(mut ui, mut b, icons.LEVEL, l.t("Tone"))
+    let e = eq_of(m, spot)
+    let was = e.tone
+    let names = [l.t("Bass"), l.t("Voice"), l.t("Treble")]
+    let w = widest(mut ui, names) + 12.0
+    for i in 0u64..3 { slider_row(mut ui, sub(2, "tone", i), b.top(34.0), names[i], w, mut e.tone.v[i], TONE, { v => signed(v, 1) }) }
+    if e.tone != was { set_eq(mut m, spot, e) }
+    b
+}
+
+// ---- presets ----
+
+/// The preset a spot uses: its name on the screen, and whether something was changed since.
+fn preset_of(m: app.Model, spot: app.Spot) -> (str, bool) {
+    let l = m.lang
+    match spot {
+        .Channel(i) => {
+            let t = m.s.tune(i)
+            if t.preset is .Some(k) { (sound_name(l, k), app.find_sound(m.s.sounds, k) != .Some(t.sound.clone())) } else { (if t.sound == (app.Sound {}) { l.t("Flat") } else { l.t("My own") }, false) }
+        }
+        .Mic => {
+            let t = m.s.voice()
+            if t.preset is .Some(k) { (voice_name(l, k), app.find_voice(m.s.voices, k) != .Some(t.sound.clone())) } else { (l.t("My own"), false) }
+        }
+        .Output(_) => ("", false)
+    }
+}
+
+fn sound_name(l: app.Lang, key: str) -> str {
+    for x in app.sounds() { if x.key == key { return x.name(l) } }
+    key.clone()
+}
+
+fn voice_name(l: app.Lang, key: str) -> str {
+    for x in app.voices() { if x.key == key { return x.name(l) } }
+    key.clone()
+}
+
+fn load_preset(mut m: app.Model, spot: app.Spot, key: str) {
+    match spot {
+        .Channel(i) => {
+            let .Some(s) = app.find_sound(m.s.sounds, key) else { return }
+            m.s.edit_tune(i, { mut t =>
+                t.sound = s.clone()
+                t.preset = .Some(key.clone())
+                t.eq_on = true
+            })
+        }
+        .Mic => {
+            let .Some(s) = app.find_voice(m.s.voices, key) else { return }
+            m.s.edit_voice({ mut t =>
+                t.sound = s.clone()
+                t.preset = .Some(key.clone())
+                t.eq_on = true
+            })
+        }
+        .Output(_) => {}
+    }
+}
+
+fn preset_picker(mut ui: Ui, m: app.Model, mut v: View, spot: app.Spot, a: R) needs { win.Win } {
+    let (name, changed) = preset_of(m, spot)
+    let me = sub(2, "preset", if spot is .Channel(i) { i } else { 99 })
+    if ui.picker(me, a, icons.LEVEL, if changed { m.lang.tf("{} (changed)", [name]) } else { name }, BODY) { v.sheet = .Some(preset_sheet(spot, a)) }
+}
+
+/// Preset, history and everything else that goes for the whole page. Returns the room for a title.
+fn page_head(mut ui: Ui, mut m: app.Model, mut v: View, spot: app.Spot, mut a: R, icon: str, title: str, about: str) -> R needs { win.Win } {
+    let l = m.lang
+    let b = a.top(44.0)
+    let _ = a.top(14.0)
+    let tile = b.left(44.0)
+    ui.g.round(tile, 12.0, ui.accent.a(0.14))
+    ui.g.icon(tile.mid(24.0, 24.0), icon, ui.accent)
+    let _ = b.left(14.0)
+
+    let more = b.take_right(34.0)
+    let me = id("more")
+    if ui.icon_button(me, more.mid(34.0, 34.0), icons.DOTS, false, l.t("More")) { ui.open_menu(me, r(more.right() - 250.0, more.y, 250.0, more.h), more_menu(l)) }
+    if ui.picked(me) is .Some(n) {
+        if n == 0 { paste_eq(mut ui, mut m, spot) } else if n == 1 { copy_eq(mut ui, mut m, spot) } else if n == 2 {
+            v.wish = .Some(.OpenEq(spot.clone()))
+        } else if n == 3 { v.wish = .Some(.SaveEq(spot.clone())) } else { reset(mut m, spot) }
+    }
+    let _ = b.take_right(6.0)
+    let two = !(spot is .Output(_))
+    if two {
+        let at: u64 = if m.is_b(spot) { 1 } else { 0 }
+        let ab = b.take_right(68.0).mid(68.0, 32.0)
+        if ui.segments(id("ab"), ab, ["A", "B"], mut at) { m.swap_ab(spot) }
+        let over = ui.over(ab)
+        ui.hint(ab, over, l.t("Compare two versions. B starts as a copy of A."))
+        let _ = b.take_right(8.0)
+    }
+    let redo = b.take_right(34.0).mid(34.0, 34.0)
+    let undo = b.take_right(34.0).mid(34.0, 34.0)
+    let (back, again) = (m.can_undo(spot), m.can_redo(spot))
+    ui.g.fade = if back { 1.0 } else { 0.35 }
+    if ui.icon_button(id("undo"), undo, icons.UNDO, false, l.t("Undo (Ctrl+Z)")) && back { m.undo(spot) }
+    ui.g.fade = if again { 1.0 } else { 0.35 }
+    if ui.icon_button(id("redo"), redo, icons.REDO, false, l.t("Redo (Ctrl+Y)")) && again { m.redo(spot) }
+    ui.g.fade = 1.0
+    let _ = b.take_right(10.0)
+    if two {
+        let w = (b.w * 0.45).min(230.0)
+        let at = b.take_right(w).mid(w, 34.0)
+        preset_picker(mut ui, m, mut v, spot, at)
+        let _ = b.take_right(12.0)
+    }
+    let _ = ui.g.text(r(b.x, b.y - 1.0, b.w, 27.0), title, TITLE, theme.INK, .Left)
+    let _ = ui.g.text(r(b.x, b.y + 26.0, b.w, 18.0), about, SMALL, theme.FAINT, .Left)
+    b
+}
+
+priv fn more_menu(l: app.Lang) -> Vec<Item> {
+    [
+        Item { icon: icons.IMPORT, note: "Ctrl+V", ..item(l.t("Paste equalizer")) }
+        Item { icon: icons.COPY, note: "Ctrl+C", ..item(l.t("Copy equalizer")) }
+        Item { icon: icons.FOLDER, ..item(l.t("Import from a file…")) }
+        Item { icon: icons.EXPORT, ..item(l.t("Export to a file…")) }
+        Item { icon: icons.UNDO, bad: true, ..item(l.t("Reset")) }
+    ]
+}
+
+/// Takes bands and preamp from text in Equalizer APO's format.
+pub fn take_eq(mut m: app.Model, spot: app.Spot, text: str) -> bool {
+    let .Some((bands, preamp)) = app.from_text(text) else { return false }
+    m.settle(spot)
+    let n = bands.len()
+    // the preamp in these files already makes room for the curve
+    set_eq(mut m, spot, Shape { bands: bands.clone(), preamp })
+    m.settle(spot)
+    m.say_undo(m.lang.tf("Equalizer taken over: {} bands, preamp {} dB", ["$n", signed(preamp, 1)]), .Last(spot.clone()))
+    true
+}
+
+/// The equalizer as text, in the same format.
+pub fn give_eq(m: app.Model, spot: app.Spot) -> str {
+    let e = eq_of(m, spot)
+    let all = e.bands.clone()
+    for i in 0..dsp.TONES { all.push(dsp.tone_band(i, e.tone.v)) }
+    app.to_text(all, e.preamp)
+}
+
+fn paste_eq(mut ui: Ui, mut m: app.Model, spot: app.Spot) needs { win.Win } {
+    let done = false
+    if ui.copied_text() is .Some(s) { done = take_eq(mut m, spot, s) }
+    if !done { m.warn(m.lang.t("There are no equalizer settings on the clipboard. Copy the text from AutoEq, squig.link or Equalizer APO first.")) }
+}
+
+fn copy_eq(mut ui: Ui, mut m: app.Model, spot: app.Spot) needs { win.Win } {
+    ui.copy_text(give_eq(m, spot))
+    m.say(m.lang.t("Equalizer copied as text"))
+}
+
+priv fn reset(mut m: app.Model, spot: app.Spot) {
+    m.settle(spot)
+    match spot {
+        .Channel(i) => m.s.edit_tune(i, { mut t => t = app.Tune {} })
+        .Mic => m.s.edit_voice({ mut t => t = app.VoiceTune {} })
+        .Output(dev) => {
+            if m.s.outputs.find(.Some(dev.clone())) is .Some(i) {
+                let n = m.s.outputs.v[i].current
+                let old = m.s.outputs.v[i].profiles[n].clone()
+                m.s.outputs.v[i].profiles[n] = app.Profile { name: old.name.clone(), headphones: old.headphones, tunes: old.tunes.clone() }
+            }
+        }
+    }
+    m.settle(spot)
+    m.say_undo(m.lang.t("Back to the start"), .Last(spot.clone()))
+}
+
+// ---- programs ----
+
+/// The programs of a channel. They can be dragged to another one, or moved with a click.
+fn programs(mut ui: Ui, mut m: app.Model, a: R, channel: u64) needs { win.Win } {
+    let l = m.lang
+    let mine: Vec<app.App> = []
+    for x in m.status.apps { if place_of(m, x) == channel { mine.push(x.clone()) } }
+    if mine.is_empty() {
+        let _ = ui.g.text(a.pad(8.0, 0.0), l.t("No programs"), SMALL, theme.FAINT, .Center)
+        return
+    }
+    let (x, y) = (a.x, a.y)
+    let left = mine.len()
+    for one in mine {
+        let w = (ui.g.width(app_title(l, one), SMALL) + 38.0 + if one.past is .Some(_) || one.stays { 18.0 } else { 0.0 }).min(a.w)
+        if x + w > a.right() + 0.5 && x > a.x {
+            x = a.x
+            y += 32.0
+        }
+        // the last line says how many more there are
+        if y + 28.0 > a.bottom() + 0.5 { break }
+        if y + 60.0 > a.bottom() + 0.5 && left > 1 && x + w + 44.0 > a.right() {
+            let _ = ui.g.text(r(x, y, a.right() - x, 28.0), l.tf("+{} more", ["$left"]), SMALL, theme.FAINT, .Left)
+            break
+        }
+        chip(mut ui, mut m, r(x, y, w, 28.0), one, channel)
+        left -= 1
+        x += w + 5.0
+    }
+}
+
+priv fn place_of(m: app.Model, a: app.App) -> u64 { if m.s.apps.lookup(a.key) is .Some(c) && m.s.channels[c].shown { c } else { a.channel } }
+
+/// Windows' own sounds are not a program with a name.
+priv fn app_title(l: app.Lang, a: app.App) -> str { if a.movable { a.name.clone() } else { l.t("System sounds") } }
+
+/// Why the delay is longer than usual.
+fn directly(l: app.Lang, name: str) -> str { l.tf("{} plays in Windows' fast mode, which can't be picked up on a silent device. Tizbas listens to it directly, and that takes about 35 ms longer.", [name.clone()]) }
+
+priv fn chip(mut ui: Ui, mut m: app.Model, c: R, one: app.App, channel: u64) needs { win.Win } {
+    let l = m.lang
+    let me = sub(3, one.key, 0)
+    let hit = ui.act(me, c)
+    let dragged = ui.drag is .Some(d) && d.key == one.key
+    if hit.held && ui.moved && one.movable && ui.drag is .None { ui.drag = .Some(Drag { key: one.key.clone(), label: one.name.clone(), exe: one.exe.clone(), from: channel }) }
+    let all = shown_channels(m)
+    if hit.clicked && !ui.moved && one.movable {
+        let list: Vec<Item> = [Item { head: true, ..item(l.t("Plays through")) }]
+        for i in all { list.push(Item { icon: CHANNEL_ICONS[i], mark: i == channel, ..item(channel_name(l, i)) }) }
+        ui.open_menu(me, c, list)
+    }
+    if ui.picked(me) is .Some(n) && n >= 1 && n <= all.len() { m.s.apps.insert(one.key.clone(), all[n - 1]) }
+    let k = ui.glide(me, if hit.hover { 1.0 } else { 0.0 }, 22.0)
+    ui.g.fade = if dragged { 0.3 } else if one.active { 1.0 } else { 0.6 }
+    ui.g.round(c, 8.0, theme.RAISED.mix(theme.HOVER, k))
+    let picture = r(c.x + 7.0, c.y + 6.0, 16.0, 16.0)
+    if !ui.g.program(picture, one.exe) { ui.g.icon(picture, icons.VOLUME, theme.SOFT) }
+    let b = r(c.x + 29.0, c.y, c.w - 36.0, c.h)
+    if one.past is .Some(_) || one.stays { ui.g.icon(b.take_right(16.0).mid(15.0, 15.0), icons.WARNING, theme.WARN) }
+    let _ = ui.g.text(b, app_title(l, one), SMALL, theme.INK, .Left)
+    ui.g.fade = 1.0
+    if hit.hover {
+        ui.hint(c, true, if one.past is .Some(dev) {
+            l.tf("Plays straight on {} because it chose the device itself. Set its output to “Default” in its own settings to hear it through Tizbas.", [title_of(m, dev)])
+        } else if one.stays {
+            l.t("Stays in this channel because it chose the device itself. Set its output to “Default” in its own settings to move it.")
+        } else if one.direct { directly(l, one.name) } else if one.movable { l.t("Click or drag to move it to another channel") } else { l.t("Windows' own sounds always follow the main channel") })
+    }
+}

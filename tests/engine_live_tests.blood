@@ -1,0 +1,186 @@
+/// The whole way of the sound on the real PC, without a sound: a noise far below anything anybody can hear
+/// goes into an output that isn't in use, through a channel that is turned down all the way.
+namespace engine_live_tests
+
+priv const TINY: f32 = 3e-5
+
+/// An output nobody uses. Never the one somebody is listening on.
+priv fn pick(d: audio.Devices) -> Option<str> needs { win.Win } {
+    let p = audio.Programs.new()
+    for x in d.list() {
+        if !x.output || !x.active || !(x.kind is .Headphones | .Speakers) { continue }
+        if !p.sessions(d, [x.id.clone()]).view_of().any({ s => s.active }) { return .Some(x.id.clone()) }
+    }
+    .None
+}
+
+/// Plays the noise for a while.
+priv fn hum(p: audio.Player, mut r: dsp.Rng, ms: u64) needs { win.Win } fails { win.Fault } {
+    let end = win.now() + ms * 1000000
+    let x: Vec<f32> = []
+    while win.now() < end {
+        let _ = win.wait([p.ready], 50)
+        let n = p.buffer - p.queued()?
+        x.clear()
+        for _ in 0..n {
+            let v = TINY * r.next()
+            for _ in 0..p.format.chans { x.push(v) }
+        }
+        p.write(n, x)?
+    }
+}
+
+priv fn all_the_way(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.Engine, spare: str) needs { win.Win, std.sys.Stdio, std.sys.Threads } fails { win.Fault } {
+    hub.with { h =>
+        h.chans[0].watched.set(true)
+        h.set_chan(0, dsp.StripParams { volume: 0.0, spatial_on: true })
+    }
+    let own = win.Win.own_pid()
+    let plan = audio.Plan { channels: [audio.ChannelPlan { source: .Some(spare.clone()), output: .Some(spare.clone()), programs: [(own, false)] }], latency: .Balanced }
+    // not hidden, otherwise nobody could listen to it by itself
+    let p = audio.open_player(d, spare, true, 0)?
+    p.start(p.period)?
+    let r = dsp.Rng.new(5)
+    hum(p, mut r, 200)?
+    let t = win.now()
+    e.apply(hub, plan, audio.MicPlan {})
+    std.sys.Stdio.eprintln("started in ${(win.now() - t) / 1000000} ms")
+    for _ in 0u64..12 {
+        hum(p, mut r, 100)?
+        e.tick(hub)
+    }
+    let health = e.health(spare)
+    if health is .Broken(why) { std.sys.Stdio.eprintln(why) }
+    assert(health == .Fine)
+    assert(e.health(spare) == .Fine)
+    let (delay, drops, heard, loudest) = hub.with { h =>
+        let x: Vec<f32> = Vec.filled(4800, 0.0)
+        h.chans[0].taps.before.tail(mut x)
+        let top: f32 = 0.0
+        for v in x { top = top.max(v.abs()) }
+        (h.chans[0].delay.get(), h.chans[0].drops.get(), h.chans[0].left.take(), top)
+    }
+    std.sys.Stdio.eprintln("delay $delay ms, dropouts $drops, on the way $loudest, at the end $heard")
+    assert(delay > 3.0 && delay < 120.0)
+    assert(drops == 0)
+    assert(loudest > TINY * 0.3 && loudest < TINY * 3.0)
+    assert(heard == 0.0)
+    let found = e.arrives(hub, 0, own, 1.0)
+    std.sys.Stdio.eprintln(match found { .None => "can't tell", .Some(.Missing) => "missing", .Some(.There(.None)) => "there", .Some(.There(.Some(g))) => "there at $g" })
+    if e.deaf_to(own) is .Some(why) { std.sys.Stdio.eprintln("can't listen to a program: $why") }
+    assert(found is .Some(.There(_)))
+    // heard by itself instead
+    let direct = audio.Plan { channels: [audio.ChannelPlan { source: .Some(spare.clone()), output: .Some(spare.clone()), programs: [(own, true)] }], latency: .Balanced }
+    e.apply(hub, direct, audio.MicPlan {})
+    hum(p, mut r, 700)?
+    let more = hub.with { h => (h.chans[0].delay.get(), h.chans[0].drops.get()) }
+    std.sys.Stdio.eprintln("with the program by itself: delay ${more.0} ms, dropouts ${more.1}")
+    assert(more.0 > 0.0 && more.1 == 0)
+    // a test sound, and then everything off
+    e.test_sound(hub, 0, .Some(dsp.TestSound.Noise))
+    hum(p, mut r, 300)?
+    e.test_sound(hub, 0, .None)
+    let t = win.now()
+    e.apply(hub, audio.Plan {}, audio.MicPlan {})
+    std.sys.Stdio.eprintln("stopped in ${(win.now() - t) / 1000000} ms")
+    assert(e.health(spare) == .Off)
+    p.close()
+}
+
+test "sound goes all the way and stops cleanly" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let com = win.com_begin()
+        let d = audio.Devices.new()?
+        if pick(d) is .Some(spare) {
+            let hub = std.sync.Shared.new(audio.Hub.new()?)
+            let e = audio.Engine.new(hub)
+            let done = try all_the_way(d, hub, mut e, spare)
+            e.close(hub)
+            hub.release_with { move h => h.close() }
+            if done is .Err(x) { std.sys.Stdio.eprintln(x.message()) }
+            assert(done is .Ok(_))
+        }
+        d.close()
+        if com { win.Win.com_end() }
+    } }
+}
+
+test "finds out which outputs pass sound on" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let com = win.com_begin()
+        let d = audio.Devices.new()?
+        if pick(d) is .Some(spare) {
+            let hub = std.sync.Shared.new(audio.Hub.new()?)
+            let e = audio.Engine.new(hub)
+            let t = win.now()
+            let yes = e.pass_on(hub, [(spare, Option<str>.None)])
+            std.sys.Stdio.eprintln("${yes[0]} in ${(win.now() - t) / 1000000} ms")
+            assert(yes[0])
+            e.close(hub)
+            hub.release_with { move h => h.close() }
+        }
+        d.close()
+        if com { win.Win.com_end() }
+    } }
+}
+
+/// Listens to the microphone for a moment. Only looks at the levels.
+priv fn listen_in(hub: std.sync.Shared<audio.Hub>, mut e: audio.Engine, input: str) needs { win.Win, std.sys.Stdio, std.sys.Threads } {
+    let plan = audio.MicPlan { input: .Some(input.clone()) }
+    hub.with { h => h.mic.watched.set(true) }
+    let t = win.now()
+    e.apply(hub, audio.Plan {}, plan)
+    std.sys.Stdio.eprintln("microphone started in ${(win.now() - t) / 1000000} ms")
+    for i in 0u64..12 {
+        win.Win.sleep(100)
+        e.tick(hub)
+        // the filter needs a moment to know the room, and what was before that says nothing
+        if i == 5 { hub.with { h => {
+            let _ = h.mic.input.take()
+            let _ = h.mic.output.take()
+        } } }
+    }
+    assert(e.mic_health() == .Fine)
+    let (before, after, input, output, gate, at) = hub.with { h =>
+        let x: Vec<f32> = Vec.filled(24000, 0.0)
+        h.mic.taps.before.tail(mut x)
+        let a: f32 = 0.0
+        for v in x { a += v * v }
+        h.mic.taps.after.tail(mut x)
+        let b: f32 = 0.0
+        for v in x { b += v * v }
+        (a, b, h.mic.input.take(), h.mic.output.take(), h.mic.gate_input.get(), h.mic.taps.after.last_packet())
+    }
+    std.sys.Stdio.eprintln("peak ${dsp.lin_to_db(input)} dB in, ${dsp.lin_to_db(output)} dB out, the filter took away ${10.0 * (before / after.max(1e-12)).log10()} dB, gate sees $gate dB")
+    assert(win.now() - at < 100000000)
+    assert(input > 0.0)
+    // a test recording that is thrown away
+    hub.with { h => h.set_mic_test(.Record) }
+    win.Win.sleep(300)
+    let (tape, far) = hub.with { h => (h.has_tape(), h.mic.test_at.get()) }
+    assert(tape && far > 0.02 && far < 0.08)
+    hub.with { h => h.set_mic_test(.Play) }
+    win.Win.sleep(100)
+    assert(hub.with { h => h.mic_test() == .Play && h.has_tape() })
+    hub.with { h => h.set_mic_test(.Off) }
+    e.apply(hub, audio.Plan {}, audio.MicPlan {})
+    assert(e.mic_health() == .Off)
+}
+
+test "the microphone runs" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let com = win.com_begin()
+        let d = audio.Devices.new()?
+        for x in d.list() {
+            if x.output || !x.active || x.kind != .Microphone { continue }
+            let hub = std.sync.Shared.new(audio.Hub.new()?)
+            let e = audio.Engine.new(hub)
+            listen_in(hub, mut e, x.id)
+            e.close(hub)
+            hub.release_with { move h => h.close() }
+            break
+        }
+        d.close()
+        if com { win.Win.com_end() }
+    } }
+}

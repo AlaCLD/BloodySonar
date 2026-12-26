@@ -1,0 +1,167 @@
+namespace settings_tests
+
+/// A folder of its own for a test, empty.
+priv fn temp(name: str) -> str needs { win.Win } {
+    let dir = "${win.variable("TEMP")}\\tizbas-test-${win.Win.own_pid()}-$name"
+    win.make_folder(dir)
+    "$dir\\settings.json"
+}
+
+priv fn clean_up(path: str) needs { win.Win } {
+    for end in ["json", "backup.json", "damaged.json"] { win.delete_file("${path[0..path.len() - 4]}$end") }
+    win.delete_folder(win.folder_of(path))
+}
+
+priv fn some(s: str) -> Option<str> { .Some(s.clone()) }
+
+test "saves and loads everything" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let p = temp("roundtrip")
+        let s = app.Settings {}
+        let bass = app.sounds()
+        s.channels[app.MEDIA].tune.sound = bass[1].sound.clone()
+        s.channels[app.MEDIA].tune.sound.preamp = -17.5
+        s.now_input = some("mic")
+        s.edit_voice() { mut v => v.sound.clean = 0.77 }
+        s.outputs.ids.push("dac")
+        s.outputs.v.push(app.OutputCfg { profiles: [app.Profile { name: "IEM", preamp: -5.5, tunes: app.Tunes { v: [app.Tune {}, app.Tune {}, app.Tune {}, app.Tune {}] } }] })
+        s.apps.insert("spotify.exe", app.MEDIA)
+        s.lang = .Some(.Tr)
+        s.sounds.push(app.SavedSound { name: "More bass \"ğ\"", sound: app.Sound {} })
+        s.save(p)?
+        assert(app.Settings.load(p) == s)
+        clean_up(p)
+    } }
+}
+
+test "a damaged file falls back to the backup" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let p = temp("damaged")
+        let s = app.Settings { chatmix: 0.25 }
+        s.save(p)?
+        s.chatmix = 0.5
+        s.save(p)?
+        assert(app.Settings.load(p).chatmix == 0.5)
+        win.write_file(p, std.bytes.of_str("{ \"version\": 1, \"chat"))?
+        assert(app.Settings.load(p).chatmix == 0.25)
+        clean_up(p)
+        assert(!win.file_exists(p))
+    } }
+}
+
+test "nonsense values are repaired" {
+    let s = std.json.decode<app.Settings>("{\"chatmix\": 7, \"latency\": 9, \"apps\": {\"a.exe\": 99}, \"outputs\": {\"x\": {\"profiles\": [], \"current\": 5}, \"y\": {\"profiles\": [{\"preamp\": -99, \"tunes\": []}]}}, \"channels\": [{\"volume\": -3, \"tune\": {\"sound\": {\"preamp\": 400, \"bands\": [{\"on\": true, \"kind\": \"Peak\", \"freq\": 3, \"gain\": 99, \"q\": 0}]}}}, {}, {}, {}], \"mic\": {\"listen\": true}, \"window\": [1, 2]}")?
+    s.sane()
+    assert(s.chatmix == 1.0 && s.channels[0].volume == 0.0 && s.channels[0].tune.sound.preamp == 30.0 && s.latency == 2)
+    let b = s.channels[0].tune.sound.bands[0]
+    assert(b.freq == 20.0 && b.gain == 24.0 && b.q == 0.1)
+    assert(s.apps.is_empty())
+    assert(s.outputs.v[0].profile() == app.Profile {})
+    assert(s.outputs.v[1].profile().preamp == -30.0 && s.outputs.v[1].profile().tunes.v.len() == app.CHANNELS)
+    assert(!s.mic.listen && s.window is .None)
+}
+
+test "chatmix fades one side only" {
+    let s = app.Settings {}
+    assert(s.level(app.GAME) == 1.0 && s.level(app.CHAT) == 1.0)
+    s.chatmix = 1.0
+    assert(s.level(app.GAME) == 0.0 && s.level(app.CHAT) == 1.0 && s.level(app.MEDIA) == 1.0)
+    s.chatmix = -0.5
+    assert(s.level(app.GAME) == 1.0 && s.level(app.CHAT) == 0.25)
+}
+
+test "headroom makes room for the whole curve" {
+    let s = app.Sound { headroom: true, bands: [dsp.Band.new(.Peak, 100.0, 9.0, 1.0)] }
+    let p = s.params(true, true, 1.0)
+    assert((p.eq.headroom + 9.0).abs() < 0.05)
+    assert(s.params(false, true, 1.0).eq.headroom == 0.0)
+}
+
+priv fn device(id: str, name: str, kind: audio.Kind, output: bool) -> audio.Device {
+    audio.Device { id: id.clone(), name: name.clone(), output, kind }
+}
+
+test "a profile can bring its own channel sounds" {
+    let s = app.Settings {}
+    s.meet([device("a", "Headphones (A)", .Headphones, true), device("b", "Speakers (B)", .Speakers, true)], [])
+    s.now_output = some("a")
+    s.edit_tune(app.GAME) { mut t => t.sound.preamp = 3.0 }
+    s.set_own_tunes(0, true)
+    // edits now stay with this device
+    s.edit_tune(app.GAME) { mut t => t.sound.preamp = 9.0 }
+    assert(s.tune(app.GAME).sound.preamp == 9.0)
+    s.now_output = some("b")
+    assert(s.tune(app.GAME).sound.preamp == 3.0)
+    // a channel that plays elsewhere follows the device it plays on
+    s.channels[app.GAME].output = some("a")
+    assert(s.tune(app.GAME).sound.preamp == 9.0 && s.tune(app.CHAT).sound.preamp == 0.0)
+    s.set_own_tunes(0, false)
+    assert(s.tune(app.GAME).sound.preamp == 3.0)
+}
+
+test "a device on another port keeps its profile" {
+    let s = app.Settings {}
+    s.meet([device("port1", "Speakers (USB DAC)", .Speakers, true), device("m1", "Microphone (Q)", .Microphone, false)], [])
+    s.outputs.v[0].profiles[0].preamp = -4.0
+    s.inputs.v[0].tune.sound.preamp = 11.0
+    s.prefer("port1")
+    s.mic.input = some("m1")
+    let now = [device("port2", "Speakers (2- USB DAC)", .Speakers, true), device("m2", "Microphone (3- Q)", .Microphone, false), device("other", "Speakers (Other)", .Speakers, true)]
+    s.meet(now, [])
+    let two = s.outputs.find(some("port2")) ?? 99
+    assert(s.outputs.v[two].profile().preamp == -4.0 && s.outputs.find(some("port1")) is .None && s.order.len() == 1 && s.order[0] == "port2")
+    assert(s.inputs.v[s.inputs.find(some("m2")) ?? 99].tune.sound.preamp == 11.0 && (s.mic.input.clone() ?? "") == "m2")
+    // two of the same kind plugged in at once stay apart
+    s.meet([device("port2", "Speakers (2- USB DAC)", .Speakers, true), device("port3", "Speakers (USB DAC)", .Speakers, true)], [])
+    assert(s.outputs.v[s.outputs.find(some("port2")) ?? 99].profile().preamp == -4.0)
+    assert(s.outputs.v[s.outputs.find(some("port3")) ?? 99].profile().preamp == 0.0)
+    // silent and virtual devices get no profile
+    s.meet([device("v", "Steam", .Virtual, true), device("z", "Z", .Speakers, true)], ["z"])
+    assert(s.outputs.find(some("v")) is .None && s.outputs.find(some("z")) is .None)
+}
+
+test "a profile makes the right correction" {
+    let p = app.Profile { preamp: -5.5, headroom: true }
+    assert(!p.is_plain() && app.Profile {}.is_plain())
+    p.bands.push(dsp.Band.new(.LowShelf, 105.0, 6.0, 0.7))
+    let m = p.params()
+    assert((m.headroom + 6.0).abs() < 0.3 && m.preamp == -5.5 && m.count == 1)
+}
+
+test "built-in presets are valid and unique" {
+    let keys: Vec<str> = []
+    for p in app.sounds() {
+        assert(!keys.contains(p.key))
+        keys.push(p.key.clone())
+        assert(p.sound.bands.view_of().all({ b => b.sane() == b }))
+        assert(app.peak(p.sound.bands, p.sound.tone) < 11.0)
+    }
+    for p in app.voices() {
+        assert(!keys.contains(p.key))
+        keys.push(p.key.clone())
+        assert(p.sound.bands.view_of().all({ b => b.sane() == b }))
+    }
+    assert(app.own_name("natural") == "Natural" && app.own_name("Mine") == "Mine")
+}
+
+test "texts are found" {
+    let l = app.Lang.Tr
+    assert(l.t("Off") == "Kapalı" && l.t("+{} more") == "+{} tane daha" && l.t("“{}” replaced") == "“{}” güncellendi" && l.t("No such text") == "No such text")
+    assert(app.Lang.En.t("Off") == "Off")
+    assert(l.tf("{} at {}", ["a", "b"]) == "a, b")
+    assert(l.tf("Saved as “{}”", ["ğ"]) == "“ğ” adıyla kaydedildi")
+}
+
+/// The file the Rust version left behind has to come out the same. Looks at it, changes nothing.
+test "reads the settings of the first version" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host } {
+        let p = "${win.variable("APPDATA")}\\Tizbas\\settings.json"
+        if !win.file_exists(p) { return }
+        let text = win.read_text(p)?
+        let s = std.json.decode<app.Settings>(text)?
+        assert(app.Settings.load(p) == s)
+        // for a closer look from outside
+        let copy = win.variable("TIZBAS_COPY")
+        if copy.len() > 0 { win.write_file(copy, std.bytes.of_str(std.json.format_pretty(std.json.encode(s))?))? }
+    } }
+}

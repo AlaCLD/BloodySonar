@@ -1,0 +1,103 @@
+/// Tests that look at the real PC. They only read, or play silence.
+namespace windows_tests
+
+test "a device list with both kinds" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host } {
+        let com = win.com_begin()
+        let d = audio.Devices.new()?
+        let all = d.list()
+        for x in all { std.sys.Stdio.eprintln("${if x.output { "plays  " } else { "records" }} ${if x.active { "on " } else { "off" }} ${kind_name(x.kind)} ${x.name} [${x.label} / ${x.maker}]") }
+        for role in 0u32..3 {
+            let id = d.default(true, role)
+            if id is .Some(i) { assert(all.any { x => x.id == i }) }
+        }
+        d.close()
+        if com { win.Win.com_end() }
+    } }
+}
+
+test "programs with sound" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host } {
+        let com = win.com_begin()
+        let d = audio.Devices.new()?
+        let ids: Vec<str> = []
+        for x in d.list() { if x.output && x.active { ids.push(x.id.clone()) } }
+        let p = audio.Programs.new()
+        for s in p.sessions(d, ids) { std.sys.Stdio.eprintln("${s.pid} ${if s.active { "runs" } else { "idle" }} ${if s.exe == audio.SYSTEM { "Windows" } else { p.name(s.exe) }}") }
+        let r = audio.Routes.new()?
+        r.close()
+        d.close()
+        if com { win.Win.com_end() }
+    } }
+}
+
+test "opening an output and playing silence" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host } {
+        let com = win.com_begin()
+        let d = audio.Devices.new()?
+        if d.default(true, 1) is .Some(id) {
+            let v = d.volume(id)?
+            std.sys.Stdio.eprintln("volume ${v.level()} ${v.db()} dB, muted ${v.muted()}")
+            v.close()
+            for fast in [true, false] {
+                let p = audio.Player.open(d, id, fast)?
+                std.sys.Stdio.eprintln("rate ${p.format.rate}, channels ${p.format.chans}, step ${p.period}, buffer ${p.buffer}")
+                p.start(p.period)?
+                let n: u64 = 0
+                while win.wait([p.ready], 200) is .Some(_) && n < 20 {
+                    n += 1
+                    p.write(p.buffer - p.queued()?, [])?
+                }
+                assert(n == 20)
+                p.close()
+            }
+        }
+        d.close()
+        if com { win.Win.com_end() }
+    } }
+}
+
+test "Windows says when a stream has an answer" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host } {
+        let com = win.com_begin()
+        let d = audio.Devices.new()?
+        // everything this test program plays, which is nothing
+        let r = audio.Recorder.program(win.Win.own_pid(), audio.Format {}, 3)?
+        r.start()?
+        r.close()
+        d.close()
+        if com { win.Win.com_end() }
+    } }
+}
+
+test "errors in words" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let e = win.Fault { code: -2147024894 }
+        assert(e.message().len() > 5)
+        assert(win.Fault { code: -559038737 }.message() == "0xDEADBEEF")
+        assert(win.Fault.new("hello").message() == "hello")
+    } }
+}
+
+test "text to Windows and back" {
+    for s in ["", "abc", "Şşğü ıİ", "a😀b"] { assert(win.text_of(win.wide(s)) == s) }
+}
+
+priv fn kind_name(k: audio.Kind) -> str {
+    match k { .Speakers => "speakers", .Headphones => "headphones", .Microphone => "microphone", .Display => "display", .Digital => "digital", .Virtual => "virtual", .Sonar => "sonar", .Own(n) => "own $n" }
+}
+
+test "who plays where" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host } {
+        let com = win.com_begin()
+        let d = audio.Devices.new()?
+        let p = audio.Programs.new()
+        for x in d.list() {
+            if !x.output || !x.active { continue }
+            std.sys.Stdio.eprintln("${x.name}${if (d.default(true, 1) ?? "") == x.id { " (default)" } else { "" }}")
+            for s in p.sessions(d, [x.id.clone()]) { std.sys.Stdio.eprintln("    ${s.pid} ${if s.active { "runs" } else { "idle" }} ${if s.exe == audio.SYSTEM { "Windows" } else { p.name(s.exe) }}") }
+        }
+        d.close()
+        if com { win.Win.com_end() }
+    } }
+}

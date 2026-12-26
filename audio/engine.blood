@@ -1,0 +1,564 @@
+/// Runs whatever the plan asks for and repairs what breaks.
+namespace audio
+
+/// What should be running.
+@derive(std.Eq)
+pub struct Plan {
+    pub channels: Vec<ChannelPlan> = []
+    pub latency: Latency = .Balanced
+    /// Keep outputs running even when nothing plays.
+    pub keep_awake: bool = false
+}
+
+@derive(std.Eq)
+pub struct ChannelPlan {
+    /// The silent device apps of this channel play into.
+    pub source: Option<str> = .None
+    pub output: Option<str> = .None
+    /// Programs that are listened to by themselves, and whether they are heard that way. The others are only
+    /// compared with what arrives on the silent device.
+    pub programs: Vec<(u32, bool)> = []
+}
+
+/// How a thread is doing.
+@derive(std.Eq)
+pub enum Health {
+    Off
+    Fine
+    /// Broken, will be tried again.
+    Broken(str)
+}
+
+/// Something that went wrong, and when.
+priv struct Mishap { id: str, why: str, at: u64 }
+
+const RETRY: u64 = 1_500_000_000
+
+priv struct Source { id: str, post: u64, ring: u64, format: Format, mask: u32 }
+
+/// Somebody who listens to one program by itself.
+priv struct Listener {
+    pid: u32
+    chan: u64
+    post: u64
+    ring: u64
+    format: Format
+    mask: u32
+    /// Where it sits in the channel's lane, and the number of the run this was in.
+    seat: Option<(u64, u64)>
+}
+
+/// Everything that means a restart when it changes.
+@derive(std.Eq)
+priv struct OutputKey { id: str, parts: Vec<Part>, latency: Latency, awake: bool }
+
+priv struct Output { key: OutputKey, post: u64 }
+
+pub struct Engine {
+    crew: Crew
+    sources: Vec<Option<Source>>
+    listeners: Vec<Listener>
+    outputs: Vec<Output>
+    plan: Plan
+    trouble: Vec<Mishap>
+    /// The devices the outlets belong to.
+    outlets: Vec<str>
+    // the microphone
+    voice: MicPlan
+    recorder: Option<(str, u64)>
+    cable: Option<(str, u64)>
+    /// The one who keeps the cable in step, and since when.
+    keeper: Option<(str, u64, u64)>
+    /// Nothing is left in the cable from an earlier time.
+    in_step: bool
+    ears: Option<(str, u64)>
+    voice_trouble: Option<Mishap>
+}
+
+/// What should be running for the microphone. All of them are device ids.
+@derive(std.Eq)
+pub struct MicPlan {
+    pub input: Option<str> = .None
+    /// The side of a virtual cable that sound is played into.
+    pub cable: Option<str> = .None
+    /// Its other end, if somebody has to listen there all the time to keep it in step.
+    pub end: Option<str> = .None
+    /// Where you hear yourself.
+    pub ears: Option<str> = .None
+    /// For your ears. What goes into the cable is always on the safe side.
+    pub latency: Latency = .Balanced
+}
+
+/// The most that can be left in the driver, in ns. It takes that long to hear it out.
+const LEFT: u64 = 800_000_000
+/// The outlet that belongs to the cable.
+pub const INTO_CABLE: u64 = OUTLETS - 1
+
+pub fn Engine.new(hub: std.sync.Shared<Hub>) -> Engine needs { win.Win, std.sys.Threads } {
+    let crew = Crew.new()
+    hub.with { h =>
+        // these two always belong to the microphone
+        for i in [TO_CABLE, TO_EARS] {
+            h.rings[i].reset(dsp.MIC_RATE, 1)
+            h.share_ring(i)
+        }
+    }
+    // without it there are no headphone rooms, and everything else works
+    let _ = try crew.start(hub, 0, .Rooms)
+    let sources: Vec<Option<Source>> = []
+    for _ in 0..CHANNELS { sources.push(.None) }
+    Engine {
+        crew: move crew
+        sources: move sources
+        listeners: []
+        outputs: []
+        plan: Plan {}
+        trouble: []
+        outlets: Vec.filled(OUTLETS - 1, "")
+        voice: MicPlan {}
+        recorder: .None
+        cable: .None
+        keeper: .None
+        in_step: false
+        ears: .None
+        voice_trouble: .None
+    }
+}
+
+/// Ends everything.
+pub fn Engine.close(move e: Engine, hub: std.sync.Shared<Hub>) needs { win.Win } {
+    let Engine { crew, sources: _, listeners: _, outputs: _, plan: _, trouble: _, outlets: _, voice: _, recorder: _, cable: _, keeper: _, in_step: _, ears: _, voice_trouble: _ } = e
+    crew.close(hub)
+}
+
+fn note_trouble(mut list: Vec<Mishap>, id: str, why: str, at: u64) {
+    forget(mut list, id)
+    list.push(Mishap { id: id.clone(), why: why.clone(), at })
+}
+priv fn forget(mut list: Vec<Mishap>, id: str) { list.retain { x => x.id != id } }
+priv fn may_try(list: [Mishap], id: str, t: u64) -> bool { list.all { x => x.id != id || t - x.at > RETRY } }
+
+/// How programs are called in the list of troubles, next to devices.
+priv fn name_of(pid: u32) -> str { "program $pid" }
+
+/// Where the profile and the meters of a device are. They stay when a device is unplugged or not in use.
+pub fn Engine.outlet(mut e: Engine, id: str) -> u64 {
+    for i in 0..e.outlets.len() {
+        if e.outlets[i] == id { return i }
+    }
+    // the first free one, or else one that isn't running
+    for i in 0..e.outlets.len() {
+        if e.outlets[i] == "" {
+            e.outlets[i] = id.clone()
+            return i
+        }
+    }
+    let at: u64 = 0
+    for i in 0..e.outlets.len() {
+        let runs = false
+        for o in e.outputs { runs = runs || o.key.id == e.outlets[i] }
+        if !runs { at = i }
+    }
+    e.outlets[at] = id.clone()
+    at
+}
+
+pub fn Engine.outlet_names(e: Engine) -> Vec<str> { e.outlets.clone() }
+
+/// The same for somebody who only looks.
+pub fn Engine.find_outlet(e: Engine, id: str) -> Option<u64> {
+    for i in 0..e.outlets.len() {
+        if e.outlets[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Engine.apply(mut e: Engine, hub: std.sync.Shared<Hub>, plan: Plan, voice: MicPlan) needs { win.Win, std.sys.Threads } {
+    if plan != e.plan {
+        // a changed plan deserves a fresh try right away
+        e.trouble.clear()
+        e.plan = plan.clone()
+    }
+    if voice != e.voice {
+        e.voice_trouble = .None
+        e.voice = voice.clone()
+    }
+    e.tick(hub)
+}
+
+/// Compares what runs with what should and fixes the difference. Call now and then.
+pub fn Engine.tick(mut e: Engine, hub: std.sync.Shared<Hub>) needs { win.Win, std.sys.Threads } {
+    let t = win.now()
+    for i in 0..CHANNELS { e.tend_source(hub, i, t) }
+    e.tend_listeners(hub, t)
+    e.tend_outputs(hub, t)
+    e.seat_listeners(hub)
+    e.tend_voice(hub, t)
+    hub.with { h => h.sweep() }
+}
+
+fn Engine.tend_source(mut e: Engine, hub: std.sync.Shared<Hub>, i: u64, t: u64) needs { win.Win, std.sys.Threads } {
+    let want: Option<str> = .None
+    if i < e.plan.channels.len() && e.plan.channels[i].output is .Some(_) { want = e.plan.channels[i].source.clone() }
+    if e.sources[i] is .Some(s) {
+        let ended = e.crew.finished(s.post)
+        if ended || want != .Some(s.id.clone()) {
+            let why = e.crew.stop(hub, s.post)
+            hub.with { h => h.drop_ring(s.ring) }
+            if ended && why != "" { note_trouble(mut e.trouble, s.id, why, t) }
+            e.sources[i] = .None
+        }
+    }
+    if e.sources[i] is .Some(_) { return () }
+    if want is .Some(id) {
+        if !may_try(e.trouble, id, t) { return () }
+        match try e.start_source(hub, id, i) {
+            .Ok(s) => {
+                forget(mut e.trouble, id)
+                e.sources[i] = .Some(s)
+            }
+            .Err(x) => note_trouble(mut e.trouble, id, x.message(), t)
+        }
+    }
+}
+
+fn Engine.start_source(mut e: Engine, hub: std.sync.Shared<Hub>, id: str, i: u64) -> Source needs { win.Win, std.sys.Threads } fails { win.Fault } {
+    let ring = ring_for(hub, 48000.0, 2)?
+    errdefer hub.with { h => h.drop_ring(ring) }
+    let post = e.crew.start(hub, ring, .Listen(id.clone(), i))?
+    hub.with { h => Source { id: id.clone(), post, ring, format: Format { rate: h.posts[post].rate.get(), chans: h.posts[post].chans.get().to_u64() }, mask: h.posts[post].mask.get() } }
+}
+
+priv fn ring_for(hub: std.sync.Shared<Hub>, rate: f64, chans: u64) -> u64 fails { win.Fault } {
+    match hub.with({ h => h.take_ring(rate, chans) }) {
+        .Some(i) => i
+        .None => fail win.Fault.new("too many sounds at once")
+    }
+}
+
+/// Starts and stops listening to single programs.
+fn Engine.tend_listeners(mut e: Engine, hub: std.sync.Shared<Hub>, t: u64) needs { win.Win, std.sys.Threads } {
+    let i: u64 = 0
+    while i < e.listeners.len() {
+        let l = e.listeners[i].clone()
+        let ended = e.crew.finished(l.post)
+        if !ended && e.wants_listener(l) {
+            i += 1
+            continue
+        }
+        let why = e.crew.stop(hub, l.post)
+        if ended && why != "" { note_trouble(mut e.trouble, name_of(l.pid), why, t) }
+        hub.with { h =>
+            h.leave_seat(l)
+            h.drop_ring(l.ring)
+        }
+        let _ = e.listeners.try_remove(i)
+    }
+    for c in 0..std.num.min(e.plan.channels.len(), CHANNELS) {
+        if e.sources[c].clone() is .Some(s) {
+            for p in e.plan.channels[c].programs.clone() {
+                let name = name_of(p.0)
+                if e.listeners.view_of().any({ l => l.pid == p.0 && l.chan == c }) || !may_try(e.trouble, name, t) { continue }
+                match try e.start_listener(hub, p.0, c, s.format, s.mask) {
+                    .Ok(l) => {
+                        forget(mut e.trouble, name)
+                        e.listeners.push(l)
+                    }
+                    .Err(x) => note_trouble(mut e.trouble, name, x.message(), t)
+                }
+            }
+        }
+    }
+}
+
+/// It is still in the plan, and the channel's format is the same.
+fn Engine.wants_listener(e: Engine, l: Listener) -> bool {
+    if l.chan >= e.plan.channels.len() { return false }
+    if !e.plan.channels[l.chan].programs.view_of().any({ p => p.0 == l.pid }) { return false }
+    match e.sources[l.chan] {
+        .Some(s) => s.format == l.format && s.mask == l.mask
+        .None => false
+    }
+}
+
+fn Engine.start_listener(mut e: Engine, hub: std.sync.Shared<Hub>, pid: u32, chan: u64, format: Format, mask: u32) -> Listener needs { win.Win, std.sys.Threads } fails { win.Fault } {
+    let ring = ring_for(hub, format.rate.to_f64(), format.chans)?
+    errdefer hub.with { h => h.drop_ring(ring) }
+    let post = e.crew.start(hub, ring, .Program(pid, chan, format, mask))?
+    Listener { pid, chan, post, ring, format, mask, seat: .None }
+}
+
+fn Hub.leave_seat(h: Hub, l: Listener) {
+    if l.seat is .Some((run, i)) {
+        if h.chans[l.chan].run() == run { h.chans[l.chan].seats[i].stay.set(false) }
+    }
+}
+
+/// Lets those that are heard that way into their channel, and the others out.
+fn Engine.seat_listeners(mut e: Engine, hub: std.sync.Shared<Hub>) {
+    for k in 0..e.listeners.len() {
+        let l = e.listeners[k].clone()
+        let wanted = l.chan < e.plan.channels.len() && e.plan.channels[l.chan].programs.view_of().any({ p => p.0 == l.pid && p.1 })
+        let plays = false
+        for o in e.outputs {
+            for p in o.key.parts { plays = plays || p is .Channel(c, _) && c == l.chan }
+        }
+        let safety = e.plan.latency.safety()
+        e.listeners[k].seat = hub.with { h => h.seat(l, wanted, plays, safety) }
+    }
+}
+
+fn Hub.seat(h: Hub, l: Listener, wanted: bool, plays: bool, safety: f64) -> Option<(u64, u64)> {
+    h.posts[l.post].heard.set(wanted)
+    if !wanted {
+        h.leave_seat(l)
+        return .None
+    }
+    // the lane may have been started anew
+    let run = h.chans[l.chan].run()
+    if l.seat is .Some((r, i)) {
+        if r == run { return .Some((r, i)) }
+    }
+    if !plays { return .None }
+    for i in 0..SEATS {
+        if h.chans[l.chan].seats[i].taken.get() { continue }
+        let reader = dsp.Reader.new(h.rings[l.ring], h.chans[l.chan].rate.get().to_f64(), safety)
+        h.share_ring(l.ring)
+        h.chans[l.chan].seats[i].taken.set(true)
+        h.chans[l.chan].seats[i].stay.set(true)
+        h.send(l.chan, .Guest(i, l.ring, move reader))
+        return .Some((run, i))
+    }
+    .None
+}
+
+fn Engine.tend_outputs(mut e: Engine, hub: std.sync.Shared<Hub>, t: u64) needs { win.Win, std.sys.Threads } {
+    let want: Vec<OutputKey> = []
+    for i in 0..std.num.min(e.plan.channels.len(), CHANNELS) {
+        if e.plan.channels[i].output.clone() is .Some(out) {
+            let ring: Option<u64> = match e.sources[i] { .Some(s) => .Some(s.ring), .None => .None }
+            if ring is .None && !hub.with({ h => h.is_testing(i) }) { continue }
+            let known = false
+            for k in 0..want.len() {
+                if want[k].id == out {
+                    want[k].parts.push(.Channel(i, ring))
+                    known = true
+                }
+            }
+            if !known { want.push(OutputKey { id: out, parts: [Part.Channel(i, ring)], latency: e.plan.latency, awake: e.plan.keep_awake }) }
+        }
+    }
+    let i: u64 = 0
+    while i < e.outputs.len() {
+        let post = e.outputs[i].post
+        let ended = e.crew.finished(post)
+        if !ended && want.contains(e.outputs[i].key) {
+            i += 1
+            continue
+        }
+        let why = e.crew.stop(hub, post)
+        if ended && why != "" { note_trouble(mut e.trouble, e.outputs[i].key.id, why, t) }
+        hub.with { h =>
+            for p in e.outputs[i].key.parts {
+                if p is .Channel(_, .Some(ring)) { h.drop_ring(ring) }
+            }
+        }
+        let _ = e.outputs.try_remove(i)
+    }
+    for key in want {
+        if e.outputs.view_of().any({ o => o.key == key }) || !may_try(e.trouble, key.id, t) { continue }
+        let outlet = e.outlet(key.id)
+        hub.with { h =>
+            for p in key.parts {
+                if p is .Channel(_, .Some(ring)) { h.share_ring(ring) }
+            }
+        }
+        match try e.crew.start(hub, 0, .Play(key.id.clone(), outlet, key.parts.clone(), key.latency, key.awake)) {
+            .Ok(post) => {
+                forget(mut e.trouble, key.id)
+                hub.with { h =>
+                    for p in key.parts {
+                        if p is .Channel(c, _) { h.chans[c].player.set(post.to_u32() + 1) }
+                    }
+                }
+                e.outputs.push(Output { key: key.clone(), post })
+            }
+            .Err(x) => {
+                hub.with { h =>
+                    for p in key.parts {
+                        if p is .Channel(_, .Some(ring)) { h.drop_ring(ring) }
+                    }
+                }
+                note_trouble(mut e.trouble, key.id, x.message(), t)
+            }
+        }
+    }
+}
+
+/// Whether what a program plays also arrives on the silent device of a channel, where it should have the
+/// volume `expected`.
+pub fn Engine.arrives(e: Engine, hub: std.sync.Shared<Hub>, chan: u64, pid: u32, expected: f32) -> Option<dsp.Finding> needs { win.Win } {
+    for l in e.listeners {
+        if l.pid != pid { continue }
+        return match e.sources[chan] {
+            .Some(s) => hub.with { h => dsp.arrives(h.rings[l.ring], h.rings[s.ring], expected, win.now()) }
+            .None => .None
+        }
+    }
+    .None
+}
+
+/// Why a program can't be listened to by itself.
+pub fn Engine.deaf_to(e: Engine, pid: u32) -> Option<str> {
+    let name = name_of(pid)
+    for x in e.trouble {
+        if x.id == name { return .Some(x.why.clone()) }
+    }
+    .None
+}
+
+/// Plays a test sound through a channel, or stops it.
+pub fn Engine.test_sound(mut e: Engine, hub: std.sync.Shared<Hub>, chan: u64, sound: Option<dsp.TestSound>) needs { win.Win, std.sys.Threads } {
+    match sound {
+        .Some(kind) => {
+            hub.with { h => h.chans[chan].testing.set(true) }
+            e.tick(hub)
+            hub.with { h =>
+                h.send(chan, .Sound(dsp.make_sound(kind, h.chans[chan].rate.get().to_f64())))
+                for o in e.outputs { let _ = win.Win.event_set(h.posts[o.post].nudge) }
+            }
+        }
+        .None => hub.with { h => h.chans[chan].testing.set(false) }
+    }
+}
+
+pub fn Engine.health(e: Engine, id: str) -> Health {
+    for x in e.trouble {
+        if x.id == id { return .Broken(x.why.clone()) }
+    }
+    for s in e.sources {
+        if s is .Some(s) && s.id == id { return .Fine }
+    }
+    for o in e.outputs {
+        if o.key.id == id { return .Fine }
+    }
+    .Off
+}
+
+// ---- the microphone ----
+
+priv fn matches(have: Option<str>, id: str) -> bool {
+    match have { .Some(x) => x == id, .None => false }
+}
+
+fn Engine.may_try_voice(e: Engine, id: str, t: u64) -> bool {
+    match e.voice_trouble { .Some(x) => x.id != id || t - x.at > RETRY, .None => true }
+}
+
+fn Engine.tend_voice(mut e: Engine, hub: std.sync.Shared<Hub>, t: u64) needs { win.Win, std.sys.Threads } {
+    let failed: Option<Mishap> = .None
+    if e.recorder.clone() is .Some((id, post)) {
+        let ended = e.crew.finished(post)
+        if ended || !matches(e.voice.input, id) {
+            let why = e.crew.stop(hub, post)
+            if ended { failed = .Some(Mishap { id, why, at: t }) }
+            e.recorder = .None
+        }
+    }
+    if e.voice.input.clone() is .Some(id) {
+        if e.recorder is .None && failed is .None && e.may_try_voice(id, t) {
+            match try e.crew.start(hub, 0, .Speak(id.clone())) {
+                .Ok(post) => {
+                    e.recorder = .Some((id, post))
+                    e.voice_trouble = .None
+                }
+                .Err(x) => failed = .Some(Mishap { id, why: x.message(), at: t })
+            }
+        }
+    }
+    let running = e.recorder is .Some(_)
+    let end: Option<str> = if running && e.voice.cable is .Some(_) { e.voice.end.clone() } else { .None }
+    if e.keeper.clone() is .Some((id, post, _)) {
+        let ended = e.crew.finished(post)
+        if ended || !matches(end, id) {
+            // the playing stops first, otherwise the rest of it stays in the cable
+            if ended { e.in_step = false }
+            if std.mem.replace(mut e.cable, .None) is .Some((_, player)) { let _ = e.crew.stop(hub, player) }
+            let _ = e.crew.stop(hub, post)
+            e.keeper = .None
+        }
+    }
+    if end.clone() is .Some(id) {
+        if e.keeper is .None && e.may_try_voice(id, t) {
+            match try e.crew.start(hub, 0, .Keep(id.clone())) {
+                .Ok(post) => e.keeper = .Some((id, post, win.now()))
+                .Err(x) => failed = .Some(Mishap { id, why: x.message(), at: t })
+            }
+        }
+    }
+    let ready = match (end is .None, e.keeper) {
+        (true, _) => true
+        (_, .Some((_, _, since))) => e.in_step || win.now() - since > LEFT
+        _ => false
+    }
+    if ready && end is .Some(_) { e.in_step = true }
+    let cable: Option<str> = if running { e.voice.cable.clone() } else { .None }
+    let ears: Option<str> = if running { e.voice.ears.clone() } else { .None }
+    let (now, trouble) = e.tend_plain(hub, e.cable.clone(), cable, ready, TO_CABLE, t)
+    e.cable = now
+    if trouble is .Some(_) { failed = trouble }
+    let (now, trouble) = e.tend_plain(hub, e.ears.clone(), ears, true, TO_EARS, t)
+    e.ears = now
+    if trouble is .Some(_) { failed = trouble }
+    if failed is .Some(_) { e.voice_trouble = failed }
+}
+
+/// An output that plays nothing but the microphone. Used for the cable and for hearing yourself. You hear
+/// yourself through the same device profile as everything else.
+fn Engine.tend_plain(mut e: Engine, hub: std.sync.Shared<Hub>, have: Option<(str, u64)>, want: Option<str>, may: bool, ring: u64, t: u64) -> (Option<(str, u64)>, Option<Mishap>) needs { win.Win, std.sys.Threads } {
+    if have is .Some((id, post)) {
+        if !e.crew.finished(post) && matches(want, id) { return (.Some((id.clone(), post)), .None) }
+        let _ = e.crew.stop(hub, post)
+    }
+    if want is .Some(id) {
+        if may && e.may_try_voice(id, t) {
+            let into_cable = ring == TO_CABLE
+            let outlet = if into_cable { INTO_CABLE } else { e.outlet(id) }
+            let latency = if into_cable { Latency.Cable } else { e.voice.latency }
+            return match try e.crew.start(hub, 0, .Play(id.clone(), outlet, [Part.Plain(ring, into_cable)], latency, true)) {
+                .Ok(post) => (.Some((id.clone(), post)), .None)
+                .Err(x) => (.None, .Some(Mishap { id: id.clone(), why: x.message(), at: t }))
+            }
+        }
+    }
+    (.None, .None)
+}
+
+pub fn Engine.mic_health(e: Engine) -> Health {
+    match e.voice_trouble {
+        .Some(x) => .Broken(x.why.clone())
+        .None => if e.recorder is .Some(_) { .Fine } else { .Off }
+    }
+}
+
+/// Finds out for several devices at once whether they pass on what is played into them: at the other end of a
+/// cable where one is given, otherwise where we pick it up.
+pub fn Engine.pass_on(mut e: Engine, hub: std.sync.Shared<Hub>, what: [(str, Option<str>)]) -> Vec<bool> needs { win.Win, std.sys.Threads } {
+    let posts: Vec<Option<u64>> = []
+    for w in what {
+        posts.push(match try e.crew.launch(hub, 0, .Try(w.0.clone(), w.1.clone())) { .Ok(p) => .Some(p), .Err(_) => .None })
+    }
+    let out: Vec<bool> = []
+    for p in posts {
+        out.push(match p {
+            .Some(post) => {
+                // it ends by itself, so don't tell it to stop
+                hub.with { h => { let _ = win.wait([h.posts[post].answered], win.FOREVER) } }
+                let _ = e.crew.stop(hub, post)
+                hub.with { h => h.posts[post].heard.get() }
+            }
+            .None => false
+        })
+    }
+    out
+}

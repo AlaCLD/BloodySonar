@@ -1,0 +1,611 @@
+/// The threads that move sound. One listens at every silent device apps play into, one plays at every
+/// real output, and in between every channel goes through its own strip.
+///
+/// Nothing on these threads waits for the rest of the program: settings, rooms and test sounds arrive
+/// through the hub, and whatever is no longer needed is handed back to be freed elsewhere.
+namespace audio
+
+/// Trade-off between quickness and safety from dropouts.
+@derive(Copy, std.Eq)
+pub enum Latency {
+    Low
+    Balanced
+    Safe
+    /// For a cable to other programs. Nobody notices 20 ms more on a voice, but everybody hears a gap.
+    Cable
+}
+
+fn Latency.safety(l: Latency) -> f64 {
+    match l {
+        .Low => 0.001
+        .Balanced => 0.0025
+        .Safe | .Cable => 0.008
+    }
+}
+
+/// How long nothing has to play before the output is paused, and before it lets go of the device
+/// altogether. Only then can the device, and with it the PC, go to sleep.
+const DOZE: u64 = 10_000_000_000
+const LET_GO: u64 = 60_000_000_000
+
+/// Something an output plays.
+@derive(Copy, std.Eq)
+pub enum Part {
+    /// A channel, and the buffer its programs arrive in.
+    Channel(u64, Option<u64>)
+    /// The microphone, straight out of a buffer. The flag says that dropouts count.
+    Plain(u64, bool)
+}
+
+// ---- listening ----
+
+/// Moves everything that has arrived into a buffer. True if that ended a silence.
+priv fn pour(mut rec: Recorder, ring: dsp.Ring, mut buf: Vec<f32>) -> bool needs { win.Win } fails { win.Fault } {
+    let t = win.now()
+    let woke = false
+    while rec.next(mut buf)? is .Some((n, sound)) {
+        if sound {
+            if ring.push(buf.view_of()[0..n * rec.format.chans], t) { woke = true }
+        } else {
+            ring.push_silence(n, t)
+        }
+    }
+    woke
+}
+
+fn Chan.new_run(c: Chan) -> u64 { c.runs.fetch_add(1, .AcqRel) + 1 }
+fn Chan.run(c: Chan) -> u64 { c.runs.load(.Acquire) }
+fn Chan.needs(c: Chan) -> u64 { c.room_for.load(.Acquire) }
+fn Chan.need(c: Chan, what: u64) { c.room_for.store(what, .Release) }
+
+/// Keeps the later of two times.
+fn Chan.was_heard(c: Chan, at: u64) {
+    if at > c.heard.load(.Relaxed) { c.heard.store(at, .Relaxed) }
+}
+
+priv fn room_for_packets(chans: u64) -> Vec<f32> { Vec.filled(9600 * chans, 0.0) }
+
+priv fn listen(h: Hub, post: u64, ring: u64, id: str, chan: u64) needs { win.Win } fails { win.Fault } {
+    let devices = Devices.new()?
+    defer devices.close()
+    let rec = Recorder.tap(devices, id)?
+    defer rec.close()
+    h.rings[ring].reset(rec.format.rate.to_f64(), rec.format.chans)
+    let buf = room_for_packets(rec.format.chans)
+    rec.start()?
+    h.posts[post].rate.set(rec.format.rate)
+    h.posts[post].chans.set(rec.format.chans.to_u32())
+    h.posts[post].mask.set(rec.mask)
+    h.report(post)
+    while !h.posts[post].stop.get() {
+        if win.wait([rec.ready, h.posts[post].nudge], 3000) is .None {
+            // silence, or the device is gone: asking tells the two apart
+            rec.check()?
+            continue
+        }
+        let woke = pour(mut rec, h.rings[ring], mut buf)?
+        h.chans[chan].was_heard(h.rings[ring].last_heard())
+        if woke { h.wake(chan) }
+    }
+}
+
+/// Delivers in the format of the channel's silent device. Rings when the program starts to make sound.
+priv fn listen_to_program(h: Hub, post: u64, ring: u64, pid: u32, chan: u64, format: Format, mask: u32) needs { win.Win } fails { win.Fault } {
+    let rec = Recorder.program(pid, format, mask)?
+    defer rec.close()
+    let buf = room_for_packets(format.chans)
+    rec.start()?
+    h.report(post)
+    while !h.posts[post].stop.get() {
+        // Windows keeps no more than about 30 ms, so every packet counts. But while there is only silence,
+        // a look now and then is enough.
+        let heard = h.posts[post].heard.get()
+        let _ = if heard || h.rings[ring].sounds(win.now()) { win.wait([rec.ready, h.posts[post].nudge], 1000) } else { win.wait([h.posts[post].nudge], 20) }
+        let woke = pour(mut rec, h.rings[ring], mut buf)?
+        if heard { h.chans[chan].was_heard(h.rings[ring].last_heard()) }
+        if woke {
+            h.wake(chan)
+            let _ = win.Win.event_set(h.news.sounds)
+        }
+    }
+}
+
+// ---- one channel inside an output thread ----
+
+/// Programs that are listened to by themselves arrive later by about this much, seconds. Measured on
+/// Windows 11 build 26300: 31 to 44 ms, whatever their steps are and however the listening is set up.
+const LATER: f64 = 0.036
+
+priv struct Guest { ring: u64, reader: dsp.Reader, gain: dsp.Ramp }
+
+/// What reads a buffer, and which one that is.
+priv struct Tap { ring: u64, reader: dsp.Reader }
+
+priv struct Lane {
+    chan: u64
+    /// Number of the run this is, for telling what is meant for an earlier one.
+    run: u64
+    words: Vec<u32>
+    seen: u32
+    /// One, or none if there is nothing to listen to.
+    source: Vec<Tap>
+    lift: dsp.Glide
+    strip: dsp.Strip
+    /// A convolver has been put in, and a room that has to wait.
+    has_conv: bool
+    next_room: Vec<dsp.Brir>
+    /// A test sound, stereo, and the one that replaces it.
+    sound: Vec<f32>
+    next_sound: Vec<f32>
+    at: u64
+    test_gain: dsp.Ramp
+    /// One or none for each seat.
+    guests: Vec<Vec<Guest>>
+    aside: dsp.Block
+    /// Dropouts of guests that have left.
+    past_drops: u32
+}
+
+fn Lane.new(h: Hub, chan: u64, source: Option<u64>, rate: f64, bus: u64, safety: f64) -> Lane needs { win.Win } {
+    let r = rate.to_f32()
+    let run = h.chans[chan].new_run()
+    // leftovers made for another device
+    while h.mail[chan].try_recv() is .Ok(p) { h.throw_away(move p) }
+    h.chans[chan].empty_seats()
+    let taps: Vec<Tap> = []
+    let chans: u64 = 2
+    if source is .Some(i) {
+        taps.push(Tap { ring: i, reader: dsp.Reader.new(h.rings[i], rate, safety) })
+        chans = h.rings[i].chans()
+    }
+    let guests: Vec<Vec<Guest>> = []
+    for _ in 0..SEATS { guests.push(Vec.with_capacity(1)) }
+    h.chans[chan].rate.set(rate.to_u32())
+    h.chans[chan].need((run << 40) | (chans << 32) | rate.to_u64())
+    h.request_room(chan)
+    let l = Lane {
+        chan
+        run
+        words: Vec.filled(STRIP_WORDS, 0)
+        seen: 0
+        source: move taps
+        lift: dsp.Glide.new(h.chans[chan].lift.get(), r)
+        strip: dsp.Strip.new(rate, bus)
+        has_conv: false
+        next_room: Vec.with_capacity(2)
+        sound: []
+        next_sound: []
+        at: 0
+        test_gain: dsp.Ramp.new(0.0, 0.05, r)
+        guests: move guests
+        aside: dsp.Block.new(chans)
+        past_drops: 0
+    }
+    l.follow(h)
+    l.strip.snap()
+    l
+}
+
+fn Chan.empty_seats(c: Chan) {
+    for i in 0..SEATS {
+        c.seats[i].stay.set(false)
+        c.seats[i].taken.set(false)
+    }
+}
+
+/// Something in the mail that nobody needs any more. A guest had a buffer.
+fn Hub.throw_away(h: Hub, move p: Parcel) {
+    if p is .Guest(_, ring, _) { h.drop_ring(ring) }
+    h.give_back(move p)
+}
+
+/// Takes over new settings.
+fn Lane.follow(mut l: Lane, h: Hub) {
+    if h.chans[l.chan].params.news(mut l.seen, mut l.words) { l.strip.set(read_strip(l.words)) }
+}
+
+/// Collects what others have made for this lane.
+fn Lane.collect(mut l: Lane, h: Hub) {
+    while h.mail[l.chan].try_recv() is .Ok(p) {
+        match p {
+            .Room(run, b) => {
+                if run != l.run { h.give_back(.Room(run, b)) } else {
+                    // only the last one matters
+                    while l.next_room.try_pop() is .Some(old) { h.give_back(.Room(run, old)) }
+                    l.next_room.push(b)
+                }
+            }
+            .Conv(run, c) => {
+                if run != l.run || l.has_conv { h.give_back(.Conv(run, c)) } else {
+                    h.give_back(.Conv(run, std.mem.replace(mut l.strip.conv, c)))
+                    l.has_conv = true
+                }
+            }
+            .Sound(x) => h.give_back(.Sound(std.mem.replace(mut l.next_sound, x)))
+            .Guest(seat, ring, reader) => {
+                let rate = h.chans[l.chan].rate.get().to_f32()
+                let g = Guest { ring, reader, gain: dsp.Ramp.new(0.0, 0.01, rate) }
+                g.reader.resume(h.rings[ring])
+                l.guests[seat].push(move g)
+            }
+        }
+    }
+    if l.has_conv && l.strip.conv.can_take() {
+        if l.next_room.try_pop() is .Some(b) { l.strip.conv.change(move b) }
+    }
+    let old = l.strip.conv.take_retired()
+    if !old.is_none() { h.give_back(.Room(0, move old)) }
+}
+
+fn Lane.begin(mut l: Lane, h: Hub, n: u64, t: u64) {
+    l.follow(h)
+    l.collect(h)
+    // test sounds fade out before they stop or change
+    let wanted = h.chans[l.chan].testing.get()
+    let waiting = l.next_sound.len() > 0
+    let playing = l.sound.len() > 0
+    l.test_gain.set(if wanted && !waiting && playing { 1.0 } else { 0.0 })
+    if l.test_gain.value() == 0.0 && !l.test_gain.moving() {
+        if (waiting || !wanted) && playing { h.give_back(.Sound(std.mem.replace(mut l.sound, []))) }
+        if wanted && waiting {
+            l.sound = std.mem.replace(mut l.next_sound, [])
+            l.at = 0
+        }
+    }
+    for i in 0..l.source.len() { l.source[i].reader.begin(h.rings[l.source[i].ring], n, t) }
+    for i in 0..SEATS {
+        if l.guests[i].len() > 0 { l.begin_guest(h, i, n, t) }
+    }
+}
+
+fn Lane.begin_guest(mut l: Lane, h: Hub, i: u64, n: u64, t: u64) {
+    let stay = h.chans[l.chan].seats[i].stay.get()
+    let ring = l.guests[i][0].ring
+    if !stay { l.guests[i][0].gain.set(0.0) }
+    if stay || l.guests[i][0].gain.moving() || l.guests[i][0].gain.value() > 0.0 {
+        l.guests[i][0].reader.begin(h.rings[ring], n, t)
+        // it was found in the middle of something, so it fades in the first time
+        if stay && l.guests[i][0].reader.is_playing() { l.guests[i][0].gain.set(1.0) }
+        return ()
+    }
+    l.past_drops += l.guests[i][0].reader.drops
+    if l.guests[i].try_pop() is .Some(g) {
+        let Guest { ring, reader, gain: _ } = g
+        h.drop_ring(ring)
+        h.give_back(.Guest(i, ring, reader))
+    }
+    h.chans[l.chan].seats[i].taken.set(false)
+}
+
+/// After the output was paused.
+fn Lane.resume(mut l: Lane, h: Hub) {
+    for i in 0..l.source.len() { l.source[i].reader.resume(h.rings[l.source[i].ring]) }
+    for i in 0..SEATS {
+        for j in 0..l.guests[i].len() { l.guests[i][j].reader.resume(h.rings[l.guests[i][j].ring]) }
+    }
+}
+
+fn Lane.run(mut l: Lane, h: Hub, mut src: dsp.Block, mut out: dsp.Block, len: u64, t: u64) {
+    if l.source.len() > 0 {
+        let _ = l.source[0].reader.read(mut src, len)
+        l.lift.apply(mut src, h.chans[l.chan].lift.get())
+    } else {
+        src.chans = 2
+        src.clear(len)
+    }
+    for i in 0..SEATS {
+        if l.guests[i].len() == 0 { continue }
+        let any = l.guests[i][0].reader.read(mut l.aside, len)
+        l.guests[i][0].gain.apply(mut l.aside)
+        if any {
+            for c in 0..std.num.min(src.chans, l.aside.chans) {
+                for k in 0..len { src.data[c][k] += l.aside.data[c][k] }
+            }
+        }
+    }
+    let frames = l.sound.len() / 2
+    if frames > 0 && (l.test_gain.moving() || l.test_gain.value() > 0.0) {
+        for i in 0..len {
+            let g = l.test_gain.next()
+            src.data[0][i] += l.sound[2 * l.at] * g
+            if src.chans > 1 { src.data[1][i] += l.sound[2 * l.at + 1] * g }
+            l.at = if l.at + 1 == frames { 0 } else { l.at + 1 }
+        }
+    }
+    l.strip.process(src, mut out, h.chans[l.chan].taps, h.chans[l.chan].watched.get(), t)
+}
+
+fn Lane.end(mut l: Lane, h: Hub, extra: f64) {
+    let v = std.mem.replace(mut l.strip.levels, dsp.Levels {})
+    h.chans[l.chan].show(v)
+    let delay: f64 = 0.0
+    let drops = l.past_drops
+    for i in 0..l.source.len() {
+        l.source[i].reader.end()
+        delay = delay.max(l.source[i].reader.delay())
+        drops += l.source[i].reader.drops
+    }
+    for i in 0..SEATS {
+        if l.guests[i].len() == 0 { continue }
+        l.guests[i][0].reader.end()
+        if !l.guests[i][0].reader.is_idle() { delay = delay.max(l.guests[i][0].reader.delay() + LATER) }
+        drops += l.guests[i][0].reader.drops
+    }
+    if l.source.len() > 0 {
+        h.chans[l.chan].delay.set(((delay + extra) * 1000.0).to_f32())
+        h.chans[l.chan].drops.set(drops)
+    }
+}
+
+fn Chan.show(c: Chan, v: dsp.Levels) {
+    c.left.raise(v.left)
+    c.right.raise(v.right)
+    c.limited.raise(v.limited)
+    c.held.raise(v.held)
+    c.smart.set(v.smart)
+}
+
+/// When there was last something to play.
+fn Lane.last_sound(l: Lane, h: Hub, t: u64) -> u64 {
+    if l.sound.len() > 0 || h.chans[l.chan].testing.get() { return t }
+    let last: u64 = 0
+    for s in l.source { last = std.num.max(last, h.rings[s.ring].last_heard()) }
+    for i in 0..SEATS {
+        for g in l.guests[i] { last = std.num.max(last, h.rings[g.ring].last_heard()) }
+    }
+    last
+}
+
+/// The thread ends, and the meters go down.
+fn Lane.close(move l: Lane, h: Hub) {
+    for i in 0..SEATS {
+        for g in l.guests[i] { h.drop_ring(g.ring) }
+    }
+    h.chans[l.chan].left.set(0.0)
+    h.chans[l.chan].right.set(0.0)
+    h.chans[l.chan].delay.set(0.0)
+}
+
+/// Something that plays as it is: the microphone.
+priv struct Plain { ring: u64, reader: dsp.Reader, fold: [[f32; 8]; 8], counts: bool, counted: u32 }
+
+// ---- an output ----
+
+/// Sleeps for a few milliseconds with much finer steps than usual.
+priv fn sleep_until_shortly_before(timer: u64, seconds: f64) needs { win.Win } {
+    if timer != 0 && win.Win.timer_set(timer, [-((seconds * 1e7).to_i64())], 0, 0, 0, 0) != 0 { let _ = win.Win.wait(timer, 100) }
+}
+
+priv struct Cast { lanes: Vec<Lane>, plain: Vec<Plain> }
+
+fn Cast.last_sound(c: Cast, h: Hub, t: u64) -> u64 {
+    let last: u64 = 0
+    for l in c.lanes { last = std.num.max(last, l.last_sound(h, t)) }
+    for p in c.plain { last = std.num.max(last, h.rings[p.ring].last_packet()) }
+    last
+}
+
+priv fn play(h: Hub, post: u64, id: str, outlet: u64, parts: [Part], latency: Latency, awake: bool) needs { win.Win } fails { win.Fault } {
+    let devices = Devices.new()?
+    defer devices.close()
+    // short steps are for quickness, long ones have more room behind them
+    let fast = latency != .Cable
+    let p = Player.open(devices, id, fast)?
+    let held = true
+    defer { if held { p.close() } }
+    let rate = p.format.rate.to_f64()
+    let chans = p.format.chans
+    let bus = std.num.min(std.num.max(chans, 2), dsp.MAX_CH)
+    let safety = latency.safety()
+    let cast = Cast { lanes: [], plain: [] }
+    for x in parts {
+        match x {
+            .Channel(c, ring) => cast.lanes.push(Lane.new(h, c, ring, rate, bus, safety))
+            .Plain(ring, counts) => cast.plain.push(Plain { ring, reader: dsp.Reader.new(h.rings[ring], rate, safety), fold: dsp.mix_matrix(h.rings[ring].chans(), bus), counts, counted: 0 })
+        }
+    }
+    defer { while cast.lanes.try_pop() is .Some(l) { l.close(h) } }
+    let master = dsp.Master.new(rate)
+    let words: Vec<u32> = Vec.filled(EQ_WORDS, 0)
+    let seen: u32 = 0
+    if h.outlets[outlet].params.news(mut seen, mut words) { master.set(read_eq(words)) }
+    master.snap()
+    h.outlets[outlet].rate.set(p.format.rate)
+    let src = dsp.Block.new(2)
+    let out = dsp.Block.new(bus)
+    let mix = dsp.Block.new(bus)
+    let raw: Vec<f32> = Vec.filled(p.buffer.to_u64() * chans, 0.0)
+    let fade = dsp.Ramp.new(0.0, 0.015, rate.to_f32())
+    fade.set(1.0)
+
+    let step = p.period
+    let period = step.to_f64() / rate
+    // what stays queued in the device on top of the piece being played
+    let lead = if latency is .Safe | .Cable { step * 2 } else { step }
+    let timer = win.Win.timer_new(0, 0, 2, 0x1F0003)
+    defer { if timer != 0 { let _ = win.Win.close(timer) } }
+    // waiting until shortly before the device needs the next piece means fresher sound
+    let hold = if latency == .Low && period > 0.006 { period - 0.0032 } else { 0.0 }
+    let extra = lead.to_f64() / rate + master.latency().to_f64() / rate - hold + 0.0025
+
+    p.start(lead)?
+    h.report(post)
+    let last = win.now()
+    let quiet_since = last
+    while true {
+        if win.wait([p.ready], 500) is .None {
+            // no beat for half a second: gone, or just slow to start
+            let _ = p.queued()?
+            if h.posts[post].stop.get() { return () }
+            continue
+        }
+        if hold > 0.0 { sleep_until_shortly_before(timer, hold) }
+        let t = win.now()
+        if (t - last).to_f64() > period * 1.9e9 {
+            h.outlets[outlet].late.add(1)
+            // if it has run dry once, it will again
+            if latency == .Cable && (t - last).to_f64() > lead.to_f64() / rate * 1e9 {
+                lead = std.num.max(std.num.min(lead + step, if p.buffer > step { p.buffer - step } else { 0 }), lead)
+            }
+        }
+        last = t
+        if h.posts[post].stop.get() { fade.set(0.0) }
+        let queued = p.queued()?
+        let n = std.num.min(if lead > queued { lead - queued } else { 0 }, p.buffer - queued).to_u64()
+        if n > 0 {
+            if h.outlets[outlet].params.news(mut seen, mut words) { master.set(read_eq(words)) }
+            let tapping = h.outlets[outlet].watched.get()
+            for i in 0..cast.lanes.len() { cast.lanes[i].begin(h, n, t) }
+            for i in 0..cast.plain.len() { cast.plain[i].reader.begin(h.rings[cast.plain[i].ring], n, t) }
+            let at: u64 = 0
+            while at < n {
+                let len = std.num.min(dsp.CHUNK, n - at)
+                mix.clear(len)
+                for i in 0..cast.lanes.len() {
+                    cast.lanes[i].run(h, mut src, mut out, len, t)
+                    for c in 0..bus {
+                        for k in 0..len { mix.data[c][k] += out.data[c][k] }
+                    }
+                }
+                for i in 0..cast.plain.len() {
+                    if !cast.plain[i].reader.read(mut src, len) { continue }
+                    for o in 0..bus {
+                        for c in 0..src.chans {
+                            let g = cast.plain[i].fold[o][c]
+                            if g == 0.0 { continue }
+                            for k in 0..len { mix.data[o][k] += src.data[c][k] * g }
+                        }
+                    }
+                }
+                fade.apply(mut mix)
+                master.process(mut mix, h.outlets[outlet].taps, tapping, t)
+                interleave(mix, mut raw, at * chans, chans)
+                at += len
+            }
+            p.write(n.to_u32(), raw.view_of()[0..n * chans])?
+            for i in 0..cast.lanes.len() { cast.lanes[i].end(h, extra) }
+            for i in 0..cast.plain.len() {
+                cast.plain[i].reader.end()
+                let drops = cast.plain[i].reader.drops
+                if cast.plain[i].counts { h.mic.drops.add(drops - cast.plain[i].counted) }
+                cast.plain[i].counted = drops
+            }
+            let v = std.mem.replace(mut master.levels, dsp.Levels {})
+            h.outlets[outlet].show(v)
+        }
+        if fade.value() == 0.0 && !fade.moving() && h.posts[post].stop.get() {
+            // let what is queued play out, so the end isn't cut off
+            win.Win.sleep((period * 1500.0).to_u32() + 1)
+            return ()
+        }
+
+        // a running output keeps the PC from going to sleep, so stop it when there is nothing to play
+        quiet_since = std.num.max(quiet_since, cast.last_sound(h, t))
+        if !awake && dsp.less(t, quiet_since) > DOZE {
+            p.stop()
+            // forget wake-up calls from long ago, then make sure none came in just now
+            let _ = win.wait([h.posts[post].nudge], 0)
+            h.outlets[outlet].asleep.set(true)
+            let before = (p.format, p.period)
+            while !h.posts[post].stop.get() && cast.last_sound(h, t) <= quiet_since {
+                // someone wakes us when sound arrives; look around now and then in case the device is gone
+                if win.wait([h.posts[post].nudge], if held { 5000 } else { 60_000 }) is .Some(_) { break }
+                if held {
+                    let _ = p.queued()?
+                    if win.now() - t > LET_GO - DOZE {
+                        held = false
+                        p.close()
+                    }
+                }
+            }
+            h.outlets[outlet].asleep.set(false)
+            if h.posts[post].stop.get() { return () }
+            for i in 0..cast.lanes.len() { cast.lanes[i].resume(h) }
+            for i in 0..cast.plain.len() { cast.plain[i].reader.resume(h.rings[cast.plain[i].ring]) }
+            if !held {
+                p = Player.open(devices, id, fast)?
+                held = true
+            }
+            // set to another format while we slept: everything has to be built anew
+            if p.format != before.0 || p.period != before.1 { return () }
+            p.start(lead)?
+            quiet_since = win.now()
+            last = quiet_since
+        }
+    }
+}
+
+fn Outlet.show(o: Outlet, v: dsp.Levels) {
+    o.left.raise(v.left)
+    o.right.raise(v.right)
+    o.limited.raise(v.limited)
+    o.held.raise(v.held)
+}
+
+priv fn interleave(b: dsp.Block, mut to: [f32], from: u64, chans: u64) {
+    if chans == 1 {
+        for i in 0..b.len { to[from + i] = (b.data[0][i] + b.data[1][i]) * 0.5 }
+        return ()
+    }
+    for c in 0..chans {
+        if c < b.chans {
+            for i in 0..b.len { to[from + i * chans + c] = b.data[c][i] }
+        } else {
+            for i in 0..b.len { to[from + i * chans + c] = 0.0 }
+        }
+    }
+}
+
+// ---- rooms ----
+
+/// Works out new headphone rooms. That takes a while, so it has a thread of its own.
+priv fn build_rooms(h: Hub, post: u64) needs { win.Win } {
+    // the run each channel last got its convolver for
+    let served: [u64; 4] = [0; 4]
+    h.report(post)
+    while !h.posts[post].stop.get() {
+        let _ = win.wait([h.rooms_call, h.posts[post].nudge], win.FOREVER)
+        // a dragged slider asks many times; only the last one matters
+        let todo = h.rooms.swap(0, .AcqRel)
+        for i in 0..CHANNELS {
+            if (todo >> i.to_u32()) & 1 == 0 || !h.chans[i].wants_room.get() { continue }
+            let what = h.chans[i].needs()
+            if what == 0 { continue }
+            let run = what >> 40
+            let chans = (what >> 32) & 0xFF
+            let rate = (what & 0xFFFFFFFF).to_f64()
+            let b = dsp.Brir.build(h.chans[i].shape(), chans, rate)
+            // the output may have been restarted for another format in the meantime
+            if h.chans[i].needs() != what { continue }
+            if served[i] == what {
+                h.send(i, .Room(run, move b))
+            } else {
+                let conv = dsp.Convolver.new(chans, rate)
+                conv.change(move b)
+                h.send(i, .Conv(run, move conv))
+                served[i] = what
+            }
+        }
+    }
+}
+
+// ---- trying out a device ----
+
+/// Whether a device passes sound on, with some patience.
+priv fn try_out(id: str, end: Option<str>) -> bool needs { win.Win } {
+    let devices = Devices.new() catch { _ => return true }
+    defer devices.close()
+    // a device that was switched on just now needs a moment
+    let late = win.now() + 1_500_000_000
+    while true {
+        match try passes_on(devices, id, end, 800) {
+            .Ok(yes) => return yes
+            .Err(_) => {
+                // nobody can use a silent device that doesn't open; what is wrong with a cable is found out later
+                if win.now() >= late { return end is .Some(_) }
+                win.Win.sleep(50)
+            }
+        }
+    }
+    true
+}

@@ -1,0 +1,142 @@
+/// The icon in the notification area, and its menu.
+namespace ui
+
+pub struct Tray {
+    window: u64
+    /// In grey and in colour.
+    icons: [u64; 2]
+    state: Option<(bool, str)> = .None
+    there: bool = false
+}
+
+/// Makes an icon Windows can use from the pixels of the logo.
+fn picture(size: u64, lit: bool) -> u64 needs { win.Win } {
+    let px = mark(size, lit, false)
+    let n = size.to_i32()
+    let bits: u64 = 0
+    let color = win.Win.bitmap_new(0, [40, size.to_u32(), (0 - n).to_u32(), 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0], 0, mut bits, 0, 0)
+    if color == 0 { return 0 }
+    let _ = win.Win.put_bytes(bits, px, px.len())
+    let mask = win.Win.bitmap_mask(n, n, 1, 1, 0)
+    let icon = win.Win.icon_make([1, 0, mask, color])
+    let _ = win.Win.drawn_end(color)
+    let _ = win.Win.drawn_end(mask)
+    icon
+}
+
+/// Writes a text of at most `room` characters, with the zero at its end.
+fn put_text(mut to: [u8], at: u64, room: u64, s: str) {
+    let w = win.wide(s)
+    // `wide` ends with a zero already
+    let n = std.num.min(w.len() - 1, room - 1)
+    for i in 0..n { win.put16(mut to, at + i * 2, w[i]) }
+    win.put16(mut to, at + n * 2, 0)
+}
+
+// Where things are in what Windows wants to know about an icon.
+const ABOUT: u64 = 976
+const ABOUT_TIP: u64 = 40
+const ABOUT_TEXT: u64 = 304
+const ABOUT_TITLE: u64 = 820
+
+pub fn Tray.new(window: u64) -> Tray needs { win.Win } {
+    let size = std.num.max(win.Win.metric_at(49, win.Win.dpi_system()), 16).to_u64()
+    Tray { window, icons: [picture(size, false), picture(size, true)] }
+}
+
+priv fn Tray.about(t: Tray) -> Vec<u8> {
+    let d = Vec.zeroed_u8(ABOUT)
+    win.put32(mut d, 0, ABOUT.to_u32())
+    win.put32(mut d, 8, t.window.to_u32())
+    win.put32(mut d, 12, (t.window >> 32).to_u32())
+    win.put32(mut d, 16, 1)
+    d
+}
+
+/// Shows the icon, or changes it. Cheap if nothing is new.
+pub fn Tray.show(mut t: Tray, lit: bool, tip: str) needs { win.Win } {
+    let state: Option<(bool, str)> = .Some((lit, tip.clone()))
+    if t.there && t.state == state { return }
+    t.state = state
+    let d = t.about()
+    // the message, the picture and the text, also when the mouse rests on it
+    win.put32(mut d, 20, 0x87)
+    win.put32(mut d, 24, win.FROM_ICON)
+    let icon = t.icons[flag(lit)]
+    win.put32(mut d, 32, icon.to_u32())
+    win.put32(mut d, 36, (icon >> 32).to_u32())
+    put_text(mut d, ABOUT_TIP, 128, tip)
+    if t.there && win.Win.icon_notify(1, d) != 0 { return }
+    t.there = win.Win.icon_notify(0, d) != 0
+    win.put32(mut d, 816, 4)
+    let _ = win.Win.icon_notify(4, d)
+}
+
+/// The taskbar was started anew and has forgotten all icons.
+pub fn Tray.again(mut t: Tray) needs { win.Win } {
+    t.there = false
+    if t.state is .Some(s) {
+        let (lit, tip) = (s.0, s.1.clone())
+        t.state = .None
+        t.show(lit, tip)
+    }
+}
+
+/// A message next to the icon.
+pub fn Tray.say(t: Tray, title: str, text: str) needs { win.Win } {
+    let d = t.about()
+    win.put32(mut d, 20, 0x10)
+    // with our own icon, without a sound, and not while the user does not want to be disturbed
+    win.put32(mut d, 948, 0x94)
+    put_text(mut d, ABOUT_TITLE, 64, title)
+    put_text(mut d, ABOUT_TEXT, 256, text)
+    let _ = win.Win.icon_notify(1, d)
+}
+
+pub fn Tray.close(t: Tray) needs { win.Win } {
+    if t.there { let _ = win.Win.icon_notify(2, t.about()) }
+    for i in t.icons { let _ = win.Win.icon_end(i) }
+}
+
+/// What can be chosen in the menu of the icon.
+@derive(std.Eq, Show)
+pub enum Do { Open, Power, Output(str), Profile(u64), Mute, Quit }
+
+/// A line in the menu. Without text it is a gap.
+pub struct Line {
+    pub text: str = ""
+    pub act: Option<Do> = .None
+    pub mark: bool = false
+    pub main: bool = false
+    pub sub: Vec<Line> = []
+}
+
+/// Fills a menu. The number of a line is its place in `acts`, counted from 1.
+fn fill(menu: u64, lines: [Line], mut acts: Vec<Do>) needs { win.Win } {
+    for l in lines {
+        // a single & would underline the next letter
+        let text = win.wide(l.text.replace("&", "&&"))
+        if !l.sub.is_empty() {
+            let inner = win.Win.menu_new()
+            fill(inner, l.sub, mut acts)
+            let _ = win.Win.menu_add(menu, 0x10, inner, text)
+        } else if l.act is .Some(act) {
+            acts.push(act.clone())
+            let _ = win.Win.menu_add(menu, if l.mark { 8 } else { 0 }, acts.len(), text)
+            if l.main { let _ = win.Win.menu_main(menu, acts.len().to_u32(), 0) }
+        } else { let _ = win.Win.menu_add(menu, 0x800, 0, text) }
+    }
+}
+
+/// Lets menus follow Windows' dark mode. Windows offers this only by number, so nothing happens if
+/// a later version should no longer have it.
+pub fn dark_menus() needs { win.Win } {
+    let dll = win.Win.library(win.wide("uxtheme.dll"), 0, 0x800)
+    if dll == 0 { return }
+    let set = win.Win.library_find(dll, 135)
+    let refresh = win.Win.library_find(dll, 136)
+    if set != 0 && refresh != 0 {
+        let _ = win.Win.f_i(set, 1)
+        win.Win.f_do(refresh)
+    }
+}

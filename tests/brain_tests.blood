@@ -1,0 +1,104 @@
+/// The brain with a make-believe Windows, and the real Windows with nothing but looking.
+namespace app
+
+/// Waits until the brain says something that is `good`.
+fn hears(b: Brain, good: |Status| -> bool) -> bool needs { win.Win } {
+    for _ in 0u64..80 {
+        if good(b.status()) { return true }
+        let _ = win.wait([b.told], 50)
+    }
+    false
+}
+
+/// What the window does during a short life. Says what didn't work.
+fn use_brain(move b: Brain) -> str needs { win.Win } {
+    let said = ""
+    b.send(.Eyes(Eyes { window: true }))
+    b.send(.Power(true))
+    if !hears(b, { s => s.on && is_it(s.output, "dac") }) { said = "$said not on," }
+    b.send(.Volume(Volume { level: 0.5 }))
+    if !hears(b, { s => near(s.volume.level, 0.5) }) { said = "$said volume," }
+    let s = settings()
+    s.order = ["headset"]
+    b.send(.Settings(s))
+    if !hears(b, { s => is_it(s.output, "headset") }) { said = "$said settings," }
+    if b.take_news().is_empty() { said = "$said no news," }
+    b.send(.Own(.Asking(true)))
+    if !hears(b, { s => s.job is .Some(.Asking(true)) }) { said = "$said job," }
+    b.send(.Own(.Done { add: true, trouble: .Some(.Refused) }))
+    if !hears(b, { s => s.job is .None }) { said = "$said job done," }
+    b.send(.Quit)
+    if !hears(b, { _ => b.is_done() }) { said = "$said quit," }
+    b.close()
+    said
+}
+
+test "the brain does what the window says and tells what happens" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        let b = Brain.new()?
+        let f = std.sync.Mutex.new(move pc())
+        let said = "no thread"
+        let t = std.sys.Thread.spawn(move b.share(), std.sys.Thread.Options {}, { move x => use_brain(move x) })
+        match move t {
+            .Ok(h) => {
+                provide { World.Fake(f) } { b.think(settings(), false) }
+                said = h.join()
+            }
+            .Err(e) => e.arg.close()
+        }
+        b.close()
+        let end = std.sync.Mutex.into_inner(move f)
+        if said != "" { std.sys.Stdio.eprintln(said) }
+        assert(said == "")
+        assert(!end.memory.on && !end.is_active("steam"))
+    } }
+}
+
+/// Only looks. Whoever uses this PC may be listening to something.
+fn look_around() needs { World, win.Win, std.sys.Stdio } {
+    let t = win.now()
+    let all = World.devices()
+    assert(!all.is_empty())
+    let ids: Vec<str> = []
+    for d in all { if d.active { ids.push(d.id.clone()) } }
+    for i in 0..ROLES {
+        let (out, input) = (World.default(true, i), World.default(false, i))
+        std.sys.Stdio.eprintln("role $i: ${called(out)} ${called(input)}")
+        assert(if out is .Some(id) { is_active(all, id) } else { true })
+    }
+    for d in all {
+        if !d.active || !d.output { continue }
+        let .Some(v) = World.volume(d.id) else { continue }
+        std.sys.Stdio.eprintln("${d.name}: ${v.level} ${World.volume_db(d.id)} dB, muted ${v.muted}, own ${World.own_volume(d.id).0}, can be fast ${World.can_be_fast(d.id)}, is fast ${World.is_fast(d.id)}")
+        assert(v.level >= 0.0 && v.level <= 1.0)
+    }
+    let list = World.sessions(ids)
+    for s in list { if s.active { std.sys.Stdio.eprintln("${World.name(s.exe)} on ${World.route(s.pid)}, started by ${World.origins(s.pid).len()} others") } }
+    std.sys.Stdio.eprintln("copies: ${World.copies(ids).len()}, Sonar runs: ${World.sonar_runs()}, is on: ${sonar_is_on(all, list, [])}, own driver: ${audio.possible()}, own devices: ${audio.own_there(all).0}")
+    assert(World.origins(World.own_pid()).len() > 0)
+    World.watch(ids, ids)
+    World.watch([], [])
+    std.sys.Stdio.eprintln("all of that took ${(win.now() - t) / 1000000} ms")
+}
+
+test "the real Windows can be asked everything" {
+    provide { std.Unsafe } { provide { win.Win, std.sys.Host, std.sys.Threads.Live } {
+        assert(win.variable("TIZBAS_FOLDER") != "")
+        let com = win.com_begin()
+        let hub = std.sync.Shared.new(audio.Hub.new()?)
+        let bell = hub.with { h => h.news }
+        let r = try Real.new(hub, bell)
+        let ok = r is .Ok(_)
+        match move r {
+            .Ok(x) => {
+                let real = std.sync.Mutex.new(move x)
+                provide { World.Live(real, hub) } { look_around() }
+                std.sync.Mutex.into_inner(move real).close(hub)
+            }
+            .Err(_) => {}
+        }
+        hub.release_with { move h => h.close() }
+        assert(ok)
+        if com { win.Win.com_end() }
+    } }
+}

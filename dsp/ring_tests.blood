@@ -1,0 +1,15 @@
+/// What is left in the buffer between the threads.
+namespace dsp
+
+test "the newest sound can be looked at from the first moment on" {
+    let r = Ring.new(48000.0, 1)
+    let out: Vec<f32> = Vec.filled(64, 9.0)
+    r.tail(mut out)
+    assert(out[0] == 0.0 && out[63] == 0.0)
+    let _ = r.push([0.25, 0.5, 0.75], 1)
+    r.tail(mut out)
+    assert(out[60] == 0.0 && out[61] == 0.25 && out[63] == 0.75)
+    for i in 0u64..100 { let _ = r.push([i.to_f32()], 2 + i) }
+    r.tail(mut out)
+    assert(out[0] == 36.0 && out[63] == 99.0)
+}

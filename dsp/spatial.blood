@@ -1,0 +1,506 @@
+/// Speakers in a room, heard through headphones.
+///
+/// Headphones play each channel straight into one ear, so everything sits inside your head. Here
+/// every channel becomes a loudspeaker at a spot around you. How sound bends around a head comes
+/// from the exact solution for a rigid sphere (Duda & Martens, 1998), and the room is a set of wall
+/// reflections, each arriving from its own direction.
+///
+/// For real speakers there is a different trick: each ear also hears the opposite speaker, and
+/// cancelling part of that leak makes the stage wider than the speakers are.
+namespace dsp
+
+@derive(Copy, std.Eq, Show)
+pub struct RoomShape {
+    /// Angle of the front speakers from straight ahead, in degrees.
+    pub width: f32
+    /// How much of the room you hear, 0 to 1.
+    pub room: f32
+    /// How far away the speakers are, 0 to 1.
+    pub distance: f32
+}
+
+@derive(Copy)
+priv struct C64 { re: f64, im: f64 }
+
+priv fn cx(re: f64, im: f64) -> C64 { C64 { re, im } }
+priv fn cmul(a: C64, b: C64) -> C64 { cx(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re) }
+priv fn cdiv(a: C64, b: C64) -> C64 {
+    let d = b.re * b.re + b.im * b.im
+    cx((a.re * b.re + a.im * b.im) / d, (a.im * b.re - a.re * b.im) / d)
+}
+priv fn cadd(a: C64, b: C64) -> C64 { cx(a.re + b.re, a.im + b.im) }
+priv fn csub(a: C64, b: C64) -> C64 { cx(a.re - b.re, a.im - b.im) }
+priv fn ck(a: C64, k: f64) -> C64 { cx(a.re * k, a.im * k) }
+priv fn cabs(a: C64) -> f64 { std.f64.hypot(a.re, a.im) }
+
+const HEAD: f64 = 0.0875
+const SOUND: f64 = 343.0
+
+/// Pressure at a point on a rigid sphere, compared with the same spot without the sphere.
+/// `x` is the cosine of the angle between the source and that point.
+priv fn sphere(x: f64, distance: f64, freq: f64) -> C64 {
+    let mu = 2.0 * PI * freq * HEAD / SOUND
+    let rho = distance / HEAD
+    let one = cx(1.0, 0.0)
+    let zr = cdiv(one, cx(0.0, mu * rho))
+    let za = cdiv(one, cx(0.0, mu))
+    let qr2 = zr
+    let qr1 = cmul(zr, csub(one, zr))
+    let qa2 = za
+    let qa1 = cmul(za, csub(one, za))
+    let p2: f64 = 1.0
+    let p1 = x
+    let sum = cdiv(zr, cmul(za, csub(za, one)))
+    let za2 = cadd(csub(ck(cmul(za, za), 2.0), ck(za, 2.0)), one)
+    let term = cdiv(ck(cmul(zr, csub(zr, one)), 3.0 * x), cmul(za, za2))
+    sum = cadd(sum, term)
+    let old: f64 = 1.0
+    let new = cabs(term) / cabs(sum).max(1e-300)
+    let m: f64 = 2.0
+    while (old > 1e-7 || new > 1e-7) && m < 200.0 {
+        let k = 2.0 * m - 1.0
+        let qr = cadd(ck(cmul(zr, qr1), -k), qr2)
+        let qa = cadd(ck(cmul(za, qa1), -k), qa2)
+        let p = (k * x * p1 - (m - 1.0) * p2) / m
+        term = cdiv(ck(qr, (2.0 * m + 1.0) * p), csub(ck(cmul(za, qa), m + 1.0), qa1))
+        sum = cadd(sum, term)
+        m += 1.0
+        qr2 = qr1
+        qr1 = qr
+        qa2 = qa1
+        qa1 = qa
+        p2 = p1
+        p1 = p
+        old = new
+        new = cabs(term) / cabs(sum).max(1e-300)
+    }
+    // rho * e^(-i mu) * sum / (i mu), turned around because the paper counts time the other way
+    let h = cdiv(ck(cmul(cx(mu.cos(), -mu.sin()), sum), rho), cx(0.0, mu))
+    cx(h.re, -h.im)
+}
+
+const TAPS: u64 = 256
+const DIRECTIONS: u64 = 36
+/// How many times a sound has bounced: straight, once, twice, three times.
+const BOUNCES: u64 = 4
+
+/// The ear's response to every direction, ready to be dropped into the room.
+priv struct Ears {
+    /// One response of `TAPS` samples for each number of bounces and direction.
+    table: Vec<f32>
+    rate: f64
+    eq: Vec<f64>
+    fft: RealFft
+}
+
+/// The ears sit slightly behind the middle of the head.
+const EAR_ANGLE: f64 = 100.0
+
+priv fn radians(deg: f64) -> f64 { deg * PI / 180.0 }
+
+/// Which way an ear points, to the right and to the front.
+priv fn ear_x(right: bool) -> f64 {
+    let s = radians(EAR_ANGLE).sin()
+    if right { s } else { -s }
+}
+priv fn ear_y() -> f64 { radians(EAR_ANGLE).cos() }
+
+priv fn ears_new(rate: f64) -> Ears {
+    // Evens out the tone of ordinary front speakers, so switching this on moves the sound
+    // instead of recolouring it.
+    let eq: Vec<f64> = []
+    for k in 0..TAPS / 2 + 1 {
+        let f = (k.to_f64() * rate / TAPS.to_f64()).max(20.0)
+        let e: f64 = 0.0
+        for right in [true, false] {
+            e += sq(cabs(sphere(radians(30.0).sin() * ear_x(right) + radians(30.0).cos() * ear_y(), 1.6, f)))
+        }
+        eq.push((2.0 / e).sqrt())
+    }
+    let ears = Ears { table: [], rate, eq: move eq, fft: RealFft.new(TAPS) }
+    for b in 0..BOUNCES {
+        for s in 0..=DIRECTIONS {
+            let h = impulse(mut ears, (s.to_f64() * PI / DIRECTIONS.to_f64()).cos(), 1.6, b.to_f64(), 0.0)
+            for v in h { ears.table.push(v) }
+        }
+    }
+    ears
+}
+
+/// `rear` (0 to 1) adds the ear flap's shadow for sounds from behind.
+priv fn impulse(mut e: Ears, x: f64, distance: f64, bounces: f64, rear: f64) -> Vec<f32> {
+    let bins = TAPS / 2 + 1
+    let spec: Vec<C32> = Vec.with_capacity(bins)
+    // room for the near ear, which hears the sound before the middle of the head would
+    let lead: f64 = 0.0004
+    for k in 0..bins {
+        let real = k.to_f64() * e.rate / TAPS.to_f64()
+        let f = real.max(20.0)
+        let g = e.eq[k]
+        // walls swallow highs
+        g /= std.f64.pow(1.0 + sq(f / 7000.0), 0.5 * bounces)
+        let t = ((f - 2500.0) / 6000.0).clamp(0.0, 1.0)
+        g *= 1.0 - 0.45 * rear * t * t * (3.0 - 2.0 * t)
+        // roll off just below the top so the impulse stays short
+        let top = f / (e.rate * 0.5)
+        if top > 0.9 { g *= (0.5 * PI * (top - 0.9) / 0.1).cos().max(0.0) }
+        let a = -2.0 * PI * real * lead
+        let v = ck(cmul(sphere(x, distance, f), cx(a.cos(), a.sin())), g)
+        spec.push(C32 { re: v.re.to_f32(), im: if k == 0 || k == bins - 1 { 0.0 } else { v.im.to_f32() } })
+    }
+    let out: Vec<f32> = Vec.filled(TAPS, 0.0)
+    e.fft.inverse(spec, mut out)
+    for i in 0u64..32 { out[TAPS - 32 + i] *= 1.0 - (i.to_f32() + 1.0) / 32.0 }
+    out
+}
+
+/// Where the response from the closest direction starts in the table.
+priv fn nearest(x: f64, bounces: u64) -> u64 {
+    let s = (x.clamp(-1.0, 1.0).acos() / PI * DIRECTIONS.to_f64()).round().to_u64()
+    (std.num.min(bounces, BOUNCES - 1) * (DIRECTIONS + 1) + s) * TAPS
+}
+
+const PART: u64 = 256
+const TAIL_PARTS: u64 = 15
+
+/// Where a channel's speaker stands, in degrees (negative is left). None is the subwoofer.
+priv fn speaker(chans: u64, c: u64, w: f64) -> Option<f64> {
+    let side: f64 = if c % 2 == 0 { -1.0 } else { 1.0 }
+    if chans == 1 { return .Some(0.0) }
+    if c < 2 { return .Some(side * w) }
+    if chans == 4 { return .Some(side * 135.0) }
+    if c == 2 { return .Some(0.0) }
+    if chans == 6 || chans == 8 {
+        if c == 3 { return .None }
+        return .Some(side * (if chans == 6 { 115.0 } else if c < 6 { 145.0 } else { 95.0 }))
+    }
+    .Some(if c % 5 == 3 { -120.0 } else if c % 5 == 4 { 120.0 } else if c % 5 == 0 { -w } else if c % 5 == 1 { w } else { 0.0 })
+}
+
+/// One finished room: what each speaker sounds like at each ear.
+pub struct Brir {
+    speakers: u64
+    parts: u64
+    /// The first samples for each speaker and ear, applied directly so there is no added delay. They are
+    /// reversed, so the convolution is a plain dot product.
+    head: Vec<f32>
+    /// The rest for each speaker, ear and part, as spectra.
+    tail: Vec<C32>
+    pub shape: RoomShape
+}
+
+/// No room at all.
+pub fn Brir.none() -> Brir { Brir { speakers: 0, parts: 0, head: [], tail: [], shape: RoomShape { width: 0.0, room: 0.0, distance: 0.0 } } }
+pub fn Brir.is_none(b: Brir) -> bool { b.speakers == 0 }
+
+/// Takes some milliseconds; never call it from an audio thread.
+pub fn Brir.build(shape: RoomShape, chans: u64, rate: f64) -> Brir {
+    let irs = impulses(shape, chans, rate)
+    let len = PART * (TAIL_PARTS + 1)
+    let fft = RealFft.new(PART * 2)
+    let parts = if shape.room > 0.001 { TAIL_PARTS } else { 0 }
+    let head: Vec<f32> = Vec.with_capacity(chans * 2 * PART)
+    let tail: Vec<C32> = Vec.with_capacity(chans * 2 * parts * (PART + 1))
+    let x: Vec<f32> = Vec.filled(PART * 2, 0.0)
+    let s: Vec<C32> = Vec.filled(PART + 1, C32 {})
+    for n in 0..chans * 2 {
+        for i in 0..PART { head.push(irs[n * len + PART - 1 - i]) }
+        for p in 0..parts {
+            for i in 0..PART { x[i] = irs[n * len + PART * (p + 1) + i] }
+            fft.forward(x, mut s)
+            for v in s { tail.push(v) }
+        }
+    }
+    Brir { speakers: chans, parts, head: move head, tail: move tail, shape }
+}
+
+/// Where the mirror image of a source stands in one direction.
+priv fn image(i: i32, s: f64, l: f64) -> f64 { i.to_f64() * l + (if i % 2 == 0 { s } else { l - s }) }
+
+/// The impulse responses themselves, one after the other for each speaker and ear.
+priv fn impulses(shape: RoomShape, chans: u64, rate: f64) -> Vec<f32> {
+    let len = PART * (TAIL_PARTS + 1)
+    let ears = ears_new(rate)
+    let r = 1.0 + 1.6 * shape.distance.to_f64()
+    let wet = shape.room.to_f64()
+    let noise = Rng.new(0x2545F491)
+    let out: Vec<f32> = Vec.filled(chans * 2 * len, 0.0)
+    for c in 0..chans {
+        let from = c * 2 * len
+        let .Some(az) = speaker(chans, c, shape.width.to_f64()) else {
+            for e in 0u64..2 { out[from + e * len + (0.0004 * rate).to_u64()] = 0.7 }
+            continue
+        }
+        let a = radians(az)
+        let rear = ((az.abs() - 90.0) / 60.0).clamp(0.0, 1.0)
+        for e in 0u64..2 {
+            let h = impulse(mut ears, a.sin() * ear_x(e == 1) + a.cos() * ear_y(), r, 0.0, rear)
+            for i in 0..TAPS { out[from + e * len + i] = h[i] }
+        }
+        if wet <= 0.0 { continue }
+        let straight = sum_squares(out.view_of()[from..from + 2 * len])
+        // the walls of a room of 6.2 by 5.4 by 2.7 metres, heard from a spot near its middle
+        let mx: f64 = 3.0
+        let my: f64 = 2.3
+        let mz: f64 = 1.2
+        for ix in -3i32..=3 {
+            for iy in -3i32..=3 {
+                for iz in -3i32..=3 {
+                    let bounces = (ix.abs() + iy.abs() + iz.abs()).to_u64()
+                    if bounces == 0 || bounces >= BOUNCES { continue }
+                    let vx = image(ix, mx + r * a.sin(), 6.2) - mx
+                    let vy = image(iy, my + r * a.cos(), 5.4) - my
+                    let vz = image(iz, mz, 2.7) - mz
+                    let d = (vx * vx + vy * vy + vz * vz).sqrt()
+                    let start = ((d - r) / SOUND * rate).to_u64()
+                    let g = (r / d * std.f64.pow(0.68, bounces.to_f64()) * wet).to_f32()
+                    for e in 0u64..2 {
+                        let h = nearest((vx * ear_x(e == 1) + vy * ear_y()) / d, bounces)
+                        if start >= len { continue }
+                        for i in 0..std.num.min(TAPS, len - start) { out[from + e * len + start + i] += ears.table[h + i] * g }
+                    }
+                }
+            }
+        }
+        // the last of the room: a soft wash, different in each ear
+        let begin = (0.018 * rate).to_u64()
+        let k_lp = one_pole(1.0 / (2.0 * PI * 3800.0), rate)
+        let k_hp = one_pole(1.0 / (2.0 * PI * 160.0), rate)
+        for e in 0u64..2 {
+            let lp: f64 = 0.0
+            let hp: f64 = 0.0
+            for i in begin..len {
+                let n = noise.next().to_f64() * 0.5
+                lp += (n - lp) * k_lp
+                hp += (lp - hp) * k_hp
+                let t = (i - begin).to_f64() / rate
+                out[from + e * len + i] += ((lp - hp) * (t / 0.01).min(1.0) * (-t * 6.9 / 0.22).exp() * 0.05 * wet * wet).to_f32()
+            }
+            let fade = len / 5
+            for i in 0..fade { out[from + (e + 1) * len - fade + i] *= 1.0 - (i + 1).to_f32() / fade.to_f32() }
+        }
+        // the room must not make things louder
+        let k = (straight / sum_squares(out.view_of()[from..from + 2 * len])).sqrt()
+        for i in from..from + 2 * len { out[i] *= k }
+    }
+    out
+}
+
+priv fn sum_squares(x: [f32]) -> f32 {
+    let s: f32 = 0.0
+    for v in x { s += v * v }
+    s
+}
+
+/// Runs the room in real time. Changing rooms blends from the old one to the new one.
+pub struct Convolver {
+    chans: u64
+    fft: RealFft
+    /// One row of `PART + CHUNK` samples for each channel.
+    hist: Vec<f32>
+    /// One row of `PART * 2` samples for each channel.
+    block: Vec<Vec<f32>>
+    spectra: Vec<Vec<C32>>
+    newest: u64
+    fill: u64
+    /// What the rest of the room adds, for the room in use and the next one, and both ears.
+    late: Vec<Vec<f32>>
+    now: Brir
+    next: Brir
+    /// Goes from 0 to 1 while `next` takes over.
+    blend: f32
+    blend_step: f32
+    retired: Brir
+    sum: Vec<C32>
+    time: Vec<f32>
+}
+
+const ROW: u64 = 512
+
+pub fn Convolver.new(chans: u64, rate: f64) -> Convolver {
+    let block: Vec<Vec<f32>> = []
+    let spectra: Vec<Vec<C32>> = []
+    for _ in 0..chans { block.push(Vec.filled(PART * 2, 0.0)) }
+    for _ in 0..chans * TAIL_PARTS { spectra.push(Vec.filled(PART + 1, C32 {})) }
+    let late: Vec<Vec<f32>> = []
+    for _ in 0u64..4 { late.push(Vec.filled(PART, 0.0)) }
+    Convolver {
+        chans
+        fft: RealFft.new(PART * 2)
+        hist: Vec.filled(ROW * chans, 0.0)
+        block: move block
+        spectra: move spectra
+        newest: 0
+        fill: 0
+        late: move late
+        now: Brir.none()
+        next: Brir.none()
+        blend: 0.0
+        blend_step: 1.0 / (0.04 * rate.to_f32())
+        retired: Brir.none()
+        sum: Vec.filled(PART + 1, C32 {})
+        time: Vec.filled(PART * 2, 0.0)
+    }
+}
+
+pub fn Convolver.speakers(c: Convolver) -> u64 { c.chans }
+pub fn Convolver.ready(c: Convolver) -> bool { !c.now.is_none() }
+
+/// True when a new room can be handed over.
+pub fn Convolver.can_take(c: Convolver) -> bool { c.next.is_none() && c.retired.is_none() }
+
+/// Only call this while `can_take` says so.
+pub fn Convolver.change(mut c: Convolver, move b: Brir) {
+    if c.now.is_none() {
+        c.now = move b
+        return
+    }
+    c.next = move b
+    c.blend = 0.0
+    for e in 0u64..2 {
+        for i in 0..PART { c.late[2 + e][i] = 0.0 }
+    }
+}
+
+/// The old room, to be freed on some other thread.
+pub fn Convolver.take_retired(mut c: Convolver) -> Brir { std.mem.replace(mut c.retired, Brir.none()) }
+
+/// What the start of a room makes of the last sounds, for one ear.
+@inline
+priv fn near(b: Brir, hist: [f32], chans: u64, ear: u64, i: u64) -> f32 {
+    let s: f32 = 0.0
+    for c in 0..std.num.min(chans, b.speakers) { s += dot(b.head, (c * 2 + ear) * PART, hist, c * ROW + i + 1, PART) }
+    s
+}
+
+/// `src` has one row per speaker; `out` gets the two ears.
+pub fn Convolver.process(mut v: Convolver, src: Block, mut out: Block) {
+    let len = src.len
+    out.chans = 2
+    out.len = len
+    for c in 0..v.chans {
+        for i in 0..len { v.hist[c * ROW + PART + i] = src.data[c][i] }
+    }
+    let at: u64 = 0
+    while at < len {
+        let n = std.num.min(PART - v.fill, len - at)
+        for i in at..at + n {
+            let f = v.fill + i - at
+            let changing = !v.next.is_none()
+            let b = v.blend
+            if changing { v.blend = (b + v.blend_step).min(1.0) }
+            for e in 0u64..2 {
+                let y = v.late[e][f] + near(v.now, v.hist, v.chans, e, i)
+                if changing { y = y * (1.0 - b) + (v.late[2 + e][f] + near(v.next, v.hist, v.chans, e, i)) * b }
+                out.data[e][i] = y
+            }
+        }
+        for c in 0..v.chans {
+            for i in 0..n { v.block[c][PART + v.fill + i] = src.data[c][at + i] }
+        }
+        v.fill += n
+        at += n
+        if v.fill == PART {
+            v.fill = 0
+            turn(mut v)
+        }
+    }
+    for c in 0..v.chans {
+        for i in 0..PART { v.hist[c * ROW + i] = v.hist[c * ROW + len + i] }
+    }
+    if !v.next.is_none() && v.blend >= 1.0 && v.retired.is_none() {
+        let next = std.mem.replace(mut v.next, Brir.none())
+        v.retired = std.mem.replace(mut v.now, move next)
+        for e in 0u64..2 {
+            for i in 0..PART { v.late[e][i] = v.late[2 + e][i] }
+        }
+    }
+}
+
+/// A part is full: work out what it adds to the coming ones.
+priv fn turn(mut v: Convolver) {
+    v.newest = (v.newest + TAIL_PARTS - 1) % TAIL_PARTS
+    for c in 0..v.chans {
+        v.fft.forward(v.block[c], mut v.spectra[c * TAIL_PARTS + v.newest])
+        for i in 0..PART { v.block[c][i] = v.block[c][PART + i] }
+    }
+    for which in 0u64..2 {
+        for e in 0u64..2 {
+            let parts = if which == 0 { v.now.parts } else { v.next.parts }
+            let speakers = if which == 0 { v.now.speakers } else { v.next.speakers }
+            if parts == 0 {
+                for i in 0..PART { v.late[which * 2 + e][i] = 0.0 }
+                continue
+            }
+            for i in 0..PART + 1 { v.sum[i] = C32 {} }
+            for c in 0..std.num.min(v.chans, speakers) {
+                for p in 0..parts {
+                    let x = c * TAIL_PARTS + (v.newest + p) % TAIL_PARTS
+                    let h = ((c * 2 + e) * parts + p) * (PART + 1)
+                    if which == 0 {
+                        mul_add(mut v.sum, v.spectra[x], v.now.tail.view_of()[h..h + PART + 1])
+                    } else {
+                        mul_add(mut v.sum, v.spectra[x], v.next.tail.view_of()[h..h + PART + 1])
+                    }
+                }
+            }
+            v.fft.inverse(v.sum, mut v.time)
+            for i in 0..PART { v.late[which * 2 + e][i] = v.time[PART + i] }
+        }
+    }
+}
+
+priv fn mul_add(mut sum: [C32], a: [C32], b: [C32]) {
+    for i in 0..sum.len() { sum[i] = sum[i].add(a[i].mul(b[i])) }
+}
+
+/// Widens the stage of real speakers by cancelling some of what leaks to the opposite ear.
+pub struct Widener {
+    lo: [f32; 2]
+    hi: [f32; 2]
+    k_lo: f32
+    k_hi: f32
+    left: Vec<f32>
+    right: Vec<f32>
+    at: u64
+    amount: f32
+    k: f32
+}
+
+pub fn Widener.new(rate: f64) -> Widener {
+    // sound needs about a quarter of a millisecond more to reach the far ear
+    let n = std.num.max((0.00026 * rate).to_u64(), 1)
+    Widener {
+        lo: [0.0; 2]
+        hi: [0.0; 2]
+        k_lo: one_pole(1.0 / (2.0 * PI * 250.0), rate).to_f32()
+        k_hi: one_pole(1.0 / (2.0 * PI * 6000.0), rate).to_f32()
+        left: Vec.filled(n, 0.0)
+        right: Vec.filled(n, 0.0)
+        at: 0
+        amount: 0.0
+        k: one_pole(0.02, rate).to_f32()
+    }
+}
+
+pub fn Widener.idle(w: Widener) -> bool { w.amount < 1e-4 }
+
+pub fn Widener.process(mut w: Widener, mut b: Block, amount: f32) {
+    let goal = amount.clamp(0.0, 1.0) * 0.72
+    for i in 0..b.len {
+        w.amount += (goal - w.amount) * w.k
+        for c in 0u64..2 {
+            let x = b.data[c][i]
+            w.lo[c] += (x - w.lo[c]) * w.k_lo
+            w.hi[c] += (x - w.lo[c] - w.hi[c]) * w.k_hi
+        }
+        let l = w.hi[0] - w.amount * w.right[w.at]
+        let r = w.hi[1] - w.amount * w.left[w.at]
+        w.left[w.at] = l
+        w.right[w.at] = r
+        b.data[0][i] += l - w.hi[0]
+        b.data[1][i] += r - w.hi[1]
+        w.at += 1
+        if w.at == w.left.len() { w.at = 0 }
+    }
+}

@@ -1,0 +1,1811 @@
+/// The switching logic against a make-believe Windows.
+namespace app
+
+struct Prog {
+    pid: u32
+    exe: str
+    route: audio.Route = audio.Route {}
+    /// Uses the communications default.
+    calls: bool = false
+    /// Picked a device by itself.
+    own: Option<str> = .None
+    playing: bool = true
+    /// Plays in shorter steps than usual.
+    fast: bool = false
+    /// Has a stream, but nothing to say.
+    quiet: bool = false
+    /// Also plays here, the usual way.
+    also: Option<str> = .None
+    /// The programs it was started by.
+    above: Vec<u32> = []
+}
+
+/// The volume at which sound arrives from a device, the one before, and since when that is over.
+@derive(Copy)
+struct Turned { now: f32, before: f32, at: u64 }
+
+@derive(std.Eq)
+struct Closed { exe: str, from: Vec<str>, to: audio.Route }
+
+pub struct Pc {
+    devices: Vec<audio.Device> = []
+    outputs: Vec<Option<str>> = [.Some("dac"), .Some("dac"), .Some("dac")]
+    inputs: Vec<Option<str>> = [.Some("mic"), .Some("mic"), .Some("mic")]
+    volumes: std.Map<str, Volume> = Map.new()
+    progs: Vec<Prog> = []
+    recorded: Vec<str> = []
+    sonar: bool = false
+    memory: Memory = Memory {}
+    plan: audio.Plan = audio.Plan {}
+    mic: audio.MicPlan = audio.MicPlan {}
+    now: u64 = 100000
+    /// The power goes out when this many changes have been made. After that nothing changes any more.
+    fuse: Option<u64> = .None
+    dead: bool = false
+    changes: u64 = 0
+    /// Another program that wants to be the default device.
+    rival: Option<str> = .None
+    /// Devices without a volume control of their own.
+    soft: Vec<str> = []
+    lift: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    /// Devices that swallow what is played into them.
+    deaf: Vec<str> = []
+    /// Programs that were changed while they weren't running.
+    closed: Vec<Closed> = []
+    /// Devices where nobody can be in a hurry.
+    steady: Vec<str> = []
+    /// Devices where a fast program has played, and the volume at which the others arrive since then, dB.
+    stuck: std.Map<str, f32> = Map.new()
+    turned: std.Map<str, Turned> = Map.new()
+    /// How many times somebody was asked about their sound.
+    asked: u64 = 0
+    /// What an effect adds to everything that arrives, dB.
+    effect: f32 = 0.0
+    copies: Vec<Copy> = []
+    /// Something was asked for that makes no sense.
+    nonsense: Vec<str> = []
+}
+
+/// Devices round to steps of their own.
+fn grid(id: str, v: f32) -> f32 {
+    let steps: f32 = 40.0 + id.len().to_f32()
+    (v * steps).round() / steps
+}
+
+fn in_db(level: f32) -> f32 { 35.0 * level.max(0.001).log10() }
+
+fn Pc.is_active(s: Pc, id: str) -> bool { is_active(s.devices, id) }
+
+fn Pc.set(mut s: Pc, id: str, on: bool) {
+    for d in mut s.devices { if d.id == id { d.active = on } }
+    // Windows falls back to another device when the default one goes away
+    for output in [true, false] {
+        let next: Option<str> = .None
+        for d in s.devices { if next is .None && d.output == output && d.active { next = .Some(d.id.clone()) } }
+        for i in 0..ROLES {
+            let now = if output { s.outputs[i].clone() } else { s.inputs[i].clone() }
+            let gone = if now is .Some(x) { !s.is_active(x) } else { true }
+            if gone { if output { s.outputs[i] = next.clone() } else { s.inputs[i] = next.clone() } }
+        }
+    }
+}
+
+/// The device a program is heard on.
+fn Pc.plays_on(s: Pc, p: Prog) -> Option<str> {
+    if p.own is .Some(_) { return p.own.clone() }
+    let sent = if p.calls { p.route.calls.clone() } else { p.route.media.clone() }
+    if sent is .Some(id) && s.is_active(id) { return sent }
+    s.outputs[if p.calls { CALLS_ROLE } else { MEDIA_ROLE }].clone()
+}
+
+fn Pc.devices_of(s: Pc, p: Prog) -> Vec<str> { there([s.plays_on(p), p.also.clone()]) }
+
+fn Pc.vol(s: Pc, id: str) -> Volume { s.volumes.lookup(id) ?? Volume {} }
+
+/// The slider of a device in dB, where Windows does the turning down.
+fn Pc.slider(s: Pc, id: str) -> f32 {
+    let v = s.vol(id)
+    // not even that when it is muted
+    if v.muted || !s.soft.contains(id) { 0.0 } else { in_db(v.level) }
+}
+
+/// The volume at which usual programs arrive from a silent device.
+fn Pc.arriving(s: Pc, id: str) -> f32 { (s.stuck.lookup(id) ?? s.slider(id)) + s.effect }
+
+fn Pc.listens(s: Pc, pid: u32, heard: bool) -> bool {
+    s.plan.channels.view_of().any({ c => c.programs.view_of().any({ x => x.0 == pid && (x.1 || !heard) }) })
+}
+
+/// How loud each sound of a program ends up, if 1 is right, as far as it goes through us.
+fn Pc.heard(s: Pc, p: Prog) -> Vec<f32> {
+    let by_itself: f32 = 0.0
+    for c in s.plan.channels { for x in c.programs { if x.1 && (x.0 == p.pid || p.above.contains(x.0)) { by_itself += 1.0 } } }
+    let v: Vec<f32> = []
+    for (id, fast) in [(s.plays_on(p), p.fast), (p.also.clone(), false)] {
+        let .Some(device) = id else { continue }
+        for i in 0..s.plan.channels.len() {
+            if !is_it(s.plan.channels[i].source, device) { continue }
+            v.push(by_itself + if fast { 0.0 } else { dsp.db_to_lin(s.arriving(device) + s.lift[i]) })
+            break
+        }
+    }
+    v
+}
+
+fn called(a: Option<str>) -> str { a.clone() ?? "-" }
+fn names(a: [Option<str>]) -> str {
+    let all = ""
+    for x in a { all = if all == "" { called(x) } else { "$all ${called(x)}" } }
+    all
+}
+
+/// Everything the user would notice, in a form that can be compared.
+fn Pc.picture(s: Pc) -> Vec<str> {
+    let p = ["${names(s.outputs)} | ${names(s.inputs)}"]
+    for d in s.devices {
+        // the volume also while it is off, because it may be switched on some day
+        let v = s.vol(d.id)
+        p.push("${d.id}: ${if d.active { "on" } else { "off" }}, ${(v.level * 100.0).round().to_u64()} %${if v.muted { " muted" } else { "" }}")
+    }
+    for c in s.copies { p.push("${c.output} ${c.number} ${c.muted}") }
+    for x in s.progs { p.push("${x.exe}: ${called(s.plays_on(x))} ${called(x.route.media)} ${called(x.route.calls)}") }
+    p
+}
+
+/// What a fast program does to its device as soon as it plays.
+fn Pc.stick(mut s: Pc) {
+    let used: Vec<str> = []
+    for p in s.progs { if p.playing { for d in s.devices_of(p) { used.push(d.clone()) } } }
+    for c in s.plan.channels { if c.source is .Some(d) { used.push(d.clone()) } }
+    s.stuck.retain { id, _ => used.contains(id) }
+    let by: Vec<str> = []
+    for p in s.progs { if p.playing && p.fast && s.plays_on(p) is .Some(d) { by.push(d) } }
+    for id in by { if !s.stuck.contains(id) { s.stuck.insert(id.clone(), s.slider(id)) } }
+    for i in 0..s.devices.len() {
+        let id = s.devices[i].id.clone()
+        let is = s.arriving(id)
+        let t = s.turned.lookup(id) ?? Turned { now: is, before: is, at: 0 }
+        s.turned.insert(id, if t.now != is { Turned { now: is, before: t.now, at: s.now } } else { t })
+    }
+}
+
+/// False if it is too late to change anything.
+fn Pc.change(mut s: Pc) -> bool {
+    if s.dead { return false }
+    s.stick()
+    s.changes += 1
+    if s.fuse is .Some(k) && k == s.changes { s.dead = true }
+    !s.dead
+}
+
+/// Where a program is in the list.
+fn Pc.prog(s: Pc, pid: u32) -> u64 {
+    for i in 0..s.progs.len() { if s.progs[i].pid == pid { return i } }
+    assert(false)
+    0
+}
+
+fn Pc.is_fast(s: Pc, id: str) -> bool { s.progs.view_of().any({ p => p.playing && p.fast && is_it(s.plays_on(p), id) }) }
+
+fn Pc.arrives(mut s: Pc, channel: u64, pid: u32, volume: f32) -> Option<dsp.Finding> {
+    s.stick()
+    s.asked += 1
+    if channel >= s.plan.channels.len() { return .None }
+    let source = s.plan.channels[channel].source.clone()?
+    if !s.listens(pid, false) { return .None }
+    // it brings along the ones it has started
+    let (all, usual, devices) = (0u64, 0u64, 0u64)
+    for p in s.progs {
+        if (p.pid != pid && !p.above.contains(pid)) || !p.playing || p.quiet { continue }
+        all += 1
+        devices += s.devices_of(p).len()
+        if (!p.fast && is_it(s.plays_on(p), source)) || is_it(p.also, source) { usual += 1 }
+    }
+    if all == 0 { return .None }
+    if usual == 0 { return .Some(.Missing) }
+    if volume <= 0.0 { s.nonsense.push("compared with nothing") }
+    let everybody: u64 = 0
+    for p in s.progs { if p.playing && !p.quiet && ((!p.fast && is_it(s.plays_on(p), source)) || is_it(p.also, source)) { everybody += 1 } }
+    if all != 1 || devices != 1 || everybody != 1 { return .Some(.There(.None)) }
+    // a third of a second is compared, and part of that may be from before the slider moved
+    let t = s.turned.lookup(source) ?? Turned { now: 0.0, before: 0.0, at: 0 }
+    let old: f32 = (1.0 - (s.now - t.at).to_f32() / 400.0).max(0.0)
+    .Some(.There(.Some(dsp.db_to_lin(s.arriving(source) + (t.before - t.now) * old))))
+}
+
+pub layer World.Fake(pc: view std.sync.Mutex<Pc>): World {
+    fn devices() -> Vec<audio.Device> { pc.with({ mut s => s.devices.clone() }) }
+    fn default(output: bool, role: u64) -> Option<str> { pc.with({ mut s => if output { s.outputs[role].clone() } else { s.inputs[role].clone() } }) }
+    fn set_default(id: str, role: u64) fails { win.Fault } {
+        pc.with({ mut s =>
+            if s.change() {
+                if !s.is_active(id) { fail win.Fault.new("not active") }
+                if is_so(s.devices, id, { d => d.output }) { s.outputs[role] = if s.rival is .Some(_) { s.rival.clone() } else { Option.Some(id.clone()) } }
+                else { s.inputs[role] = .Some(id.clone()) }
+            }
+        })
+    }
+    fn set_active(id: str, on: bool) fails { win.Fault } {
+        pc.with({ mut s =>
+            if s.change() {
+                if device(s.devices, id) is .None { fail win.Fault.new("not found") }
+                s.set(id, on)
+            }
+        })
+    }
+    fn volume(id: str) -> Option<Volume> { pc.with({ mut s => if s.is_active(id) { Option.Some(s.vol(id)) } else { Option<Volume>.None } }) }
+    fn set_volume(id: str, v: Volume) { pc.with({ mut s => if s.change() { s.volumes.insert(id.clone(), Volume { level: grid(id, v.level), muted: v.muted }) } }) }
+    fn volume_db(id: str) -> f32 {
+        pc.with({ mut s =>
+            s.stick()
+            if !s.is_active(id) && !s.dead { s.nonsense.push("volume of $id") }
+            in_db(s.vol(id).level)
+        })
+    }
+    fn own_volume(id: str) -> (bool, bool) { pc.with({ mut s => (!s.soft.contains(id), !s.soft.contains(id)) }) }
+    fn lift(channel: u64, db: f32) { pc.with({ mut s => s.lift[channel] = db }) }
+    fn sessions(ids: [str]) -> Vec<audio.Session> {
+        pc.with({ mut s =>
+            let v: Vec<audio.Session> = []
+            for p in s.progs { for device in s.devices_of(p) { if has(ids, device) { v.push(audio.Session { pid: p.pid, exe: p.exe.clone(), device: device.clone(), active: p.playing }) } } }
+            v
+        })
+    }
+    fn name(exe: str) -> str { audio.file_name(exe) }
+    fn route(pid: u32) -> audio.Route { pc.with({ mut s => s.progs[s.prog(pid)].route.clone() }) }
+    fn set_route(pid: u32, to: audio.Route) fails { win.Fault } {
+        pc.with({ mut s =>
+            if s.change() {
+                let i = s.prog(pid)
+                let is = s.progs[i].route.clone()
+                // one that is off cannot be chosen, but it can stay chosen
+                let bad = (to.media != is.media && to.media is .Some(a) && !s.is_active(a)) || (to.calls != is.calls && to.calls is .Some(b) && !s.is_active(b))
+                if bad { fail win.Fault.new("no such device") }
+                s.progs[i].route = to.clone()
+            }
+        })
+    }
+    fn set_route_closed(exe: str, from: [str], to: audio.Route) {
+        pc.with({ mut s => if s.change() { s.closed.push(Closed { exe: exe.clone(), from: from.to_vec(), to: to.clone() }) } })
+    }
+    fn recorded(id: str) -> bool { pc.with({ mut s => s.recorded.contains(id) }) }
+    fn pass_on(what: [(str, Option<str>)]) -> Vec<bool> {
+        pc.with({ mut s =>
+            let v: Vec<bool> = []
+            for x in what {
+                let end = x.1.clone() ?? x.0.clone()
+                if !s.dead && !(s.is_active(x.0) && s.is_active(end)) { s.nonsense.push("tried out ${x.0} while it is off") }
+                v.push(!s.deaf.contains(end))
+            }
+            v
+        })
+    }
+    fn is_fast(id: str) -> bool {
+        pc.with({ mut s =>
+            s.stick()
+            s.is_fast(id)
+        })
+    }
+    fn can_be_fast(id: str) -> bool { pc.with({ mut s => !s.steady.contains(id) }) }
+    fn arrives(channel: u64, pid: u32, volume: f32) -> Option<dsp.Finding> { pc.with({ mut s => s.arrives(channel, pid, volume) }) }
+    fn own_pid() -> u32 { 4242 }
+    fn origins(pid: u32) -> Vec<u32> {
+        // we were started by the desktop, like most
+        if pid == 4242 { [90] } else { pc.with({ mut s => s.progs[s.prog(pid)].above.clone() }) }
+    }
+    fn copies(outputs: [str]) -> Vec<Copy> {
+        pc.with({ mut s =>
+            let v: Vec<Copy> = []
+            for c in s.copies { if has(outputs, c.output) { v.push(c.clone()) } }
+            v
+        })
+    }
+    fn mute_copy(output: str, number: u32, muted: bool) -> bool {
+        pc.with({ mut s =>
+            let found = false
+            if s.change() && s.is_active(output) {
+                for c in mut s.copies {
+                    if c.output == output && c.number == number {
+                        c.muted = muted
+                        found = true
+                    }
+                }
+            }
+            found
+        })
+    }
+    fn sonar_runs() -> bool { pc.with({ mut s => s.sonar }) }
+    fn play(plan: audio.Plan, mic: audio.MicPlan) {
+        pc.with({ mut s =>
+            s.plan = plan.clone()
+            s.mic = mic.clone()
+        })
+    }
+    fn tick() {}
+    fn try_sound(channel: u64, sound: Option<dsp.TestSound>) {}
+    fn set_profile(id: str, p: dsp.EqParams) {}
+    fn outlets() -> Vec<str> { [] }
+    fn health(id: str) -> audio.Health { .Fine }
+    fn mic_health() -> audio.Health { .Off }
+    fn remember(m: Memory) { pc.with({ mut s => if !s.dead { s.memory = m.clone() } }) }
+    fn watch(volumes: [str], sessions: [str]) {}
+    fn pause(ms: u64) { pc.with({ mut s => s.now += ms }) }
+    fn now_ms() -> u64 { pc.with({ mut s => s.now }) }
+    fn reason(f: win.Fault) -> str { f.text.clone() }
+    fn note(line: str) {}
+}
+
+fn dev(id: str, name: str, output: bool, active: bool, kind: audio.Kind) -> audio.Device {
+    let at = std.text.find(name, "(") ?? name.len()
+    let maker = if at < name.len() { name[at + 1..name.len() - 1].clone() } else { "" }
+    audio.Device { id: id.clone(), name: name.clone(), maker, output, active, kind }
+}
+
+fn prog(pid: u32, exe: str) -> Prog { Prog { pid, exe: "C:\\Apps\\$exe" } }
+
+/// A PC like the one this program was made for, with Sonar switched off.
+fn pc() -> Pc {
+    let s = Pc {
+        devices: [
+            dev("dac", "Speakers (USB DAC)", true, true, .Speakers),
+            dev("headset", "Headphones (Wireless Headset)", true, true, .Headphones),
+            dev("jack", "Speakers (Desk Microphone)", true, true, .Speakers),
+            dev("monitor", "Monitor 24 (NVIDIA)", true, true, .Display),
+            dev("steam", "Speakers (Steam Streaming Speakers)", true, false, .Virtual),
+            dev("spdif", "Digital Output (High Definition Audio Device)", true, false, .Digital),
+            dev("cable-in", "CABLE Input (VB-Audio Virtual Cable)", true, true, .Virtual),
+            dev("mic", "Microphone (Desk Microphone)", false, true, .Microphone),
+            dev("mic2", "Microphone (Wireless Headset)", false, true, .Microphone),
+            dev("cable-out", "CABLE Output (VB-Audio Virtual Cable)", false, true, .Virtual),
+        ],
+        progs: [
+            prog(1, "cs2.exe"),
+            prog(2, "Spotify.exe"),
+            Prog { calls: true, ..prog(3, "voice.exe") },
+            Prog { route: audio.Route { media: .Some("headset") }, ..prog(4, "daw.exe") },
+            prog(5, "Discord.exe"),
+        ],
+    }
+    s.volumes.insert("dac", Volume { level: grid("dac", 0.62) })
+    s.volumes.insert("headset", Volume { level: grid("headset", 0.4) })
+    s.volumes.insert("jack", Volume { level: grid("jack", 0.56) })
+    s.volumes.insert("monitor", Volume { level: 1.0, muted: true })
+    s
+}
+
+/// Media uses the jack nobody plugs anything into.
+fn settings() -> Settings {
+    let s = Settings {}
+    s.channels[MEDIA].sink = .Some("jack")
+    s
+}
+
+fn with_mic(s: Settings) -> Settings {
+    let c = s.clone()
+    c.mic.on = true
+    c
+}
+
+fn heard_on(ids: Vec<str>) -> Settings { Settings { order: ids.clone() } }
+
+/// Whatever was changed or asked for has to make sense, too.
+fn assert_sense(move f: std.sync.Mutex<Pc>) {
+    let s = std.sync.Mutex.into_inner(move f)
+    for x in s.nonsense { let _ = dbg(x.clone()) }
+    assert(s.nonsense.is_empty())
+}
+
+fn at(f: view std.sync.Mutex<Pc>, pid: u32) -> str { f.with({ mut s => s.plays_on(s.progs[s.prog(pid)]) ?? "" }) }
+fn all_at(f: view std.sync.Mutex<Pc>, pids: [u32]) -> str {
+    let v: Vec<Option<str>> = []
+    for p in pids { v.push(.Some(at(f, p))) }
+    names(v)
+}
+fn route_of(f: view std.sync.Mutex<Pc>, pid: u32) -> audio.Route { f.with({ mut s => s.progs[s.prog(pid)].route.clone() }) }
+fn outputs(f: view std.sync.Mutex<Pc>) -> str { f.with({ mut s => names(s.outputs) }) }
+fn inputs(f: view std.sync.Mutex<Pc>) -> str { f.with({ mut s => names(s.inputs) }) }
+fn vol(f: view std.sync.Mutex<Pc>, id: str) -> Volume { f.with({ mut s => s.vol(id) }) }
+fn active(f: view std.sync.Mutex<Pc>, id: str) -> bool { f.with({ mut s => s.is_active(id) }) }
+fn picture(f: view std.sync.Mutex<Pc>) -> Vec<str> { f.with({ mut s => s.picture() }) }
+fn memory(f: view std.sync.Mutex<Pc>) -> Memory { f.with({ mut s => s.memory.clone() }) }
+fn copies(f: view std.sync.Mutex<Pc>) -> str {
+    f.with({ mut s =>
+        let all = ""
+        for c in s.copies { all = "$all${if c.muted { "x" } else { "o" }}" }
+        all
+    })
+}
+fn sinks(a: Arranger) -> str { names(a.status.sinks) }
+
+fn set(f: view std.sync.Mutex<Pc>, id: str, on: bool) { f.with({ mut s => s.set(id, on) }) }
+fn turn(f: view std.sync.Mutex<Pc>, id: str, level: f32) { f.with({ mut s => s.volumes.insert(id.clone(), Volume { level: grid(id, level) }) }) }
+fn later(f: view std.sync.Mutex<Pc>, ms: u64) { f.with({ mut s => s.now += ms }) }
+fn defaults(f: view std.sync.Mutex<Pc>, output: bool, id: str) {
+    f.with({ mut s => for i in 0..ROLES { if output { s.outputs[i] = .Some(id.clone()) } else { s.inputs[i] = .Some(id.clone()) } } })
+}
+fn add_prog(f: view std.sync.Mutex<Pc>, p: Prog) { f.with({ mut s => s.progs.push(p.clone()) }) }
+/// Closes a program and returns it.
+fn close(f: view std.sync.Mutex<Pc>, pid: u32) -> Prog {
+    f.with({ mut s =>
+        let i = s.prog(pid)
+        let p = s.progs[i].clone()
+        let _ = s.progs.try_remove(i)
+        p
+    })
+}
+
+fn is_out(a: Arranger, id: str) -> bool { is_it(a.status.output, id) }
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.02 }
+fn app_of(a: Arranger, key: str) -> App {
+    for x in a.status.apps { if x.key == key { return x.clone() } }
+    assert(false)
+    a.status.apps[0].clone()
+}
+
+/// Two pictures have to be the same.
+fn assert_same(a: Vec<str>, b: Vec<str>) {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { let _ = dbg("is ${a[i]}, should be ${b[i]}") } }
+    assert(a == b)
+}
+
+fn on(s: Settings) -> Arranger needs { World } {
+    let a = Arranger.new(s, Memory {})
+    a.set_power(true)
+    a.tick(EVERYTHING)
+    if a.status.problem is .Some(p) { let _ = dbg("$p") }
+    assert(a.is_on() && a.status.problem is .None)
+    a
+}
+
+test "everything ends up in its channel" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        assert(sinks(a) == "steam spdif jack -")
+        assert(is_out(a, "dac") && a.news == [News.Learn("dac")])
+        // the game, music, a program that uses the calls device, one the user sent elsewhere, and Discord
+        assert(all_at(f, [1, 2, 3, 4, 5]) == "steam jack spdif headset spdif")
+        assert(outputs(f) == "steam steam spdif")
+        assert(near(vol(f, "steam").level, 0.62))
+        // a real device used as a silent one has to be muted
+        assert(vol(f, "jack").muted)
+        assert(f.with({ mut s => s.plan.channels[GAME] == audio.ChannelPlan { source: .Some("steam"), output: .Some("dac") } }))
+        assert(app_of(a, "spotify.exe").channel == MEDIA && app_of(a, "voice.exe").channel == CHAT)
+        assert(is_it(app_of(a, "daw.exe").past, "headset"))
+    }
+    assert_sense(move f)
+}
+
+/// The devices the user picked as silent ones stay off, everything else is as before.
+fn expected_after(f: view std.sync.Mutex<Pc>) -> Vec<str> {
+    f.with({ mut s =>
+        let c = s.clone()
+        c.set("jack", false)
+        c.picture()
+    })
+}
+
+test "switching off puts everything back" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let want = expected_after(f)
+        let a = on(with_mic(settings()))
+        assert(inputs(f) == "cable-out cable-out cable-out")
+        a.set_power(false)
+        assert_same(picture(f), want)
+        assert(!memory(f).on)
+        // and once the jack is not a silent device any more, it comes back too
+        let s = settings()
+        s.channels[MEDIA].sink = .None
+        a.set_settings(s)
+        a.tick(EVERYTHING)
+        assert_same(picture(f), pc().picture())
+    }
+    assert_sense(move f)
+}
+
+/// A session with everything in it.
+fn run_through(f: view std.sync.Mutex<Pc>, start: Settings) needs { World } {
+    let a = Arranger.new(with_mic(start), Memory {})
+    a.set_power(true)
+    a.tick(EVERYTHING)
+    let s = start.clone()
+    s.apps.insert("cs2.exe", CHAT)
+    s.apps.insert("discord.exe", MEDIA)
+    a.set_settings(s)
+    later(f, 5000)
+    a.tick(EVERYTHING)
+    a.set_power(false)
+}
+
+fn place(which: u64) -> (Pc, Settings) {
+    match which {
+        0 => (pc(), settings()),
+        1 => (after_sonar(), all_four()),
+        2 => (deaf_sonar(), all_four()),
+        3 => (with_own(pc()), all_four()),
+        _ => (with_own(after_sonar()), all_four()),
+    }
+}
+
+test "a crash at any moment is repaired" {
+    let (wrong, tried) = (0u64, 0u64)
+    for which in 0u64..5 {
+        let (start, s) = place(which)
+        let clean = std.sync.Mutex.new(move start)
+        provide { World.Fake(clean) } { run_through(clean, s) }
+        let end = std.sync.Mutex.into_inner(move clean)
+        let want = end.picture()
+        assert(end.changes >= 15)
+        for k in 1..end.changes + 1 {
+            let (again, _) = place(which)
+            let before = again.picture()
+            again.fuse = .Some(k)
+            let f = std.sync.Mutex.new(move again)
+            provide { World.Fake(f) } {
+                run_through(f, s)
+                f.with({ mut x =>
+                    assert(x.dead)
+                    x.dead = false
+                    x.fuse = .None
+                })
+                // the helper process does this
+                let m = memory(f)
+                put_back(mut m)
+            }
+            let after = std.sync.Mutex.into_inner(move f)
+            let is = after.picture()
+            // what had not been touched yet may be as it was
+            for i in 0..is.len() {
+                if is[i] != want[i] && is[i] != before[i] {
+                    wrong += 1
+                    if wrong < 5 { let _ = dbg("PC $which, after change $k: is ${is[i]}, should be ${want[i]}") }
+                }
+            }
+            // and nobody may be left without a sound
+            for p in after.progs {
+                if p.own is .Some(_) || p.route.media is .Some(_) { continue }
+                let d = called(after.plays_on(p))
+                if d != "dac" && d != "headset" {
+                    wrong += 1
+                    if wrong < 5 { let _ = dbg("PC $which, after change $k: ${p.exe} plays on $d") }
+                }
+            }
+            tried += 1
+        }
+    }
+    assert(tried > 100)
+    assert(wrong == 0)
+}
+
+test "unplugging moves the sound and plugging in brings it back" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(Settings { order: ["dac", "headset"], ..settings() })
+        set(f, "dac", false)
+        a.tick(Look { devices: true })
+        assert(is_out(a, "headset") && a.is_on())
+        // the volume belongs to the device
+        assert(near(vol(f, "steam").level, 0.4))
+        set(f, "dac", true)
+        a.tick(Look { devices: true })
+        assert(is_out(a, "dac") && a.news.is_empty())
+    }
+    assert_sense(move f)
+    // the same without ever having picked an output
+    let g = std.sync.Mutex.new(move pc())
+    provide { World.Fake(g) } {
+        let a = on(settings())
+        set(g, "dac", false)
+        a.tick(Look { devices: true })
+        assert(is_out(a, "headset"))
+        set(g, "dac", true)
+        a.tick(Look { devices: true })
+        assert(is_out(a, "dac"))
+    }
+    assert_sense(move g)
+}
+
+fn plug(f: view std.sync.Mutex<Pc>, mut a: Arranger, id: str, there: bool) -> (str, Vec<News>) needs { World } {
+    set(f, id, there)
+    a.tick(Look { devices: true })
+    let news = a.news.clone()
+    a.news.clear()
+    (called(a.status.output), news)
+}
+
+test "a device can take over as soon as it is plugged in" {
+    let f = std.sync.Mutex.new(move pc())
+    set(f, "headset", false)
+    provide { World.Fake(f) } {
+        let s = Settings { order: ["dac"], ..settings() }
+        let k = add(mut s.outputs, "headset", OutputCfg { windows_name: "Headphones (Wireless Headset)" })
+        let a = on(s)
+        a.news.clear()
+        let none: Vec<News> = []
+        // not asked for
+        assert(plug(f, mut a, "headset", true) == ("dac", none.clone()))
+        let _ = plug(f, mut a, "headset", false)
+        s.outputs.v[k].auto = true
+        a.set_settings(s)
+        assert(plug(f, mut a, "headset", true) == ("headset", [News.Prefer("headset")]))
+        // looking again changes nothing, and unplugging goes back to the one before
+        assert(plug(f, mut a, "headset", true).1 == none)
+        assert(plug(f, mut a, "headset", false).0 == "dac")
+        // on another port Windows gives it a new id and a number in its name
+        f.with({ mut x =>
+            x.devices.retain({ d => d.id != "headset" })
+            x.devices.push(dev("port2", "Headphones (2- Wireless Headset)", true, false, .Headphones))
+        })
+        // and it simply takes its old place in the line
+        assert(plug(f, mut a, "port2", true) == ("port2", none))
+    }
+    assert_sense(move f)
+}
+
+test "picking a device in Windows moves the sound there" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        a.news.clear()
+        defaults(f, true, "headset")
+        a.tick(Look { defaults: true })
+        assert(is_out(a, "headset") && a.news == [News.Prefer("headset")])
+        // apps still play into the silent device
+        assert(outputs(f) == "steam steam spdif")
+        // the same for a microphone
+        let s = with_mic(Settings { order: ["headset"], ..settings() })
+        a.set_settings(s)
+        a.tick(EVERYTHING)
+        defaults(f, false, "mic2")
+        a.news.clear()
+        a.tick(EVERYTHING)
+        assert(is_it(a.status.input, "mic2") && a.news == [News.Input("mic2")])
+        // switching only the microphone off gives the real one back, and that is the one just picked
+        s.mic.on = false
+        s.mic.input = .Some("mic2")
+        a.set_settings(s)
+        a.tick(EVERYTHING)
+        assert(inputs(f) == "mic2 mic2 mic2")
+        // so does switching off, for what is heard
+        a.set_power(false)
+        assert(outputs(f) == "headset headset headset")
+    }
+    assert_sense(move f)
+}
+
+test "defaults somebody else has chosen are left alone" {
+    // the program has crashed, and before the helper gets to it the user has picked another device
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let _ = on(settings())
+        let m = memory(f)
+        assert(m.taken == ["steam", "spdif"])
+        f.with({ mut s => s.outputs[MEDIA_ROLE] = .Some("headset") })
+        put_back(mut m)
+        assert(outputs(f) == "dac headset dac")
+    }
+    assert_sense(move f)
+    // a note without any details changes nothing at all
+    let g = std.sync.Mutex.new(move pc())
+    provide { World.Fake(g) } {
+        g.with({ mut s => s.outputs[SYSTEM_ROLE] = .Some("monitor") })
+        let before = picture(g)
+        let m = Memory { on: true }
+        put_back(mut m)
+        assert_same(picture(g), before)
+    }
+    assert_sense(move g)
+    // the microphone was never ours, so a new choice there is none of our business
+    let h = std.sync.Mutex.new(move pc())
+    provide { World.Fake(h) } {
+        let a = on(settings())
+        defaults(h, false, "mic2")
+        a.tick(EVERYTHING)
+        a.set_power(false)
+        assert(inputs(h) == "mic2 mic2 mic2")
+    }
+    assert_sense(move h)
+}
+
+test "switching off leaves the sound where the user took it" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        // calls have a device of their own, and keep it
+        f.with({ mut s => s.outputs[CALLS_ROLE] = .Some("jack") })
+        let a = on(heard_on(["dac"]))
+        a.set_settings(heard_on(["headset", "dac"]))
+        a.tick(EVERYTHING)
+        assert(is_out(a, "headset"))
+        a.set_power(false)
+        assert(outputs(f) == "headset headset jack")
+    }
+    assert_sense(move f)
+    // also if it was heard there from the start, or switching off and on would not be a fair comparison
+    let g = std.sync.Mutex.new(move pc())
+    provide { World.Fake(g) } {
+        let a = on(heard_on(["headset"]))
+        assert(is_out(a, "headset"))
+        a.set_power(false)
+        assert(outputs(g) == "headset headset headset")
+    }
+    assert_sense(move g)
+    // but another mixer that was in charge before is in charge again
+    let h = std.sync.Mutex.new(move pc())
+    provide { World.Fake(h) } {
+        h.with({ mut s =>
+            s.devices.push(dev("vm", "Voicemeeter Input (VB-Audio Voicemeeter VAIO)", true, true, .Virtual))
+            s.outputs = [.Some("vm"), .Some("vm"), .Some("headset")]
+        })
+        let a = on(heard_on(["dac"]))
+        assert(outputs(h) == "steam steam spdif")
+        a.set_power(false)
+        assert(outputs(h) == "vm vm headset")
+    }
+    assert_sense(move h)
+}
+
+fn set_sonar(f: view std.sync.Mutex<Pc>, on: bool) {
+    for id in ["sg", "sc", "sm", "ss", "sr"] { set(f, id, on) }
+    defaults(f, true, if on { "sg" } else { "jack" })
+    defaults(f, false, if on { "sr" } else { "mic" })
+    f.with({ mut s => s.sonar = on })
+}
+
+/// Sonar takes its devices with it when it is switched off, and Windows goes on with whatever it used
+/// before, here a socket nobody has plugged anything into. Seen on a real PC.
+test "Sonar can come and go" {
+    let f = std.sync.Mutex.new(move after_sonar())
+    provide { World.Fake(f) } {
+        set_sonar(f, false)
+        // sent to a device that is off
+        assert(at(f, 2) == "jack")
+        let a = on(heard_on(["dac"]))
+        assert(all_at(f, [1, 2]) == "sg sm" && is_out(a, "dac"))
+        // off: everything is heard where it was heard all the time
+        a.set_power(false)
+        assert(outputs(f) == "dac dac dac")
+        assert(all_at(f, [1, 2]) == "dac dac")
+        // and it still has its place in Sonar, also if Tizbas is gone by the time that comes back
+        assert(route_of(f, 2) == audio.Route { media: .Some("sm") })
+        assert(memory(f).routes.ids.is_empty())
+        set_sonar(f, true)
+        assert(all_at(f, [1, 2]) == "sg sm")
+    }
+    assert_sense(move f)
+}
+
+test "losing the silent device is not a choice" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(Settings { order: ["headset"], ..settings() })
+        // Windows takes the next best device, here the first in the list
+        set(f, "steam", false)
+        assert(f.with({ mut s => is_it(s.outputs[MEDIA_ROLE], "dac") }))
+        f.with({ mut s => s.devices.retain({ d => d.id != "steam" }) })
+        a.news.clear()
+        a.tick(EVERYTHING)
+        assert(is_out(a, "headset") && a.news.is_empty() && a.is_on())
+        // the volume of the new one says nothing
+        assert(near(vol(f, "headset").level, 0.4))
+        // the only one left goes to the channel nobody can do without
+        assert(sinks(a) == "spdif - jack -")
+        assert(outputs(f) == "spdif spdif spdif" && all_at(f, [1, 5]) == "spdif spdif")
+    }
+    assert_sense(move f)
+}
+
+test "a few changes a day are no fight" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(with_mic(settings()))
+        for i in 0u64..12 {
+            later(f, 60000)
+            let (out, mic) = if i % 2 == 0 { ("headset", "mic2") } else { ("dac", "mic") }
+            defaults(f, true, out)
+            defaults(f, false, mic)
+            a.tick(EVERYTHING)
+            assert(is_out(a, out) && is_it(a.status.input, mic) && a.is_on())
+        }
+    }
+    assert_sense(move f)
+}
+
+test "gives up when another program insists" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        f.with({ mut s =>
+            s.rival = .Some("monitor")
+            s.outputs[MEDIA_ROLE] = .Some("monitor")
+        })
+        for _ in 0u64..12 {
+            later(f, 300)
+            a.tick(EVERYTHING)
+        }
+        assert(!a.is_on() && a.status.problem == .Some(Problem.Contested))
+        assert(a.news[a.news.len() - 1] == News.Power(false))
+        assert(!active(f, "steam"))
+    }
+    assert_sense(move f)
+}
+
+test "volume keys work in both directions" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        f.with({ mut s => s.volumes.insert("steam", Volume { level: 0.3 }) })
+        a.tick(Look { volume: true })
+        assert(near(vol(f, "dac").level, 0.3))
+        for _ in 0u64..5 { a.tick(Look { volume: true }) }
+        // it must not creep
+        assert(near(vol(f, "dac").level, 0.3) && near(vol(f, "steam").level, 0.3))
+        f.with({ mut s => s.volumes.insert("dac", Volume { level: 0.8, muted: true }) })
+        a.tick(Look { volume: true })
+        assert(near(vol(f, "steam").level, 0.8) && vol(f, "steam").muted)
+        a.set_volume(Volume { level: 0.5 })
+        assert(near(vol(f, "steam").level, 0.5) && near(vol(f, "dac").level, 0.5) && !vol(f, "steam").muted)
+    }
+    assert_sense(move f)
+}
+
+fn assert_once(f: view std.sync.Mutex<Pc>, want: f32) {
+    let pickup = f.with({ mut s => in_db(s.vol("steam").level) + s.lift[GAME] })
+    let out = vol(f, "dac").level
+    if pickup.abs() >= 0.01 || !near(out, want) { let _ = dbg("$pickup dB, $out") }
+    assert(pickup.abs() < 0.01 && near(out, want))
+}
+
+/// What Windows turns down before it gets to us is made up for, so the volume counts only once.
+test "volume counts once on devices without a control of their own" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        f.with({ mut s =>
+            s.soft = ["steam", "spdif"]
+            for id in ["steam", "spdif"] { s.volumes.insert(id.clone(), Volume { level: grid(id, 0.5), muted: true }) }
+        })
+        let before = expected_after(f)
+        let a = on(settings())
+        assert_once(f, 0.62)
+        // muting it would silence the channel
+        assert(vol(f, "spdif") == Volume {})
+        assert(vol(f, "jack").muted)
+        // the volume keys, the window, another output
+        f.with({ mut s => s.volumes.insert("steam", Volume { level: 0.2 }) })
+        a.tick(Look { volume: true })
+        assert_once(f, 0.2)
+        a.set_volume(Volume { level: 0.9 })
+        assert_once(f, 0.9)
+        a.set_power(false)
+        turn(f, "dac", 0.62)
+        assert_same(picture(f), before)
+    }
+    assert_sense(move f)
+}
+
+test "programs can be moved and new ones are caught" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        add_prog(f, prog(9, "vlc.exe"))
+        assert(at(f, 9) == "steam")
+        a.tick(Look { apps: true })
+        assert(at(f, 9) == "jack")
+        let s = settings()
+        s.apps.insert("vlc.exe", CHAT)
+        s.apps.insert("voice.exe", GAME)
+        a.set_settings(s)
+        later(f, 2000)
+        a.tick(Look { apps: true })
+        assert(all_at(f, [9, 3]) == "spdif steam")
+        // a program that picked its device by itself is left alone and shown as such
+        add_prog(f, Prog { own: .Some("dac"), ..prog(10, "stubborn.exe") })
+        for _ in 0u64..10 {
+            later(f, 2000)
+            a.tick(EVERYTHING)
+        }
+        assert(is_it(app_of(a, "stubborn.exe").past, "dac"))
+    }
+    assert_sense(move f)
+}
+
+fn sonar_prog(pid: u32, device: str) -> Prog { Prog { pid, exe: "C:\\S\\SteelSeriesSonar.exe", own: .Some(device.clone()) } }
+
+test "takes over from Sonar" {
+    let start = pc()
+    start.devices.push(dev("sg", "SteelSeries Sonar - Gaming (S)", true, true, .Sonar))
+    start.devices.push(dev("sm", "SteelSeries Sonar - Media (S)", true, true, .Sonar))
+    start.outputs = [.Some("sg"), .Some("sg"), .Some("sg")]
+    start.progs = [prog(1, "cs2.exe"), Prog { route: audio.Route { media: .Some("sm") }, ..prog(2, "radio.exe") }, sonar_prog(3, "headset")]
+    start.sonar = true
+    let f = std.sync.Mutex.new(move start)
+    provide { World.Fake(f) } {
+        let before = expected_after(f)
+        let a = on(settings())
+        a.tick(EVERYTHING)
+        // where Sonar was heard
+        assert(is_out(a, "headset"))
+        assert(all_at(f, [1, 2]) == "steam jack")
+        assert(a.status.sonar && !a.status.apps.view_of().any({ x => x.key.starts_with("steelseries") }))
+        a.set_power(false)
+        assert_same(picture(f), before)
+        // once Sonar is gone, its devices lead nowhere
+        a.set_power(true)
+        a.tick(EVERYTHING)
+        f.with({ mut s => s.sonar = false })
+        let _ = close(f, 3)
+        a.tick(EVERYTHING)
+        a.set_power(false)
+        assert(outputs(f) == "headset headset headset")
+    }
+    assert_sense(move f)
+}
+
+/// The same PC while Sonar is still in charge. It plays on the first device.
+fn with_sonar() -> Pc {
+    let s = pc()
+    for (id, n, active) in [("sg", "Gaming", true), ("sc", "Chat", true), ("sm", "Media", true), ("sa", "Aux", false), ("ss", "Stream", true)] {
+        s.devices.push(dev(id, "SteelSeries Sonar - $n (SteelSeries Sonar Virtual Audio Device)", true, active, .Sonar))
+        s.soft.push(id.clone())
+        s.volumes.insert(id.clone(), Volume { level: grid(id, 0.35) })
+    }
+    s.devices.push(dev("sr", "SteelSeries Sonar - Microphone (SteelSeries Sonar Virtual Audio Device)", false, true, .Sonar))
+    s.outputs = [.Some("sg"), .Some("sg"), .Some("sc")]
+    s.inputs = [.Some("sr"), .Some("sr"), .Some("sr")]
+    s.progs.push(sonar_prog(7, "mic"))
+    s.progs[1].route = audio.Route { media: .Some("sm") }
+    s.progs[4].own = .Some("sc")
+    s.progs.push(sonar_prog(6, "dac"))
+    s.sonar = true
+    s.copies = [Copy { output: "dac", number: 2 }, Copy { output: "dac", number: 5 }]
+    s
+}
+
+fn all_four() -> Settings {
+    let s = heard_on(["dac"])
+    s.channels[AUX].shown = true
+    s
+}
+
+fn Pc.close_sonar(mut s: Pc) {
+    s.sonar = false
+    s.progs.retain({ p => p.pid != 6 && p.pid != 7 })
+}
+
+fn after_sonar() -> Pc {
+    let s = with_sonar()
+    s.close_sonar()
+    s
+}
+
+/// Two of its devices only work while Sonar does.
+fn deaf_sonar() -> Pc { Pc { deaf: ["sg", "sm", "cable-out"], ..after_sonar() } }
+
+test "devices that swallow the sound are left out" {
+    let f = std.sync.Mutex.new(move deaf_sonar())
+    provide { World.Fake(f) } {
+        let before = picture(f)
+        let a = on(with_mic(all_four()))
+        assert(sinks(a) == "steam sc spdif sa")
+        assert(all_at(f, [1, 2, 3, 4]) == "steam spdif sc headset")
+        // nothing was changed about them, and programs keep the microphone that works
+        assert(vol(f, "sm") == Volume { level: grid("sm", 0.35) })
+        assert(!a.status.mic_on && inputs(f) == "mic mic mic")
+        assert(a.news.contains(News.Deaf(["sg", "sm", "cable-in"])))
+        assert(a.status.deaf == ["cable-in", "sg", "sm"])
+        a.set_power(false)
+        let after = picture(f)
+        let changed: Vec<str> = []
+        for i in 0..after.len() { if after[i] != before[i] { changed.push(after[i].clone()) } }
+        // Sonar's devices lead nowhere now, so they are not made the default ones again
+        if changed.len() != 4 { for x in changed { let _ = dbg(x.clone()) } }
+        assert(changed.len() == 4 && changed[0] == "dac dac dac | mic mic mic")
+        // the next time they may work
+        f.with({ mut s => s.deaf.clear() })
+        a.set_power(true)
+        a.tick(EVERYTHING)
+        assert(sinks(a) == "sg sc sm sa" && a.status.mic_on && a.status.deaf.is_empty())
+    }
+    assert_sense(move f)
+    // and if there is nothing else, it says so and changes nothing
+    let g = std.sync.Mutex.new(move Pc { deaf: ["steam", "spdif", "jack"], ..pc() })
+    provide { World.Fake(g) } {
+        let want = expected_after(g)
+        let a = Arranger.new(settings(), Memory {})
+        a.set_power(true)
+        a.tick(EVERYTHING)
+        assert(!a.is_on() && a.status.problem == .Some(Problem.NoSink))
+        assert_same(picture(g), want)
+    }
+    assert_sense(move g)
+}
+
+test "Sonar's devices become the silent ones once it is closed" {
+    let f = std.sync.Mutex.new(move with_sonar())
+    provide { World.Fake(f) } {
+        let a = Arranger.new(Settings { order: [], ..all_four() }, Memory {})
+        a.tick(EVERYTHING)
+        assert(sinks(a) == "steam spdif - -" && is_out(a, "dac"))
+        f.with({ mut s => s.close_sonar() })
+        a.set_power(true)
+        a.tick(EVERYTHING)
+        // and it is still known where Sonar was heard
+        assert(sinks(a) == "sg sc sm sa" && is_out(a, "dac"))
+        // Discord insists on Sonar's device, which is just fine
+        assert(all_at(f, [1, 2, 3, 4, 5]) == "sg sm sc headset sc")
+        assert(app_of(a, "discord.exe").channel == CHAT && !app_of(a, "discord.exe").stays)
+        assert(vol(f, "sm") == Volume {} && !active(f, "steam"))
+        // nobody speaks into Sonar's microphone any more
+        assert(inputs(f) == "mic mic mic")
+        // but it can't be moved, and that is said after a while
+        let s = all_four()
+        s.apps.insert("discord.exe", MEDIA)
+        a.set_settings(s)
+        a.tick(EVERYTHING)
+        assert(app_of(a, "discord.exe").channel == MEDIA && !app_of(a, "discord.exe").stays)
+        later(f, 4000)
+        a.tick(EVERYTHING)
+        assert(app_of(a, "discord.exe").channel == CHAT && app_of(a, "discord.exe").stays)
+
+        a.set_power(false)
+        // Sonar may not switch them on again by itself
+        assert(active(f, "sg") && active(f, "sc") && active(f, "sm") && !active(f, "sa") && active(f, "ss"))
+        for id in ["sg", "sc", "sm", "sa"] { assert(vol(f, id) == Volume { level: grid(id, 0.35) }) }
+        assert(outputs(f) == "dac dac dac" && inputs(f) == "mic mic mic")
+        // the music had a place in Sonar, where nobody would hear it now
+        assert(at(f, 2) == "dac")
+        // back to Sonar, and it has its place again
+        f.with({ mut s => s.sonar = true })
+        a.tick(EVERYTHING)
+        assert(route_of(f, 2) == audio.Route { media: .Some("sm") })
+        assert(memory(f).routes.find(.Some("C:\\Apps\\Spotify.exe")) is .None)
+    }
+    assert_sense(move f)
+}
+
+test "nothing is heard a second time through Sonar's plugin" {
+    let f = std.sync.Mutex.new(move after_sonar())
+    provide { World.Fake(f) } {
+        let a = on(all_four())
+        assert(copies(f) == "xx")
+        f.with({ mut s =>
+            // one that turns up later, on an output of its own choice
+            s.copies.push(Copy { output: "headset", number: 1 })
+            // and one the user has muted, which is none of our business
+            s.copies.push(Copy { output: "headset", number: 6, muted: true })
+        })
+        a.tick(Look { apps: true })
+        assert(copies(f) == "xxxx" && memory(f).hushed.len() == 3)
+        // an output that is away keeps its place in the notes until it is back
+        set(f, "headset", false)
+        a.tick(EVERYTHING)
+        a.set_power(false)
+        assert(copies(f) == "ooxx" && memory(f).hushed == [Hushed { output: "headset", number: 1 }])
+        a.set_power(true)
+        a.set_power(false)
+        set(f, "headset", true)
+        a.tick(EVERYTHING)
+        assert(copies(f) == "ooox" && memory(f).hushed.is_empty())
+
+        // Sonar itself has to be heard as soon as it runs
+        let b = on(all_four())
+        f.with({ mut s => s.sonar = true })
+        add_prog(f, sonar_prog(6, "dac"))
+        later(f, 5000)
+        b.tick(EVERYTHING)
+        assert(copies(f) == "ooox" && b.is_on())
+    }
+    assert_sense(move f)
+    // and with other silent devices it is left alone
+    let g = std.sync.Mutex.new(move Pc { copies: [Copy { output: "dac", number: 2 }], ..pc() })
+    provide { World.Fake(g) } {
+        let _ = on(settings())
+        assert(copies(g) == "o")
+    }
+    assert_sense(move g)
+}
+
+test "a silent device is noted once however often it goes off" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        for _ in 0u64..3 {
+            set(f, "steam", false)
+            a.tick(EVERYTHING)
+            assert(active(f, "steam"))
+        }
+        let n: u64 = 0
+        for id in memory(f).switched_on { if id == "steam" { n += 1 } }
+        assert(n == 1)
+    }
+    assert_sense(move f)
+}
+
+test "makes way when Sonar starts" {
+    let f = std.sync.Mutex.new(move after_sonar())
+    provide { World.Fake(f) } {
+        let a = on(all_four())
+        assert(is_it(a.status.sinks[GAME], "sg"))
+        f.with({ mut s => s.sonar = true })
+        a.tick(EVERYTHING)
+        assert(a.is_on() && sinks(a) == "steam spdif - -")
+        assert(all_at(f, [1, 2]) == "steam steam")
+        for id in ["sg", "sc", "sm", "sa"] { assert(active(f, id) && vol(f, id) == Volume { level: grid(id, 0.35) }) }
+        a.set_power(false)
+        assert(outputs(f) == "sg sg sc")
+    }
+    assert_sense(move f)
+    // with nothing else to play into, it has to go
+    let g = std.sync.Mutex.new(move after_sonar())
+    provide { World.Fake(g) } {
+        g.with({ mut s => s.devices.retain({ d => !(d.kind is .Virtual | .Digital) }) })
+        let a = on(all_four())
+        g.with({ mut s => s.sonar = true })
+        a.tick(EVERYTHING)
+        assert(!a.is_on() && a.status.problem == .Some(Problem.NoSink))
+        assert(outputs(g) == "sg sg sc")
+        assert(route_of(g, 2) == audio.Route { media: .Some("sm") })
+    }
+    assert_sense(move g)
+}
+
+test "Sonar may idle without being on" {
+    let f = std.sync.Mutex.new(move after_sonar())
+    provide { World.Fake(f) } {
+        f.with({ mut s => s.sonar = true })
+        for id in ["sg", "sc", "sm", "ss"] { set(f, id, false) }
+        let a = on(all_four())
+        assert(!a.status.sonar && is_it(a.status.sinks[GAME], "sg") && at(f, 2) == "sm")
+        // now it is switched on again, and has its devices already
+        add_prog(f, sonar_prog(6, "dac"))
+        a.tick(EVERYTHING)
+        assert(a.status.sonar && is_it(a.status.sinks[GAME], "steam"))
+        a.set_power(false)
+        assert(active(f, "sg") && active(f, "sc") && active(f, "sm"))
+    }
+    assert_sense(move f)
+}
+
+test "closed programs get their old device back when they return" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let s = settings()
+        s.apps.insert("daw.exe", CHAT)
+        let a = on(s)
+        assert(all_at(f, [2, 4]) == "jack spdif")
+        let (music, daw) = (close(f, 2), close(f, 4))
+        a.set_power(false)
+        let old = audio.Route { media: .Some("headset") }
+        assert(f.with({ mut x => x.closed == [Closed { exe: "C:\\Apps\\Spotify.exe", from: ["jack"], to: audio.Route {} }, Closed { exe: "C:\\Apps\\daw.exe", from: ["spdif"], to: old.clone() }] }))
+        // Windows still remembers where they were sent
+        add_prog(f, music)
+        add_prog(f, daw)
+        a.tick(Look { apps: true })
+        assert(route_of(f, 2) == audio.Route {} && route_of(f, 4) == old)
+        assert(memory(f).routes.ids.is_empty())
+
+        // it returns while Tizbas is on again, and only later everything is put back
+        a.set_power(true)
+        a.tick(EVERYTHING)
+        daw = close(f, 4)
+        a.set_power(false)
+        a.set_power(true)
+        add_prog(f, daw)
+        a.tick(EVERYTHING)
+        assert(at(f, 4) == "spdif")
+        a.set_power(false)
+        assert(route_of(f, 4) == old)
+        // or somebody has picked another device in the meantime
+        a.set_power(true)
+        a.tick(EVERYTHING)
+        daw = close(f, 4)
+        a.set_power(false)
+        let elsewhere = audio.Route { media: .Some("monitor") }
+        add_prog(f, Prog { route: elsewhere.clone(), ..daw })
+        a.tick(Look { apps: true })
+        assert(route_of(f, 4) == elsewhere)
+        assert(memory(f).routes.find(.Some("C:\\Apps\\daw.exe")) is .None)
+    }
+    assert_sense(move f)
+}
+
+test "says what is missing" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        f.with({ mut s => s.devices.retain({ d => !(d.kind is .Virtual | .Digital) }) })
+        let before = picture(f)
+        let a = Arranger.new(Settings {}, Memory {})
+        a.set_power(true)
+        a.tick(EVERYTHING)
+        assert(!a.is_on() && a.status.problem == .Some(Problem.NoSink))
+        assert_same(picture(f), before)
+        // one silent device is enough to begin with
+        let s = Settings {}
+        s.channels[GAME].sink = .Some("monitor")
+        a.set_settings(s)
+        a.set_power(true)
+        a.tick(EVERYTHING)
+        assert(a.is_on() && a.status.sinks[CHAT] is .None)
+        assert(at(f, 2) == "monitor")
+    }
+    assert_sense(move f)
+}
+
+test "the microphone is only open while someone listens" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(with_mic(settings()))
+        assert(f.with({ mut s => s.mic.input is .None }))
+        f.with({ mut s => s.recorded.push("cable-out") })
+        a.tick(Look {})
+        assert(f.with({ mut s => is_it(s.mic.input, "mic") && is_it(s.mic.cable, "cable-in") }))
+        f.with({ mut s => s.recorded.clear() })
+        later(f, 660000)
+        a.tick(Look {})
+        assert(f.with({ mut s => s.mic.input is .None }))
+        a.set_eyes(Eyes { mic_page: true })
+        a.tick(Look {})
+        assert(f.with({ mut s => s.mic.input is .Some(_) && s.mic.ears is .None }))
+    }
+    assert_sense(move f)
+}
+
+/// Lets time go by the way the brain does it.
+fn wait(f: view std.sync.Mutex<Pc>, mut a: Arranger, ms: u64) needs { World } {
+    for i in 0..ms / 250 {
+        later(f, 250)
+        // programs are only listed now and then
+        a.tick(Look { apps: i % 8 == 0, volume: true })
+    }
+}
+
+/// Programs that are listened to by themselves. `heard` leaves out those that are only compared.
+fn listened(f: view std.sync.Mutex<Pc>, heard: bool) -> Vec<u32> {
+    f.with({ mut s =>
+        let v: Vec<u32> = []
+        for c in s.plan.channels { for p in c.programs { if p.1 || !heard { v.push(p.0) } } }
+        v
+    })
+}
+
+fn direct(a: Arranger) -> Vec<str> {
+    let v: Vec<str> = []
+    for x in a.status.apps { if x.direct { v.push(x.name.clone()) } }
+    v
+}
+
+/// Every program that is playing is heard once, at the right volume.
+fn assert_heard(f: view std.sync.Mutex<Pc>, when: str) {
+    f.with({ mut s =>
+        for p in s.progs {
+            if !p.playing { continue }
+            for x in s.heard(p) {
+                if (x - 1.0).abs() >= 0.03 { let _ = dbg("$when: ${p.exe} is heard $x times") }
+                assert((x - 1.0).abs() < 0.03)
+            }
+        }
+    })
+}
+
+test "a fast program is listened to by itself" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        f.with({ mut s => s.soft.push("steam") })
+        let a = on(settings())
+        wait(f, mut a, 3000)
+        // nobody needs it, so nobody is listened to
+        assert(listened(f, false).is_empty())
+        assert_heard(f, "before")
+
+        add_prog(f, Prog { fast: true, ..prog(6, "quick.exe") })
+        add_prog(f, prog(7, "browser.exe"))
+        a.tick(EVERYTHING)
+        wait(f, mut a, 500)
+        assert(listened(f, false) == [6] && listened(f, true) == [6])
+        assert(direct(a) == ["Quick"])
+        assert_heard(f, "with the fast one")
+
+        // the volume keys, which have no effect any more on what arrives
+        for v in [0.3f32, 0.9, 0.05, 0.62] {
+            turn(f, "steam", v)
+            wait(f, mut a, 500)
+            assert_heard(f, "after a volume key")
+            assert(near(vol(f, "dac").level, v))
+        }
+
+        // it ends, and they still have none
+        let _ = close(f, 6)
+        wait(f, mut a, 3000)
+        turn(f, "steam", 0.2)
+        wait(f, mut a, 500)
+        assert_heard(f, "after the fast one")
+        assert(listened(f, true).is_empty() && direct(a).is_empty())
+
+        a.set_power(false)
+        assert(listened(f, false).is_empty())
+    }
+    assert_sense(move f)
+}
+
+test "a program can become fast and usual again" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        for round in 0u64..3 {
+            for fast in [true, false] {
+                f.with({ mut s => s.progs[0].fast = fast })
+                wait(f, mut a, 4000)
+                assert_heard(f, "round $round, fast: $fast")
+            }
+            // also while another one keeps the device fast
+            add_prog(f, Prog { fast: true, ..prog(6, "quick.exe") })
+            wait(f, mut a, 3000)
+            for fast in [true, false] {
+                f.with({ mut s => s.progs[0].fast = fast })
+                wait(f, mut a, 25000)
+                assert_heard(f, "round $round, next to another fast one, fast: $fast")
+            }
+            let _ = close(f, 6)
+            wait(f, mut a, 3000)
+        }
+    }
+    assert_sense(move f)
+}
+
+test "nothing is heard twice because of a fast program" {
+    let start = pc()
+    // started by a launcher that has sound open as well, and that one by the desktop
+    start.progs.push(Prog { playing: false, above: [90], ..prog(7, "launcher.exe") })
+    start.progs.push(Prog { fast: true, above: [7, 90], ..prog(6, "quick.exe") })
+    // the desktop has started us, so listening to it would play our own sound again
+    start.progs.push(Prog { quiet: true, ..prog(90, "explorer.exe") })
+    // on the first device now and then, but talking on another one
+    start.progs[4].also = .Some("steam")
+    // plays straight on the headset as well, so listening to it would double that
+    start.progs.push(Prog { also: .Some("headset"), ..prog(8, "recorder.exe") })
+    // says nothing for now
+    start.progs.push(Prog { quiet: true, ..prog(9, "chime.exe") })
+    let f = std.sync.Mutex.new(move start)
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        wait(f, mut a, 3000)
+        assert(listened(f, true) == [6])
+        assert(!listened(f, false).contains(90) && !listened(f, false).contains(8))
+        assert_heard(f, "at first")
+
+        // the launcher starts to play while the game goes on
+        f.with({ mut s => s.progs[s.prog(7)].playing = true })
+        wait(f, mut a, 30000)
+        assert_heard(f, "with the launcher")
+
+        // the game ends, and the launcher is a fast one, too
+        let _ = close(f, 6)
+        f.with({ mut s => s.progs[s.prog(7)].fast = true })
+        wait(f, mut a, 8000)
+        assert(listened(f, true) == [7])
+        assert_heard(f, "with a fast launcher")
+    }
+    assert_sense(move f)
+}
+
+test "a volume that was guessed wrong is put right" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        f.with({ mut s =>
+            s.soft.push("steam")
+            // only the game is left on the first channel
+            s.progs.retain({ p => p.pid == 1 })
+        })
+        let a = on(settings())
+        wait(f, mut a, 5000)
+        assert_heard(f, "before")
+        // a fast one plays for so short that nobody notices in time, and the volume goes up right after
+        add_prog(f, Prog { fast: true, ..prog(6, "quick.exe") })
+        f.with({ mut s => s.stick() })
+        turn(f, "steam", 0.95)
+        a.tick(EVERYTHING)
+        wait(f, mut a, 1000)
+        assert_heard(f, "once it was measured")
+        // back to normal, for example after the PC has slept
+        let _ = close(f, 6)
+        wait(f, mut a, 1000)
+        f.with({ mut s => s.stuck = Map.new() })
+        turn(f, "steam", 0.4)
+        wait(f, mut a, 24000)
+        assert_heard(f, "free again")
+        turn(f, "steam", 0.8)
+        wait(f, mut a, 500)
+        assert_heard(f, "and following the slider")
+        assert(listened(f, false).is_empty())
+    }
+    assert_sense(move f)
+}
+
+test "a fast start at no volume does not silence the rest" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        f.with({ mut s =>
+            s.soft.push("steam")
+            s.volumes.insert("dac", Volume { level: 0.0 })
+        })
+        let a = on(settings())
+        add_prog(f, Prog { fast: true, ..prog(6, "quick.exe") })
+        a.tick(EVERYTHING)
+        wait(f, mut a, 2000)
+        turn(f, "steam", 0.5)
+        // nobody else around, so that it can be measured
+        wait(f, mut a, 2000)
+        assert_heard(f, "after turning it up")
+    }
+    assert_sense(move f)
+}
+
+/// Somebody was in a hurry on a device for a moment, while its slider was at `at`.
+fn hurry(f: view std.sync.Mutex<Pc>, id: str, at: f32) {
+    turn(f, id, at)
+    add_prog(f, Prog { fast: true, own: .Some(id.clone()), ..prog(60, "quick.exe") })
+    f.with({ mut s => s.stick() })
+    let _ = close(f, 60)
+}
+
+/// The loudest that any program is heard, if 1 is right.
+fn loudest(f: view std.sync.Mutex<Pc>) -> f32 {
+    f.with({ mut s =>
+        let most: f32 = 0.0
+        for p in s.progs { if p.playing { for x in s.heard(p) { most = most.max(x) } } }
+        most
+    })
+}
+
+fn one_stuck_case(stuck_at: Option<(f32, bool)>, slider: f32, output: f32) {
+    let what = "slider at $slider, output at $output"
+    if stuck_at is .Some(x) { what = "stuck at ${x.0}, still in a hurry: ${x.1}, $what" }
+    let start = pc()
+    start.soft.push("steam")
+    start.set("steam", true)
+    start.volumes.insert("dac", Volume { level: grid("dac", output) })
+    // already plays there
+    start.progs = [Prog { own: .Some("steam"), ..prog(1, "cs2.exe") }]
+    let f = std.sync.Mutex.new(move start)
+    if stuck_at is .Some(x) {
+        hurry(f, "steam", x.0)
+        if x.1 { add_prog(f, Prog { fast: true, own: .Some("steam"), ..prog(6, "quick.exe") }) }
+    }
+    turn(f, "steam", slider)
+    provide { World.Fake(f) } {
+        let s = settings()
+        s.channels[GAME].sink = .Some("steam")
+        let a = on(s)
+        assert(is_it(a.status.sinks[GAME], "steam"))
+        for _ in 0u64..8 {
+            if loudest(f) >= 1.03 { let _ = dbg("$what: ${loudest(f)} times as loud as it should be") }
+            assert(loudest(f) < 1.03)
+            wait(f, mut a, 250)
+        }
+        assert_heard(f, what)
+        // the volume keys
+        for v in [0.3f32, 0.9, 0.05, 0.6] {
+            turn(f, "steam", v)
+            wait(f, mut a, 1250)
+            assert_heard(f, "$what, then moved to $v")
+        }
+        assert((a.status.stuck[GAME] is .Some(_)) == (stuck_at is .Some(_)))
+    }
+    assert_sense(move f)
+}
+
+test "a volume that is stuck since before we came is noticed" {
+    // in the first cases somebody was in a hurry there, in the others somebody still is
+    let cases: Vec<Option<(f32, bool)>> = [.None, .Some((1.0, false)), .Some((0.5, false)), .Some((0.2, false)), .Some((1.0, true)), .Some((0.3, true))]
+    let n: u64 = 0
+    for c in cases {
+        for (slider, output) in [(1.0f32, 1.0f32), (1.0, 0.2), (0.2, 1.0), (0.2, 0.2), (0.5, 0.4)] {
+            one_stuck_case(c, slider, output)
+            n += 1
+        }
+    }
+    assert(n == 30)
+}
+
+fn none_stuck(a: Arranger) -> bool { a.status.stuck.view_of().all({ x => x is .None }) }
+
+test "a volume that gets stuck behind our back is noticed" {
+    let start = pc()
+    start.soft = ["steam", "spdif"]
+    // one program on the first channel, and one on another
+    start.progs.retain({ p => p.pid <= 2 })
+    start.set("spdif", true)
+    // on this one since before we came
+    start.progs[1].own = .Some("spdif")
+    let f = std.sync.Mutex.new(move start)
+    hurry(f, "spdif", 0.4)
+    provide { World.Fake(f) } {
+        let s = settings()
+        s.channels[GAME].sink = .Some("steam")
+        s.channels[MEDIA].sink = .Some("spdif")
+        let a = on(s)
+        assert(is_it(a.status.sinks[GAME], "steam") && is_it(a.status.sinks[MEDIA], "spdif"))
+        wait(f, mut a, 1500)
+        assert_heard(f, "at first")
+        assert(a.status.stuck[GAME] is .None && a.status.stuck[MEDIA] is .Some(_))
+        assert(f.with({ mut x => x.lift[MEDIA] > 5.0 }))
+
+        hurry(f, "steam", vol(f, "steam").level)
+        for v in [0.55f32, 0.9, 0.1] {
+            turn(f, "steam", v)
+            wait(f, mut a, 1250)
+            assert_heard(f, "after a volume key")
+        }
+        assert(a.status.stuck[GAME] is .Some(_))
+
+        // off and on again, with devices that work as they should
+        a.set_power(false)
+        f.with({ mut x => x.stuck = Map.new() })
+        a.set_power(true)
+        wait(f, mut a, 1500)
+        assert_heard(f, "the next time")
+        assert(none_stuck(a))
+    }
+    assert_sense(move f)
+}
+
+test "a volume that follows its slider is left alone" {
+    // also with an effect that makes everything a little louder
+    for effect in [0.0f32, 3.0, -6.0] {
+        let start = pc()
+        start.soft.push("steam")
+        start.progs.retain({ p => p.pid == 1 })
+        start.effect = effect
+        let f = std.sync.Mutex.new(move start)
+        provide { World.Fake(f) } {
+            let a = on(settings())
+            wait(f, mut a, 3000)
+            // turned slowly, in small and big steps, up and down
+            for (from, to, steps) in [(0.6f32, 1.0f32, 9u64), (1.0, 0.1, 14), (0.1, 0.8, 4), (0.8, 0.7, 5), (0.7, 0.75, 1)] {
+                for i in 0..steps + 1 {
+                    turn(f, "steam", from + (to - from) * i.to_f32() / steps.to_f32())
+                    wait(f, mut a, 250)
+                    if !none_stuck(a) { let _ = dbg("effect $effect, from $from to $to, step $i") }
+                    assert(none_stuck(a))
+                }
+                wait(f, mut a, 2000)
+                assert(none_stuck(a))
+                assert((dsp.lin_to_db(loudest(f)) - effect).abs() < 0.3)
+            }
+            // once it is known, nobody is asked any more
+            let asked = f.with({ mut s => s.asked })
+            wait(f, mut a, 60000)
+            assert(f.with({ mut s => s.asked }) == asked && listened(f, false).is_empty())
+        }
+        assert_sense(move f)
+    }
+}
+
+test "nobody is listened to while everything is muted" {
+    let start = pc()
+    start.soft.push("steam")
+    start.progs.retain({ p => p.pid == 1 })
+    start.volumes.insert("dac", Volume { level: grid("dac", 0.5), muted: true })
+    let f = std.sync.Mutex.new(move start)
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        for to in [0.7f32, 0.2, 0.9] {
+            wait(f, mut a, 5000)
+            assert(listened(f, false).is_empty() && vol(f, "steam").muted)
+            // somebody is quick while it is quiet, and then the sound is wanted again, at another volume
+            hurry(f, "steam", 0.5)
+            turn(f, "steam", to)
+            wait(f, mut a, 1250)
+            assert_heard(f, "back at $to")
+            f.with({ mut s => s.volumes.insert("steam", Volume { level: grid("steam", to), muted: true }) })
+        }
+    }
+    assert_sense(move f)
+}
+
+test "nobody is listened to where nobody can be in a hurry" {
+    let start = pc()
+    start.soft = ["steam", "spdif"]
+    for d in start.devices.clone() { start.steady.push(d.id.clone()) }
+    let f = std.sync.Mutex.new(move start)
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        for v in [0.3f32, 0.9, 0.05, 0.6] {
+            turn(f, "steam", v)
+            wait(f, mut a, 5000)
+            assert_heard(f, "after a volume key")
+            assert(listened(f, false).is_empty())
+        }
+        assert(f.with({ mut s => s.asked }) == 0)
+    }
+    assert_sense(move f)
+}
+
+/// Our own devices as they are right after they were added: named and switched off.
+fn own_devices(active: bool) -> Vec<audio.Device> {
+    let v: Vec<audio.Device> = []
+    let part: u64 = 0
+    for n in ["Gaming", "Chat", "Media", "Aux", "Microphone"] {
+        v.push(dev("t$part", "Tizbas - $n", true, active, .Own(part)))
+        v.push(dev("e$part", "Tizbas - $n (internal)", false, active, .Own(part)))
+        part += 1
+    }
+    v
+}
+
+fn with_own(s: Pc) -> Pc {
+    let c = s.clone()
+    for d in own_devices(false) { c.devices.push(d.clone()) }
+    c
+}
+
+fn own_on(f: view std.sync.Mutex<Pc>, mic_only: bool) -> bool {
+    f.with({ mut s => s.devices.view_of().any({ d => d.active && if mic_only { d.kind == audio.Kind.Own(audio.MIC) } else { d.kind.is_own() } }) })
+}
+
+test "our own devices come first" {
+    for sonar in [false, true] {
+        let f = std.sync.Mutex.new(move with_own(if sonar { after_sonar() } else { pc() }))
+        provide { World.Fake(f) } {
+            let before = picture(f)
+            let a = on(all_four())
+            assert(sinks(a) == "t0 t1 t2 t3" && is_out(a, "dac"))
+            assert(all_at(f, [1, 2]) == "t0 t2")
+            // nobody needs the microphone
+            assert(!own_on(f, true))
+            // Sonar's plugin has nothing to do with these
+            assert(copies(f) == if sonar { "oo" } else { "" })
+            a.set_power(false)
+            if !sonar { assert_same(picture(f), before) }
+            // a program that has picked one would play into nothing
+            assert(!own_on(f, false))
+        }
+        assert_sense(move f)
+    }
+}
+
+/// Whoever left one switched on, it is off again afterwards, and never what Windows plays on.
+test "our own devices are off while we are" {
+    let start = pc()
+    for d in own_devices(true) { start.devices.push(d.clone()) }
+    let f = std.sync.Mutex.new(move start)
+    defaults(f, true, "t0")
+    defaults(f, false, "e4")
+    provide { World.Fake(f) } {
+        let a = on(with_mic(heard_on(["dac"])))
+        assert(sinks(a) == "t0 t1 t2 -" && is_out(a, "dac") && is_it(a.status.input, "mic"))
+        assert(inputs(f) == "e4 e4 e4")
+        a.set_power(false)
+        assert(outputs(f) == "dac dac dac" && inputs(f) == "mic mic mic")
+        for id in ["t0", "t1", "t2", "t4", "e4"] { assert(!active(f, id)) }
+    }
+    assert_sense(move f)
+}
+
+/// While Windows sets them up, they come one by one, are switched on, and each of them becomes the default
+/// device right away.
+test "adding our own devices while everything plays" {
+    let f = std.sync.Mutex.new(move pc())
+    provide { World.Fake(f) } {
+        let a = on(settings())
+        let before = sinks(a)
+        a.set_job(.Asking(true))
+        a.tick(EVERYTHING)
+        a.set_job(.Working(true))
+        for d in own_devices(true) {
+            defaults(f, d.output, d.id)
+            f.with({ mut s => s.devices.push(d.clone()) })
+            later(f, 300)
+            a.tick(EVERYTHING)
+            assert(a.is_on() && sinks(a) == before)
+            // the sound goes on, and so does the voice
+            assert(outputs(f) == "steam steam spdif" && inputs(f) == "mic mic mic")
+        }
+        for d in own_devices(false) { set(f, d.id, false) }
+        a.set_job(.Done { add: true, trouble: .None })
+        a.tick(EVERYTHING)
+        // also instead of the jack that was chosen by hand
+        assert(sinks(a) == "t0 t1 t2 -")
+        assert(all_at(f, [1, 2, 5]) == "t0 t2 t1")
+        assert(a.status.job is .None && a.news[a.news.len() - 1] == News.Own { add: true, trouble: .None })
+
+        // a no from the user changes nothing
+        a.set_job(.Asking(false))
+        a.tick(EVERYTHING)
+        a.set_job(.Done { add: false, trouble: .Some(.Refused) })
+        a.tick(EVERYTHING)
+        assert(sinks(a) == "t0 t1 t2 -")
+
+        // and removing them moves everything over before they disappear
+        a.set_job(.Asking(false))
+        a.tick(EVERYTHING)
+        a.set_job(.Working(false))
+        a.tick(EVERYTHING)
+        assert(is_it(a.status.sinks[GAME], "steam"))
+        assert(!own_on(f, false))
+        f.with({ mut s => s.devices.retain({ d => !d.kind.is_own() }) })
+        a.set_job(.Done { add: false, trouble: .None })
+        a.tick(EVERYTHING)
+        assert(a.is_on() && at(f, 1) == "steam")
+    }
+    assert_sense(move f)
+}
+
+/// The volume mixer in Windows' settings offers them, and so do programs.
+test "picking one of ours picks the channel" {
+    let f = std.sync.Mutex.new(move with_own(pc()))
+    provide { World.Fake(f) } {
+        let a = on(heard_on(["dac"]))
+        add_prog(f, Prog { route: audio.Route { media: .Some("t2"), calls: .Some("t2") }, ..prog(30, "radio.exe") })
+        add_prog(f, Prog { own: .Some("t1"), ..prog(31, "yap.exe") })
+        a.tick(EVERYTHING)
+        later(f, 5000)
+        a.tick(EVERYTHING)
+        assert(app_of(a, "radio.exe").channel == MEDIA && app_of(a, "yap.exe").channel == CHAT)
+        assert(all_at(f, [30, 31]) == "t2 t1")
+        a.set_power(false)
+        // that was the user's own choice
+        assert(is_it(route_of(f, 30).media, "t2"))
+    }
+    assert_sense(move f)
+}
+
+fn pass(f: view std.sync.Mutex<Pc>, mut a: Arranger, ms: u64) needs { World } {
+    later(f, ms)
+    a.tick(Look {})
+}
+
+fn record(f: view std.sync.Mutex<Pc>, id: str) {
+    f.with({ mut s =>
+        s.recorded.clear()
+        if id != "" { s.recorded.push(id.clone()) }
+    })
+}
+
+/// The driver hands out late what was played into it while nobody recorded.
+test "our own microphone stays in step while a call is muted" {
+    let f = std.sync.Mutex.new(move with_own(pc()))
+    provide { World.Fake(f) } {
+        let a = on(with_mic(heard_on(["dac"])))
+        // rather than somebody else's cable
+        assert(if a.status.cable is .Some(d) { d.id == "e4" } else { false })
+        pass(f, mut a, 250)
+        assert(!a.status.mic_open)
+        record(f, "e4")
+        pass(f, mut a, 250)
+        // fed at once, with somebody at the other end
+        assert(f.with({ mut s => is_it(s.mic.cable, "t4") && is_it(s.mic.end, "e4") }) && a.status.mic_open)
+        record(f, "")
+        for minutes in [1u64, 8] {
+            pass(f, mut a, minutes * 60000)
+            // ready for the first word
+            assert(a.status.mic_open)
+        }
+        record(f, "e4")
+        pass(f, mut a, 250)
+        assert(a.status.mic_open)
+        record(f, "")
+        pass(f, mut a, 250)
+        pass(f, mut a, 600000)
+        // the call is over
+        assert(!a.status.mic_open)
+        // a cable that forgets is fed all the time
+        f.with({ mut s => s.devices.retain({ d => !d.kind.is_own() }) })
+        a.tick(EVERYTHING)
+        assert(f.with({ mut s => is_it(s.mic.cable, "cable-in") && s.mic.end is .None }))
+    }
+    assert_sense(move f)
+}
+
+/// The first version has written files like this one, and they may still have to be put back.
+test "the notes of the first version can be read" {
+    let text = "{\"on\":true,\"outputs\":[\"dac\",null,\"dac\"],\"inputs\":[\"mic\",\"mic\",\"mic\"],\"taken\":[\"steam\"],\"listening\":\"dac\",\"speaking\":null,\"switched_on\":[\"steam\"],\"volumes\":[[\"steam\",0.5,true],[\"jack\",1.0,false]],\"routes\":{\"C:\\\\Apps\\\\daw.exe\":{\"from\":[\"headset\",null],\"to\":[\"spdif\"]}},\"borrowed\":[],\"hushed\":[[\"dac\",2]]}"
+    let m = std.json.decode<Memory>(text)?
+    assert(m.on && m.outputs[1] is .None && is_it(m.listening, "dac"))
+    assert(m.volumes == [Kept { id: "steam", level: 0.5, muted: true }, Kept { id: "jack", level: 1.0, muted: false }])
+    assert(m.hushed == [Hushed { output: "dac", number: 2 }])
+    assert(m.routes.find(.Some("C:\\Apps\\daw.exe")) == .Some(0))
+    assert(m.routes.v[0] == Moved { from: audio.Route { media: .Some("headset") }, to: ["spdif"] })
+    // and the other way round
+    assert(std.json.encode(m) == text)
+}

@@ -1,0 +1,111 @@
+/// The microphone's own path: real microphone, strip, then the virtual cable that calls and games record
+/// from. Optionally also into your own ears.
+namespace audio
+
+/// The buffers it fills: for the cable and for your ears.
+const TO_CABLE: u64 = RINGS - 2
+const TO_EARS: u64 = RINGS - 1
+
+const TAPE_SIZE: u64 = 384000
+
+priv fn speak(h: Hub, post: u64, id: str) needs { win.Win } fails { win.Fault } {
+    let devices = Devices.new()?
+    defer devices.close()
+    let rec = Recorder.microphone(devices, id, Format { rate: 48000, chans: 1 })?
+    defer rec.close()
+    let strip = dsp.MicStrip.new(win.weights())
+    let words: Vec<u32> = Vec.filled(MIC_WORDS, 0)
+    let seen: u32 = 0
+    let packet = room_for_packets(1)
+    let buf: Vec<f32> = Vec.with_capacity(48000)
+    let tape: Vec<f32> = []
+    let tape_at: u64 = 0
+    let before = MicTest.Off
+    let first = true
+    rec.start()?
+    h.report(post)
+    while !h.posts[post].stop.get() {
+        if win.wait([rec.ready, h.posts[post].nudge], 1000) is .None {
+            rec.check()?
+            continue
+        }
+        buf.clear()
+        while rec.next(mut packet)? is .Some((n, sound)) {
+            for i in 0..n { buf.push(if sound && packet[i].is_finite() { packet[i] } else { 0.0 }) }
+        }
+        if buf.len() == 0 { continue }
+        if !first { h.mic.holes.add(rec.holes) }
+        rec.holes = 0
+        first = false
+        let t = win.now()
+        if h.mic.params.news(mut seen, mut words) { strip.set(read_mic(words)) }
+
+        let now = h.mic_test()
+        if now != before {
+            if now == .Record {
+                tape.clear()
+                tape.reserve(TAPE_SIZE)
+                h.mic.has_tape.set(false)
+            }
+            tape_at = 0
+            before = now
+        }
+        match now {
+            .Record => {
+                let room = TAPE_SIZE - tape.len()
+                for i in 0..std.num.min(buf.len(), room) { tape.push(buf[i]) }
+                h.mic.test_at.set(tape.len().to_f32() / TAPE_SIZE.to_f32())
+                h.mic.has_tape.set(tape.len() > 4800)
+                if buf.len() >= room { h.set_mic_test(.Off) }
+            }
+            .Play => {
+                if tape.len() == 0 { h.set_mic_test(.Off) } else {
+                    for i in 0..buf.len() {
+                        buf[i] = tape[tape_at]
+                        tape_at = (tape_at + 1) % tape.len()
+                    }
+                    h.mic.test_at.set(tape_at.to_f32() / tape.len().to_f32())
+                }
+            }
+            .Off => h.mic.test_at.set(0.0)
+        }
+
+        strip.process(mut buf, h.mic.taps, h.mic.watched.get(), t)
+        // nobody on the call should hear the test
+        if now == .Play { h.rings[TO_CABLE].push_silence(buf.len(), t) } else { let _ = h.rings[TO_CABLE].push(buf, t) }
+        let _ = h.rings[TO_EARS].push(buf, t)
+        let v = std.mem.replace(mut strip.levels, dsp.MicLevels {})
+        h.mic.show(v)
+    }
+}
+
+fn Mic.show(m: Mic, v: dsp.MicLevels) {
+    m.input.raise(v.input)
+    m.output.raise(v.output)
+    m.gate_input.set(v.gate_input)
+    m.compressed.raise(v.compressed)
+    m.limited.raise(v.limited)
+    m.held.raise(v.held)
+    m.gate_threshold.set(v.gate_threshold)
+    m.gate_open.set(v.gate_open)
+    m.voice.set(v.voice)
+}
+
+/// Listens at the other end of a cable for as long as we play into it, and throws it away. The driver of our
+/// own devices goes on where the last listener stopped, so whoever came back after a while heard nothing at
+/// first, and then everything up to 0.7 s late. While somebody listens it stays in step, as long as they
+/// start before the playing does and stop after it.
+priv fn keep(h: Hub, post: u64, id: str) needs { win.Win } fails { win.Fault } {
+    let devices = Devices.new()?
+    defer devices.close()
+    let rec = Recorder.microphone(devices, id, Format { rate: 48000, chans: 1 })?
+    defer rec.close()
+    let buf = room_for_packets(1)
+    rec.start()?
+    h.report(post)
+    while !h.posts[post].stop.get() {
+        // what doesn't fit meanwhile is lost, and nobody misses it
+        let _ = win.wait([h.posts[post].nudge], 1000)
+        while rec.next(mut buf)? is .Some(_) {}
+    }
+}

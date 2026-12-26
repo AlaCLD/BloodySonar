@@ -1,0 +1,213 @@
+/// Built-in test sounds, made from scratch so there is always something to tune with.
+namespace dsp
+
+const PI32: f32 = 3.1415927
+const TAU32: f32 = 6.2831855
+pub const TAU: f64 = 6.283185307179586
+
+@derive(Copy, std.Eq, Show)
+pub enum TestSound { Music, Steps, Sweep, Noise }
+
+pub const TEST_SOUNDS: [TestSound; 4] = [TestSound.Music, TestSound.Steps, TestSound.Sweep, TestSound.Noise]
+
+/// Makes the sound as one loop of interleaved stereo. Takes a moment; not for audio threads.
+pub fn make_sound(kind: TestSound, rate: f64) -> Vec<f32> {
+    let r = rate.to_f32()
+    let (s, level): (Vec<f32>, f32) = match kind {
+        .Music => (music(r), 0.5)
+        .Steps => (steps(r), 0.45)
+        .Sweep => (sweep(r), 0.16)
+        .Noise => (pink(r), 0.32)
+    }
+    let peak: f32 = 1e-6
+    for x in s { peak = peak.max(x.abs()) }
+    for i in 0..s.len() { s[i] *= level / peak }
+    s
+}
+
+/// Adds a sound that starts at `at` seconds. Tails that run past the end wrap around, so the loop has no
+/// seam.
+priv fn add(mut out: [f32], rate: f32, at: f32, pan: f32, seconds: f32, f: f32 -> f32) {
+    let total = out.len() / 2
+    let start = (at * rate).to_u64()
+    let l = ((pan + 1.0) * PI32 / 4.0).cos() * 1.414
+    let r = ((pan + 1.0) * PI32 / 4.0).sin() * 1.414
+    for i in 0..(seconds * rate).to_u64() {
+        let x = f(i.to_f32() / rate)
+        let k = (start + i) % total
+        out[2 * k] += x * l
+        out[2 * k + 1] += x * r
+    }
+}
+
+/// Four bars: drums, bass, chords and a melody, spread over the whole spectrum.
+priv fn music(rate: f32) -> Vec<f32> {
+    let beat: f32 = 60.0 / 100.0
+    let out: Vec<f32> = Vec.filled((beat * 16.0 * rate).to_u64() * 2, 0.0)
+    let rng = Rng.new(0xB4551234)
+    for b in 0u64..16 {
+        let t0 = b.to_f32() * beat
+        if b % 2 == 0 || b == 11 || b == 15 {
+            let ph: f32 = 0.0
+            add(mut out, rate, t0, 0.0, 0.4) { t =>
+                ph += (46.0 + 120.0 * (-t * 38.0).exp()) / rate
+                (ph * TAU32).sin() * (-t * 9.0).exp() * 0.95 + rng.next() * (-t * 400.0).exp() * 0.25
+            }
+        } else {
+            let lp: f32 = 0.0
+            add(mut out, rate, t0, 0.05, 0.3) { t =>
+                let n = rng.next()
+                lp += (n - lp) * 0.55
+                (n - lp) * (-t * 18.0).exp() * 0.5 + lp * (-t * 26.0).exp() * 0.35 + (t * 185.0 * TAU32).sin() * (-t * 24.0).exp() * 0.4
+            }
+        }
+        for h in 0u64..4 {
+            let loud: f32 = if h == 0 { 0.16 } else if h == 2 { 0.2 } else { 0.07 }
+            let len: f32 = if h == 2 { 30.0 } else { 70.0 }
+            let a: f32 = 0.0
+            let c: f32 = 0.0
+            add(mut out, rate, t0 + h.to_f32() * beat / 4.0, 0.3, 0.15) { t =>
+                let n = rng.next()
+                // two differences make a bright, thin hat
+                let d = n - a
+                a = n
+                let e = d - c
+                c = d
+                e * (-t * len).exp() * loud
+            }
+        }
+    }
+    let chords: [[f32; 3]; 4] = [[220.0, 261.63, 329.63], [174.61, 220.0, 261.63], [261.63, 329.63, 392.0], [196.0, 246.94, 293.66]]
+    let roots: [f32; 4] = [55.0, 43.65, 65.41, 49.0]
+    let line: [(f32, f32); 5] = [(0.0, 0.9), (1.5, 0.45), (2.0, 0.7), (3.0, 0.45), (3.5, 0.45)]
+    let sides: [(f32, f32); 2] = [(-0.8, 0.9965), (0.8, 1.0035)]
+    for bar in 0u64..4 {
+        let t0 = bar.to_f32() * beat * 4.0
+        for (step, len) in line {
+            let f = roots[bar] * (if step == 3.5 { 2.0 } else { 1.0 })
+            let ph: f32 = 0.0
+            let lp: f32 = 0.0
+            add(mut out, rate, t0 + step * beat, 0.0, len * beat) { t =>
+                ph = (ph + f / rate) % 1.0
+                let saw = 1.0 - 2.0 * ph
+                lp += (saw - lp) * (TAU32 * (180.0 + 700.0 * (-t * 9.0).exp()) / rate).min(1.0)
+                let env = (t * 200.0).min(1.0) * ((len * beat - t) * 60.0).clamp(0.0, 1.0)
+                ((ph * TAU32).sin() * 0.5 + lp * 0.35) * env
+            }
+        }
+        for i in 0u64..3 {
+            let f = chords[bar][i]
+            for (side, detune) in sides {
+                let ph = i.to_f32() * 0.3
+                let lp: f32 = 0.0
+                add(mut out, rate, t0, side, beat * 4.0 + 0.25) { t =>
+                    ph = (ph + f * detune / rate) % 1.0
+                    let saw = 1.0 - 2.0 * ph
+                    let open = 700.0 + 900.0 * (0.5 - 0.5 * (t / (beat * 4.0) * TAU32).cos())
+                    lp += (saw - lp) * (TAU32 * open / rate).min(1.0)
+                    lp * 0.075 * (t * 6.0).min(1.0) * ((beat * 4.0 + 0.25 - t) * 4.0).clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+    let tune: [(f32, f32); 15] = [(0.0, 659.26), (0.75, 587.33), (1.5, 523.25), (2.5, 587.33), (4.0, 523.25), (5.5, 440.0), (6.0, 523.25), (8.0, 659.26), (8.75, 783.99), (9.5, 659.26), (11.0, 587.33), (12.0, 587.33), (13.5, 493.88), (14.0, 587.33), (15.0, 493.88)]
+    let echoes: [(f32, f32, f32); 3] = [(0.0, 1.0, -0.15), (0.75, 0.3, 0.7), (1.5, 0.12, -0.7)]
+    for (b, f) in tune {
+        for (echo, gain, pan) in echoes {
+            add(mut out, rate, (b + echo) * beat, pan, 0.8) { t =>
+                let m = (t * f * 2.0 * TAU32).sin() * 1.6 * (-t * 7.0).exp()
+                (t * f * TAU32 + m).sin() * (-t * 5.0).exp() * (t * 800.0).min(1.0) * 0.16 * gain
+            }
+        }
+    }
+    out
+}
+
+/// Someone walking a circle around you.
+priv fn steps(rate: f32) -> Vec<f32> {
+    let gap: f32 = 0.52
+    let out: Vec<f32> = Vec.filled((16.0 * gap * rate).to_u64() * 2, 0.0)
+    let rng = Rng.new(0x57E95001)
+    let feet: [(f32, f32); 2] = [(0.0, 1.0), (0.085, 0.55)]
+    for i in 0u64..16 {
+        let around = i.to_f32() / 16.0 * TAU32
+        let pan = around.sin()
+        let near = 0.75 + 0.25 * around.cos()
+        let weight: f32 = if i % 2 == 0 { 1.0 } else { 0.88 }
+        for (late, part) in feet {
+            let lp: f32 = 0.0
+            let lp2: f32 = 0.0
+            let ph: f32 = 0.0
+            let grit = 0.10 + 0.05 * rng.next().abs()
+            add(mut out, rate, i.to_f32() * gap + late, pan * 0.95, 0.22) { t =>
+                let n = rng.next()
+                lp += (n - lp) * 0.42
+                lp2 += (lp - lp2) * 0.06
+                ph += (72.0 + 60.0 * (-t * 60.0).exp()) / rate
+                let thud = (ph * TAU32).sin() * (-t * 34.0).exp() * 0.8
+                let scrape = (lp - lp2) * ((-t * 55.0).exp() * 0.7 + (-t * 16.0).exp() * grit)
+                (thud + scrape) * near * weight * part
+            }
+        }
+    }
+    out
+}
+
+/// 20 Hz to 20 kHz in 12 seconds. Good for finding peaks, dips and rattles.
+priv fn sweep(rate: f32) -> Vec<f32> {
+    let seconds: f64 = 12.0
+    let n = (seconds * rate.to_f64()).to_u64()
+    let k = std.f64.ln(1000.0)
+    let out: Vec<f32> = Vec.with_capacity(n * 2 + rate.to_u64() * 2)
+    for i in 0..n {
+        let t = i.to_f64() / n.to_f64()
+        let phase = 20.0 * seconds / k * ((t * k).exp() - 1.0)
+        let edge = ((t * 60.0).min(1.0) * ((1.0 - t) * 40.0).min(1.0)).to_f32()
+        let x = ((phase % 1.0) * TAU).sin().to_f32() * edge
+        out.push(x)
+        out.push(x)
+    }
+    // a breath before it starts over
+    for _ in 0..rate.to_u64() * 2 { out.push(0.0) }
+    out
+}
+
+/// Paul Kellet's filter.
+priv fn pink_side(mut rng: Rng, len: u64) -> Vec<f32> {
+    let b: [f32; 7] = [0.0; 7]
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len {
+        let w = rng.next()
+        b[0] = 0.99886 * b[0] + w * 0.0555179
+        b[1] = 0.99332 * b[1] + w * 0.075076
+        b[2] = 0.96900 * b[2] + w * 0.153852
+        b[3] = 0.86650 * b[3] + w * 0.310486
+        b[4] = 0.55000 * b[4] + w * 0.5329522
+        b[5] = -0.7616 * b[5] - w * 0.0168980
+        let s = w * 0.5362
+        for i in 0..7 { s += b[i] }
+        b[6] = w * 0.115926
+        out.push(s)
+    }
+    out
+}
+
+/// Equal energy in every octave, the standard sound for judging balance.
+priv fn pink(rate: f32) -> Vec<f32> {
+    let n = (rate * 8.0).to_u64()
+    let mix = (rate * 0.1).to_u64()
+    let rng = Rng.new(0x91114B0B)
+    let l = pink_side(mut rng, n + mix)
+    let r = pink_side(mut rng, n + mix)
+    for i in 0..mix {
+        let k = i.to_f32() / mix.to_f32() * PI32 / 2.0
+        l[i] = l[i] * k.sin() + l[n + i] * k.cos()
+        r[i] = r[i] * k.sin() + r[n + i] * k.cos()
+    }
+    let out: Vec<f32> = Vec.with_capacity(n * 2)
+    for i in 0..n {
+        out.push(l[i])
+        out.push(r[i])
+    }
+    out
+}

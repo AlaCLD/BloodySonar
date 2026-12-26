@@ -1,0 +1,610 @@
+/// Drawing with Direct2D, into a window or a picture. All sizes are in units of 1/96 inch, so
+/// everything keeps its size on screens with other pixel densities.
+namespace ui
+
+@derive(Copy, std.Eq, Show)
+pub struct Style {
+    pub size: f32
+    pub weight: u32
+    /// Digits of equal width, for numbers that change.
+    pub digits: bool = false
+}
+
+pub fn style(size: f32, weight: u32) -> Style { Style { size, weight } }
+pub fn Style.even(s: Style) -> Style { Style { size: s.size, weight: s.weight, digits: true } }
+
+@derive(Copy, std.Eq, Show)
+pub enum Align { Left, Center, Right }
+
+/// What shapes are filled with.
+@derive(Copy, std.Eq, Show)
+pub enum Paint {
+    Solid(theme.Color)
+    /// The frequency colours from one x to another.
+    Spectrum { from: f32, to: f32, alpha: f32 }
+    /// One colour fading out from one y to another.
+    Fade { color: theme.Color, from: f32, to: f32 }
+}
+
+@derive(Copy)
+priv struct Laid { layout: u64, w: f32, h: f32, seen: u64 }
+
+/// A text as it was drawn.
+@derive(Show, std.Eq)
+pub struct Seen {
+    pub text: str
+    pub at: R
+    /// The room it needs and has: the width of a line, the height of a paragraph.
+    pub needs: f32
+    pub has: f32
+}
+
+pub struct Gfx {
+    d3d: u64 = 0
+    dc: u64 = 0
+    factory: u64 = 0
+    dw: u64 = 0
+    brush: u64 = 0
+    round: u64 = 0
+    family: Vec<u16> = []
+    tabular: u64 = 0
+    formats: std.Map<u64, u64> = Map.new()
+    layouts: std.Map<u64, Laid> = Map.new()
+    icons: std.Map<u64, u64> = Map.new()
+    /// The pictures of programs, 0 for those without.
+    images: std.Map<str, u64> = Map.new()
+    spectrum: u64 = 0
+    fades: std.Map<u32, u64> = Map.new()
+    /// Where the drawing goes: a window has a chain of pictures, everything else just one.
+    chain: u64 = 0
+    target: u64 = 0
+    width: u32 = 0
+    height: u32 = 0
+    pub scale: f32 = 1.0
+    frame: u64 = 0
+    clips: Vec<R> = []
+    /// Multiplies the opacity of everything, for things that are switched off.
+    pub fade: f32 = 1.0
+    /// Collects every text and where it is, when somebody wants to check.
+    pub watched: bool = false
+    pub seen: Vec<Seen> = []
+}
+
+const IID_D2D: win.Guid = win.guid(0xBB12D362, 0xDAEE, 0x4B9A, 0xAA1D_14BA401CFA1F)
+const IID_DWRITE: win.Guid = win.guid(0xB859EE5A, 0xD838, 0x4B5B, 0xA2E8_1ADC7D93DB48)
+const IID_DXGI_DEVICE: win.Guid = win.guid(0x77DB970F, 0x6276, 0x48BA, 0xBA28_070143B4392C)
+const IID_DXGI_FACTORY: win.Guid = win.guid(0x50C83A1C, 0xE072, 0x4C48, 0x87B0_3630FA36A6D0)
+const IID_SURFACE: win.Guid = win.guid(0xCAFCB56C, 0x6AC3, 0x4889, 0xBF47_9E23BBD260EC)
+const CLS_IMAGING: win.Guid = win.guid(0xCACAF262, 0x9370, 0x4615, 0xA13B_9F5539DA4C0A)
+const IID_IMAGING: win.Guid = win.guid(0xEC5EC8A9, 0xC395, 0x4314, 0x9C77_54D7A935FF70)
+const PIXELS_PBGRA: win.Guid = win.guid(0x6FDDC324, 0x4E03, 0x4BFE, 0xB185_3D77768DC910)
+const PIXELS_BGRA: win.Guid = win.guid(0x6FDDC324, 0x4E03, 0x4BFE, 0xB185_3D77768DC90F)
+const PNG: win.Guid = win.guid(0x1B7CFAF4, 0x713F, 0x473C, 0xBBCD_6137425FAEAF)
+
+/// Two numbers side by side, the way Direct2D takes points and sizes.
+fn pair(x: f32, y: f32) -> u64 { x.to_bits().to_u64() | (y.to_bits().to_u64() << 32) }
+fn pair_of(a: u32, b: u32) -> u64 { a.to_u64() | (b.to_u64() << 32) }
+pub fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+fn edges(a: R) -> [f32; 4] { [a.x, a.y, a.right(), a.bottom()] }
+
+/// The number of a text, or of anything else that has been made into one. The same thing always has
+/// the same number.
+@overflow(wrap)
+pub fn blend(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9E3779B97F4A7C15
+    y ^ (y >> 29)
+}
+
+@overflow(wrap)
+pub fn hash_text(s: str) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for b in std.bytes.of_str(s) { h = (h ^ b.to_u64()) * 0x100000001B3 }
+    h
+}
+
+pub fn Gfx.new() -> Gfx needs { win.Win } fails { win.Fault } {
+    let g = Gfx {}
+    // the graphics card, or the processor if there is none
+    let hr: i32 = 0
+    for kind in [1i32, 5] {
+        hr = win.Win.d3d(0, kind, 0, 0x20, 0, 0, 7, mut g.d3d, 0, 0)
+        if g.d3d != 0 { break }
+    }
+    if g.d3d == 0 { fail win.Fault { code: hr } }
+    win.sure(win.Win.d2d(0, IID_D2D, 0, mut g.factory))?
+    let dxgi = win.ask(g.d3d, IID_DXGI_DEVICE)?
+    defer win.release(dxgi)
+    win.sure(win.Win.m_u(win.slot(dxgi, 12), dxgi, 1))?
+    let dev: u64 = 0
+    win.sure(win.Win.m_po(win.slot(g.factory, 17), g.factory, dxgi, mut dev))?
+    defer win.release(dev)
+    win.sure(win.Win.m_uo(win.slot(dev, 4), dev, 0, mut g.dc))?
+    win.Win.d_i(win.slot(g.dc, 34), g.dc, 2)
+    win.sure(win.Win.dwrite(0, IID_DWRITE, mut g.dw))?
+    g.family = win.wide(if g.has_font("Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" })
+    win.sure(win.Win.m_o64(win.slot(g.dw, 16), g.dw, mut g.tabular))?
+    // digits of equal width: the feature is called "tnum"
+    win.sure(win.Win.m_p(win.slot(g.tabular, 3), g.tabular, pair_of(1836412532, 1)))?
+    // everything round, no dashes
+    win.sure(win.Win.m_dashes(win.slot(g.factory, 11), g.factory, [2, 2, 2, 2, (10.0f32).to_bits(), 0, 0], 0, 0, mut g.round))?
+    win.sure(win.Win.m_solid(win.slot(g.dc, 8), g.dc, [1.0, 1.0, 1.0, 1.0], 0, mut g.brush))?
+    let stops: Vec<f32> = []
+    for i in 0u64..6 {
+        let c = theme.SPECTRUM[i]
+        for v in [theme.STOPS[i], c.r, c.g, c.b, 1.0] { stops.push(v) }
+    }
+    g.spectrum = g.gradient(stops)?
+    g
+}
+
+priv fn Gfx.has_font(g: Gfx, name: str) -> bool needs { win.Win } {
+    let fonts: u64 = 0
+    if win.Win.m_op(win.slot(g.dw, 3), g.dw, mut fonts, 0) < 0 { return false }
+    defer win.release(fonts)
+    let (at, there) = (0u32, 0i32)
+    win.Win.m_find(win.slot(fonts, 5), fonts, win.wide(name), mut at, mut there) >= 0 && there != 0
+}
+
+/// Position, red, green, blue and opacity of each stop.
+priv fn Gfx.gradient(g: Gfx, stops: [f32]) -> u64 needs { win.Win } fails { win.Fault } {
+    let set: u64 = 0
+    win.sure(win.Win.m_stops(win.slot(g.dc, 9), g.dc, stops, (stops.len() / 5).to_u32(), 0, 0, mut set))?
+    defer win.release(set)
+    let out: u64 = 0
+    win.sure(win.Win.m_gradient(win.slot(g.dc, 10), g.dc, [0.0, 0.0, 0.0, 0.0], 0, set, mut out))?
+    out
+}
+
+pub fn Gfx.close(move g: Gfx) needs { win.Win } {
+    // the one a hidden window has instead of a real one
+    if g.dc == 0 { return }
+    win.Win.d_p(win.slot(g.dc, 74), g.dc, 0)
+    for l in g.layouts.values_view() { win.release(l.layout) }
+    for x in g.formats.values_view() { win.release(x) }
+    for x in g.icons.values_view() { win.release(x) }
+    for x in g.images.values_view() { win.release(x) }
+    for x in g.fades.values_view() { win.release(x) }
+    for x in [g.target, g.chain, g.spectrum, g.brush, g.round, g.tabular, g.dw, g.dc, g.factory, g.d3d] { win.release(x) }
+}
+
+// ---- where the drawing goes ----
+
+pub fn Gfx.attach(mut g: Gfx, window: u64, scale: f32) needs { win.Win } fails { win.Fault } {
+    let dxgi = win.ask(g.d3d, IID_DXGI_DEVICE)?
+    defer win.release(dxgi)
+    let card: u64 = 0
+    win.sure(win.Win.m_o64(win.slot(dxgi, 7), dxgi, mut card))?
+    defer win.release(card)
+    let factory: u64 = 0
+    win.sure(win.Win.m_ask(win.slot(card, 6), card, IID_DXGI_FACTORY, mut factory))?
+    defer win.release(factory)
+    // as big as the window, 8 bits per colour, two pictures that are swapped, none of it stretched
+    win.sure(win.Win.m_chain(win.slot(factory, 15), factory, g.d3d, window, [0, 0, 87, 0, 1, 0, 32, 2, 1, 4, 3, 0], 0, 0, mut g.chain))?
+    let _ = win.Win.m_floats(win.slot(g.chain, 25), g.chain, [theme.BACK.r, theme.BACK.g, theme.BACK.b, 1.0])
+    // Alt and Enter are not for full screen here
+    let _ = win.Win.m_pi(win.slot(factory, 8), factory, window, 2)
+    g.scale = scale
+}
+
+pub fn Gfx.resize(mut g: Gfx, w: u32, h: u32, scale: f32) needs { win.Win } fails { win.Fault } {
+    g.scale = scale
+    if g.chain == 0 { return }
+    g.let_go()
+    win.sure(win.Win.m_uuuuu(win.slot(g.chain, 13), g.chain, 0, std.num.max(w, 1), std.num.max(h, 1), 0, 0))?
+}
+
+priv fn Gfx.let_go(mut g: Gfx) needs { win.Win } {
+    win.Win.d_p(win.slot(g.dc, 74), g.dc, 0)
+    win.release(g.target)
+    g.target = 0
+}
+
+/// Colours in 8 bits, how opacity is kept, and what the picture is for.
+fn Gfx.kind(g: Gfx, alpha: u32, dpi: f32, how: u32) -> [u32; 8] { [87, alpha, dpi.to_bits(), dpi.to_bits(), how, 0, 0, 0] }
+
+/// Draws into a picture in memory instead of a window.
+pub fn Gfx.picture(mut g: Gfx, w: f32, h: f32, scale: f32) needs { win.Win } fails { win.Fault } {
+    g.let_go()
+    g.scale = scale
+    g.width = (w * scale).round().to_u32()
+    g.height = (h * scale).round().to_u32()
+    win.sure(win.Win.m_bitmap(win.slot(g.dc, 57), g.dc, pair_of(g.width, g.height), 0, 0, g.kind(1, 96.0 * scale, 1), mut g.target))?
+}
+
+pub fn Gfx.begin(mut g: Gfx, back: theme.Color) needs { win.Win } fails { win.Fault } {
+    g.frame += 1
+    if g.frame % 300 == 0 {
+        // texts nobody has seen for a while
+        let old: Vec<u64> = []
+        for k in g.layouts.keys() { if g.layouts.lookup(k) is .Some(l) && g.frame - l.seen >= 300 { old.push(k) } }
+        for k in old {
+            if g.layouts.lookup(k) is .Some(l) { win.release(l.layout) }
+            g.layouts.retain { x, _ => x != k }
+        }
+    }
+    g.clips.clear()
+    g.fade = 1.0
+    let dpi = 96.0 * g.scale
+    if g.target == 0 {
+        let surface: u64 = 0
+        win.sure(win.Win.m_uask(win.slot(g.chain, 9), g.chain, 0, IID_SURFACE, mut surface))?
+        defer win.release(surface)
+        win.sure(win.Win.m_surface(win.slot(g.dc, 62), g.dc, surface, g.kind(3, dpi, 3), mut g.target))?
+    }
+    win.Win.d_p(win.slot(g.dc, 74), g.dc, g.target)
+    win.Win.d_ff(win.slot(g.dc, 51), g.dc, dpi, dpi)
+    win.Win.d_do(win.slot(g.dc, 48), g.dc)
+    win.Win.d_floats(win.slot(g.dc, 47), g.dc, [back.r, back.g, back.b, back.a])
+}
+
+pub fn Gfx.end(mut g: Gfx) needs { win.Win } fails { win.Fault } { win.sure(win.Win.m_pp(win.slot(g.dc, 49), g.dc, 0, 0))? }
+
+const NOBODY_LOOKS: i32 = 0x087A0001
+
+/// Shows the finished frame. Waits for the screen if `sync`. False if nobody can see the window.
+pub fn Gfx.present(g: Gfx, sync: bool) -> bool needs { win.Win } fails { win.Fault } {
+    if g.chain == 0 { return true }
+    let hr = win.Win.m_uu(win.slot(g.chain, 8), g.chain, if sync { 1 } else { 0 }, 0)
+    win.sure(hr)?
+    hr != NOBODY_LOOKS
+}
+
+/// Asks whether a hidden window has become visible.
+pub fn Gfx.is_visible(g: Gfx) -> bool needs { win.Win } { g.chain == 0 || win.Win.m_uu(win.slot(g.chain, 8), g.chain, 0, 1) != NOBODY_LOOKS }
+
+/// The pixels of the picture: blue, green, red, opacity.
+pub fn Gfx.pixels(g: Gfx) -> Vec<u8> needs { win.Win } fails { win.Fault } {
+    let copy: u64 = 0
+    win.sure(win.Win.m_bitmap(win.slot(g.dc, 57), g.dc, pair_of(g.width, g.height), 0, 0, g.kind(1, 96.0, 6), mut copy))?
+    defer win.release(copy)
+    win.sure(win.Win.m_ppp(win.slot(copy, 8), copy, 0, g.target, 0))?
+    let at: [u64; 2] = [0, 0]
+    win.sure(win.Win.m_map(win.slot(copy, 14), copy, 1, mut at))?
+    let (pitch, from) = (at[0] & 0xFFFFFFFF, at[1])
+    let line = g.width.to_u64() * 4
+    let out: Vec<u8> = Vec.zeroed_u8(line * g.height.to_u64())
+    for y in 0..g.height.to_u64() { let _ = win.Win.get_bytes(mut out[y * line..(y + 1) * line], from + y * pitch, line) }
+    let _ = win.Win.m0(win.slot(copy, 15), copy)
+    out
+}
+
+pub fn Gfx.save_png(g: Gfx, path: str) needs { win.Win } fails { win.Fault } {
+    let data = g.pixels()?
+    write_png(path, g.width, g.height, data)?
+}
+
+/// Writes pixels in the order blue, green, red, opacity.
+pub fn write_png(path: str, w: u32, h: u32, data: [u8]) needs { win.Win } fails { win.Fault } {
+    let (all, stream, code, frame) = (0u64, 0u64, 0u64, 0u64)
+    defer for x in [frame, code, stream, all] { win.release(x) }
+    win.sure(win.Win.com_new(CLS_IMAGING, 0, 1, IID_IMAGING, mut all))?
+    win.sure(win.Win.m_o64(win.slot(all, 14), all, mut stream))?
+    win.sure(win.Win.m_wpp(win.slot(stream, 15), stream, win.wide(path), 0x40000000))?
+    win.sure(win.Win.m_guid(win.slot(all, 8), all, PNG, 0, mut code))?
+    win.sure(win.Win.m_pi(win.slot(code, 3), code, stream, 2))?
+    win.sure(win.Win.m_op(win.slot(code, 10), code, mut frame, 0))?
+    win.sure(win.Win.m_p(win.slot(frame, 3), frame, 0))?
+    win.sure(win.Win.m_uu(win.slot(frame, 4), frame, w, h))?
+    let format: [u64; 2] = [PIXELS_BGRA.lo, PIXELS_BGRA.hi]
+    win.sure(win.Win.m_guid_inout(win.slot(frame, 6), frame, mut format))?
+    win.sure(win.Win.m_pixels(win.slot(frame, 10), frame, h, w * 4, data.len().to_u32(), data))?
+    win.sure(win.Win.m0(win.slot(frame, 12), frame))?
+    win.sure(win.Win.m0(win.slot(code, 11), code))?
+}
+
+// ---- shapes ----
+
+/// The brush in this colour.
+priv fn Gfx.solid(g: Gfx, c: theme.Color) -> u64 needs { win.Win } {
+    win.Win.d_floats(win.slot(g.brush, 8), g.brush, [c.r, c.g, c.b, c.a * g.fade])
+    g.brush
+}
+
+priv fn Gfx.paint(mut g: Gfx, x: Paint) -> u64 needs { win.Win } {
+    match x {
+        .Solid(c) => g.solid(c)
+        .Spectrum { from, to, alpha } => {
+            win.Win.d_p(win.slot(g.spectrum, 8), g.spectrum, pair(from, 0.0))
+            win.Win.d_p(win.slot(g.spectrum, 9), g.spectrum, pair(to, 0.0))
+            win.Win.d_f(win.slot(g.spectrum, 4), g.spectrum, alpha * g.fade)
+            g.spectrum
+        }
+        .Fade { color: c, from, to } => {
+            let k = (c.r * 255.0).to_u32() | ((c.g * 255.0).to_u32() << 8) | ((c.b * 255.0).to_u32() << 16)
+            let b = if g.fades.lookup(k) is .Some(b) { b } else {
+                let new = g.gradient([0.0, c.r, c.g, c.b, 1.0, 1.0, c.r, c.g, c.b, 0.0]) catch { _ => g.solid(c) }
+                if new != g.brush { g.fades.insert(k, new) }
+                new
+            }
+            if b == g.brush { return b }
+            win.Win.d_p(win.slot(b, 8), b, pair(0.0, from))
+            win.Win.d_p(win.slot(b, 9), b, pair(0.0, to))
+            win.Win.d_f(win.slot(b, 4), b, c.a * g.fade)
+            b
+        }
+    }
+}
+
+/// Moves a coordinate onto the pixel grid, so thin lines stay sharp.
+pub fn Gfx.snap(g: Gfx, x: f32) -> f32 { (x * g.scale).round() / g.scale }
+
+pub fn Gfx.rect(mut g: Gfx, a: R, c: theme.Color) needs { win.Win } { win.Win.d_fill(win.slot(g.dc, 17), g.dc, edges(a), g.solid(c)) }
+
+pub fn Gfx.round(mut g: Gfx, a: R, radius: f32, c: theme.Color) needs { win.Win } { g.round_in(a, radius, .Solid(c)) }
+
+pub fn Gfx.round_in(mut g: Gfx, a: R, radius: f32, c: Paint) needs { win.Win } {
+    let k = radius.min(a.w * 0.5).min(a.h * 0.5)
+    let b = g.paint(c)
+    win.Win.d_fill(win.slot(g.dc, 19), g.dc, [a.x, a.y, a.right(), a.bottom(), k, k], b)
+}
+
+/// An outline just inside the edge.
+pub fn Gfx.frame(mut g: Gfx, a: R, radius: f32, width: f32, c: theme.Color) needs { win.Win } {
+    let b = a.grow(-width * 0.5)
+    let k = (radius - width * 0.5).max(0.0)
+    win.Win.d_draw(win.slot(g.dc, 18), g.dc, [b.x, b.y, b.right(), b.bottom(), k, k], g.solid(c), width, 0)
+}
+
+pub fn Gfx.line(mut g: Gfx, a: P, b: P, width: f32, c: theme.Color) needs { win.Win } {
+    win.Win.d_line(win.slot(g.dc, 15), g.dc, pair(a.x, a.y), pair(b.x, b.y), g.solid(c), width, g.round)
+}
+
+/// One pixel wide, exactly on the grid.
+pub fn Gfx.hair_h(mut g: Gfx, x: f32, y: f32, w: f32, c: theme.Color) needs { win.Win } { g.rect(r(x, g.snap(y), w, 1.0 / g.scale), c) }
+pub fn Gfx.hair_v(mut g: Gfx, x: f32, y: f32, h: f32, c: theme.Color) needs { win.Win } { g.rect(r(g.snap(x), y, 1.0 / g.scale, h), c) }
+
+pub fn Gfx.disc(mut g: Gfx, q: P, radius: f32, c: theme.Color) needs { win.Win } { win.Win.d_fill(win.slot(g.dc, 21), g.dc, [q.x, q.y, radius, radius], g.solid(c)) }
+
+pub fn Gfx.ring(mut g: Gfx, q: P, radius: f32, width: f32, c: theme.Color) needs { win.Win } {
+    win.Win.d_draw(win.slot(g.dc, 20), g.dc, [q.x, q.y, radius, radius], g.solid(c), width, 0)
+}
+
+/// A new outline and the pen that draws it.
+priv fn Gfx.outline(g: Gfx) -> Option<(u64, u64)> needs { win.Win } {
+    let (shape, pen) = (0u64, 0u64)
+    if win.Win.m_o64(win.slot(g.factory, 10), g.factory, mut shape) < 0 { return .None }
+    if win.Win.m_o64(win.slot(shape, 17), shape, mut pen) < 0 {
+        win.release(shape)
+        return .None
+    }
+    .Some((shape, pen))
+}
+
+/// Puts the pen away. The outline, if it is one.
+priv fn finish(shape: u64, pen: u64) -> Option<u64> needs { win.Win } {
+    let hr = win.Win.m0(win.slot(pen, 9), pen)
+    win.release(pen)
+    if hr >= 0 { return .Some(shape) }
+    win.release(shape)
+    .None
+}
+
+priv fn Gfx.shape(g: Gfx, points: [P], fill: bool) -> Option<u64> needs { win.Win } {
+    let (shape, pen) = g.outline()?
+    let rest: Vec<u64> = Vec.with_capacity(points.len())
+    for q in points { rest.push(pair(q.x, q.y)) }
+    win.Win.d_begin(win.slot(pen, 5), pen, rest[0], if fill { 0 } else { 1 })
+    win.Win.d_points(win.slot(pen, 6), pen, rest.view_of()[1..rest.len()], (rest.len() - 1).to_u32())
+    win.Win.d_i(win.slot(pen, 8), pen, if fill { 1 } else { 0 })
+    finish(shape, pen)
+}
+
+pub fn Gfx.stroke(mut g: Gfx, points: [P], width: f32, c: Paint) needs { win.Win } {
+    if points.len() < 2 { return }
+    let .Some(s) = g.shape(points, false) else { return }
+    let b = g.paint(c)
+    win.Win.d_shape(win.slot(g.dc, 22), g.dc, s, b, width, g.round)
+    win.release(s)
+}
+
+pub fn Gfx.fill(mut g: Gfx, points: [P], c: Paint) needs { win.Win } {
+    if points.len() < 3 { return }
+    let .Some(s) = g.shape(points, true) else { return }
+    let b = g.paint(c)
+    win.Win.d_inside(win.slot(g.dc, 23), g.dc, s, b, 0)
+    win.release(s)
+}
+
+/// Part of a circle, angles in degrees clockwise from the top.
+pub fn Gfx.arc(mut g: Gfx, q: P, radius: f32, from: f32, to: f32, width: f32, c: Paint) needs { win.Win } {
+    let n = std.num.max(((to - from).abs() / 4.0).to_u64(), 2)
+    let v: Vec<P> = Vec.with_capacity(n + 1)
+    for i in 0..n + 1 {
+        let a = (from + (to - from) * i.to_f32() / n.to_f32()) * 0.017453292
+        v.push(p(q.x + radius * a.sin(), q.y - radius * a.cos()))
+    }
+    g.stroke(v, width, c)
+}
+
+/// A soft dark edge below something that floats.
+pub fn Gfx.shadow(mut g: Gfx, a: R, radius: f32) needs { win.Win } {
+    for i in 0u64..10 {
+        let (d, k) = (i.to_f32() * 1.8, 1.0 - i.to_f32() / 10.0)
+        g.frame(a.grow(d + 2.0).moved(0.0, 3.0), radius + d, 2.4, theme.RAIL.a(0.32 * k * k))
+    }
+}
+
+// ---- icons and images ----
+
+priv fn Gfx.icon_shape(mut g: Gfx, icon: str) -> Option<u64> needs { win.Win } {
+    let k = hash_text(icon)
+    if g.icons.lookup(k) is .Some(x) { return .Some(x) }
+    let steps = parse_path(icon)?
+    let (shape, pen) = g.outline()?
+    let open = false
+    for step in steps {
+        match step {
+            .Move(q) => {
+                if open { win.Win.d_i(win.slot(pen, 8), pen, 0) }
+                win.Win.d_begin(win.slot(pen, 5), pen, pair(q.x, q.y), 0)
+                open = true
+            }
+            .Line(q) => win.Win.d_p(win.slot(pen, 10), pen, pair(q.x, q.y))
+            .Curve(a, b, c) => win.Win.d_floats(win.slot(pen, 11), pen, [a.x, a.y, b.x, b.y, c.x, c.y])
+            .Arc(size, large, sweep, to) => win.Win.d_words(win.slot(pen, 14), pen, [to.x.to_bits(), to.y.to_bits(), size.x.to_bits(), size.y.to_bits(), 0, if sweep { 1 } else { 0 }, if large { 1 } else { 0 }])
+            .Close => {
+                win.Win.d_i(win.slot(pen, 8), pen, 1)
+                open = false
+            }
+        }
+    }
+    if open { win.Win.d_i(win.slot(pen, 8), pen, 0) }
+    let done = finish(shape, pen)?
+    g.icons.insert(k, done)
+    .Some(done)
+}
+
+priv fn Gfx.with_icon(mut g: Gfx, a: R, icon: str, c: theme.Color, filled: bool) needs { win.Win } {
+    let .Some(shape) = g.icon_shape(icon) else { return }
+    let k = a.w.min(a.h) / 24.0
+    let at = a.mid(24.0 * k, 24.0 * k)
+    win.Win.d_floats(win.slot(g.dc, 30), g.dc, [k, 0.0, 0.0, k, g.snap(at.x), g.snap(at.y)])
+    let b = g.solid(c)
+    if filled { win.Win.d_inside(win.slot(g.dc, 23), g.dc, shape, b, 0) }
+    win.Win.d_shape(win.slot(g.dc, 22), g.dc, shape, b, if filled { 1.5 } else { (1.55 / k).clamp(1.5, 2.4) }, g.round)
+    win.Win.d_floats(win.slot(g.dc, 30), g.dc, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+}
+
+pub fn Gfx.icon(mut g: Gfx, a: R, icon: str, c: theme.Color) needs { win.Win } { g.with_icon(a, icon, c, false) }
+pub fn Gfx.icon_filled(mut g: Gfx, a: R, icon: str, c: theme.Color) needs { win.Win } { g.with_icon(a, icon, c, true) }
+
+/// The picture of a program. False if it has none.
+pub fn Gfx.program(mut g: Gfx, a: R, exe: str) -> bool needs { win.Win } {
+    let b = if g.images.lookup(exe) is .Some(x) { x } else {
+        let new = g.load_program(exe) ?? 0
+        g.images.insert(exe.clone(), new)
+        new
+    }
+    if b == 0 { return false }
+    win.Win.d_image(win.slot(g.dc, 85), g.dc, b, edges(a), g.fade, 5, 0, 0)
+    true
+}
+
+priv fn Gfx.load_program(g: Gfx, exe: str) -> Option<u64> needs { win.Win } {
+    if !win.file_exists(exe) { return .None }
+    let icon: u64 = 0
+    let file = win.wide(exe)
+    if win.Win.icon_take(file, 0, 0, mut icon, 0, 48) != 0 || icon == 0 {
+        let info: [u64; 87] = [0; 87]
+        // the usual size, 32 by 32
+        let _ = win.Win.icon_of(file, 0, mut info, 696, 0x100)
+        icon = info[0]
+    }
+    if icon == 0 { return .None }
+    let made = try g.bitmap_of(icon)
+    let _ = win.Win.icon_end(icon)
+    match made {
+        .Ok(b) => .Some(b)
+        .Err(_) => .None
+    }
+}
+
+priv fn Gfx.bitmap_of(g: Gfx, icon: u64) -> u64 needs { win.Win } fails { win.Fault } {
+    let (all, b, c, out) = (0u64, 0u64, 0u64, 0u64)
+    defer for x in [c, b, all] { win.release(x) }
+    win.sure(win.Win.com_new(CLS_IMAGING, 0, 1, IID_IMAGING, mut all))?
+    win.sure(win.Win.m_po(win.slot(all, 22), all, icon, mut b))?
+    win.sure(win.Win.m_o64(win.slot(all, 10), all, mut c))?
+    win.sure(win.Win.m_convert(win.slot(c, 8), c, b, PIXELS_PBGRA, 0, 0, 0.0, 0))?
+    win.sure(win.Win.m_ppo(win.slot(g.dc, 58), g.dc, c, 0, mut out))?
+    out
+}
+
+// ---- text ----
+
+priv fn Gfx.format(mut g: Gfx, st: Style, wrap: bool) -> u64 needs { win.Win } fails { win.Fault } {
+    let k = (st.size * 8.0).to_u64() << 20 | st.weight.to_u64() << 1 | flag(wrap)
+    if g.formats.lookup(k) is .Some(f) { return f }
+    let f: u64 = 0
+    win.sure(win.Win.m_format(win.slot(g.dw, 15), g.dw, g.family, 0, st.weight.to_i32(), 0, 5, st.size, win.wide("tr-TR"), mut f))?
+    g.formats.insert(k, f)
+    if wrap {
+        win.sure(win.Win.m_spacing(win.slot(f, 10), f, 1, st.size * 1.45, st.size * 1.12))?
+    } else {
+        win.sure(win.Win.m_u(win.slot(f, 5), f, 1))?
+        let dots: u64 = 0
+        win.sure(win.Win.m_po(win.slot(g.dw, 20), g.dw, f, mut dots))?
+        defer win.release(dots)
+        win.sure(win.Win.m_longs(win.slot(f, 9), f, [1, 0, 0], dots))?
+    }
+    f
+}
+
+priv fn Gfx.lay(mut g: Gfx, s: str, st: Style, max: f32, wrap: bool) -> Laid needs { win.Win } {
+    let k = blend(blend(hash_text(s), st.size.to_bits().to_u64() << 32 | st.weight.to_u64() << 2 | flag(st.digits) << 1 | flag(wrap)), (max * 4.0).to_i64().to_u64())
+    let l = if g.layouts.lookup(k) is .Some(old) { old } else { g.lay_out(s, st, max, wrap) catch { _ => return Laid { layout: 0, w: 0.0, h: 0.0, seen: 0 } } }
+    if l.seen != g.frame || l.seen == 0 {
+        l.seen = g.frame
+        g.layouts.insert(k, l)
+    }
+    l
+}
+
+priv fn Gfx.lay_out(mut g: Gfx, s: str, st: Style, max: f32, wrap: bool) -> Laid needs { win.Win } fails { win.Fault } {
+    let f = g.format(st, wrap)?
+    let text = win.wide(s)
+    let n = (text.len() - 1).to_u32()
+    let layout: u64 = 0
+    win.sure(win.Win.m_layout(win.slot(g.dw, 18), g.dw, text, n, f, max.max(0.0), 10000.0, mut layout))?
+    if st.digits { let _ = win.Win.m_pp(win.slot(layout, 40), layout, g.tabular, pair_of(0, n)) }
+    let m: [f32; 9] = [0.0; 9]
+    let _ = win.Win.m_floats_out(win.slot(layout, 60), layout, mut m)
+    Laid { layout, w: m[3], h: m[4], seen: 0 }
+}
+
+pub fn Gfx.width(mut g: Gfx, s: str, st: Style) -> f32 needs { win.Win } { g.lay(s, st, 10000.0, false).w }
+
+/// One line, centred vertically, cut short with dots if it doesn't fit. Returns its width.
+pub fn Gfx.text(mut g: Gfx, a: R, s: str, st: Style, c: theme.Color, align: Align) -> f32 needs { win.Win } {
+    if s == "" || a.w <= 0.0 { return 0.0 }
+    // a little slack: the exact width may round to one that is too small
+    let l = g.lay(s, st, a.w + 0.6, false)
+    let share: f32 = match align {
+        .Left => 0.0
+        .Center => 0.5
+        .Right => 1.0
+    }
+    let x = a.x + (a.w - l.w) * share
+    let y = g.snap(a.y + (a.h - l.h) * 0.5)
+    g.draw_layout(p(x, y), l.layout, c)
+    if g.watched {
+        let needs_room = g.width(s, st)
+        g.note(s, r(x, y, l.w, l.h), needs_room, a.w + 0.5)
+    }
+    l.w
+}
+
+/// Text over several lines. Returns the height it took.
+pub fn Gfx.para(mut g: Gfx, a: R, s: str, st: Style, c: theme.Color) -> f32 needs { win.Win } {
+    let l = g.lay(s, st, a.w, true)
+    if g.watched { g.note(s, r(a.x, a.y, a.w, l.h.min(a.h)), l.h, a.h + 1.0) }
+    g.draw_layout(p(a.x, g.snap(a.y)), l.layout, c)
+    l.h
+}
+
+pub fn Gfx.para_height(mut g: Gfx, s: str, st: Style, width: f32) -> f32 needs { win.Win } { g.lay(s, st, width, true).h }
+
+priv fn Gfx.note(mut g: Gfx, s: str, at: R, needed: f32, has: f32) {
+    if g.visible() is .Some(c) && !c.has(at.center()) { return }
+    g.seen.push(Seen { text: s.clone(), at, needs: needed, has })
+}
+
+priv fn Gfx.draw_layout(g: Gfx, at: P, layout: u64, c: theme.Color) needs { win.Win } {
+    if layout != 0 { win.Win.d_text(win.slot(g.dc, 28), g.dc, pair(at.x, at.y), layout, g.solid(c), 2) }
+}
+
+// ---- clipping ----
+
+pub fn Gfx.push_clip(mut g: Gfx, a: R) needs { win.Win } {
+    let c = if g.visible() is .Some(o) { a.clip(o) } else { a }
+    win.Win.d_clip(win.slot(g.dc, 45), g.dc, edges(c), 0)
+    g.clips.push(c)
+}
+
+pub fn Gfx.pop_clip(mut g: Gfx) needs { win.Win } {
+    win.Win.d_do(win.slot(g.dc, 46), g.dc)
+    let _ = g.clips.try_pop()
+}
+
+/// The part of the surface that can be drawn on right now.
+pub fn Gfx.visible(g: Gfx) -> Option<R> { if g.clips.is_empty() { .None } else { .Some(g.clips[g.clips.len() - 1]) } }

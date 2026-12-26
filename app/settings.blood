@@ -1,0 +1,590 @@
+/// Everything the program remembers, and how it is stored.
+///
+/// There are two layers of sound. A channel's `Tune` is about *what* is playing: games, calls, music.
+/// A device's `Profile` is about *where*: it corrects the headphones or speakers themselves and
+/// follows the device around. A profile can also bring its own set of channel tunes.
+namespace app
+
+/// Channels apps can play into: game, chat, media and one spare.
+pub const CHANNELS: u64 = 4
+pub const GAME: u64 = 0
+pub const CHAT: u64 = 1
+pub const MEDIA: u64 = 2
+pub const AUX: u64 = 3
+
+/// The three tone knobs, dB. A type of its own because arrays can't be stored as they are.
+@derive(Copy, std.Eq, Show)
+pub struct Tone { pub v: [f32; 3] = [0.0; 3] }
+
+impl std.Json for Tone {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let v: Vec<f32> = [x.v[0], x.v[1], x.v[2]]
+        std.Json.to_json(v, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Tone fails { std.json.Bad } { std.Json.from_json_at<Tone>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Tone fails { std.json.Bad } {
+        let v: Vec<f32> = std.Json.from_json_at(bytes, mut at, depth)?
+        let t = Tone {}
+        for i in 0..std.num.min(v.len(), 3) { t.v[i] = v[i] }
+        t
+    }
+    fn absent() -> Tone fails { std.json.Bad } { Tone {} }
+}
+
+/// Settings by device id, in the order in which the devices were met.
+@derive(std.Eq, Show)
+pub struct Shelf<T> {
+    pub ids: Vec<str> = []
+    pub v: Vec<T> = []
+}
+
+priv fn put(mut out: [u8], mut at: u64, b: u8) {
+    if at < out.len() { out[at] = b }
+    at += 1
+}
+
+impl<T: std.Json> std.Json for Shelf<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        put(mut out, mut at, '{')
+        for i in 0..x.ids.len() {
+            if i > 0 { put(mut out, mut at, ',') }
+            std.Json.to_json(x.ids[i], mut out, mut at)
+            put(mut out, mut at, ':')
+            std.Json.to_json(x.v[i], mut out, mut at)
+        }
+        put(mut out, mut at, '}')
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Shelf<T> fails { std.json.Bad } { std.Json.from_json_at<Shelf<T>>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Shelf<T> fails { std.json.Bad } {
+        let m: std.Map<str, T> = std.Json.from_json_at(bytes, mut at, depth)?
+        let out: Shelf<T> = Shelf {}
+        for (id, x) in move m.into_entries() {
+            out.ids.push(id)
+            out.v.push(x)
+        }
+        out
+    }
+    fn absent() -> Shelf<T> fails { std.json.Bad } { Shelf {} }
+}
+
+pub fn Shelf.find<T>(s: Shelf<T>, id: Option<str>) -> Option<u64> {
+    let .Some(id) = id else { return .None }
+    for i in 0..s.ids.len() { if s.ids[i] == id { return .Some(i) } }
+    .None
+}
+
+pub fn Shelf.remove<T>(mut s: Shelf<T>, at: u64) {
+    let _ = s.ids.try_remove(at)
+    let _ = s.v.try_remove(at)
+}
+
+/// Adds something for a device that has nothing yet, and says where it is.
+priv fn add<T>(mut s: Shelf<T>, id: str, move x: T) -> u64 {
+    s.ids.push(id.clone())
+    s.v.push(move x)
+    s.v.len() - 1
+}
+
+/// How a playback channel sounds. This is what a preset holds.
+@derive(std.Json, std.Eq, Show)
+pub struct Sound {
+    pub bands: Vec<dsp.Band> = []
+    pub tone: Tone = Tone {}
+    pub preamp: f32 = 0.0
+    /// Turns everything down as far as the curve goes up, so nothing has to be limited.
+    pub headroom: bool = false
+    pub spatial: Spatial = Spatial {}
+    pub smart: Smart = Smart {}
+}
+
+@derive(std.Json, Copy, std.Eq, Show)
+pub struct Spatial {
+    pub on: bool = false
+    /// Angle of the front speakers.
+    pub width: f32 = 30.0
+    /// From dry and precise to a big room.
+    pub room: f32 = 0.35
+    pub distance: f32 = 0.4
+    /// Strength of the speaker version.
+    pub widen: f32 = 0.5
+}
+
+@derive(std.Json, Copy, std.Eq, Show)
+pub struct Smart {
+    pub on: bool = false
+    pub amount: f32 = 0.6
+}
+
+/// A usable value, whatever was in the file.
+priv fn fix(v: f32, lo: f32, hi: f32, or: f32) -> f32 { if v.is_finite() { v.clamp(lo, hi) } else { or } }
+
+priv fn fix_tone(t: Tone) -> Tone {
+    let out = Tone {}
+    for i in 0u64..3 { out.v[i] = fix(t.v[i], -12.0, 12.0, 0.0) }
+    out
+}
+
+priv fn fix_preamp(v: f32) -> f32 { fix(v, -dsp.MAX_PREAMP, dsp.MAX_PREAMP, 0.0) }
+
+priv fn fix_bands(mut b: Vec<dsp.Band>) {
+    b.truncate(dsp.MAX_BANDS)
+    for i in 0..b.len() { b[i] = b[i].sane() }
+}
+
+/// All bands that shape a curve, the three tone knobs included.
+pub fn curve(bands: [dsp.Band], tone: Tone) -> Vec<dsp.Band> {
+    let v: Vec<dsp.Band> = bands.to_vec()
+    for i in 0..dsp.TONES { v.push(dsp.tone_band(i, tone.v)) }
+    v
+}
+
+/// How far a curve reaches above zero, dB.
+pub fn peak(bands: [dsp.Band], tone: Tone) -> f32 { dsp.peak_gain_db(curve(bands, tone), 48000.0).max(0.0) }
+
+/// The equalizer part of a channel, a microphone or a device.
+priv fn eq_params(bands: [dsp.Band], tone: Tone, preamp: f32, headroom: bool, on: bool) -> dsp.EqParams {
+    let p = dsp.EqParams {
+        on,
+        count: std.num.min(bands.len(), dsp.MAX_BANDS),
+        tone: tone.v,
+        preamp,
+        headroom: if headroom && on { -peak(bands, tone) } else { 0.0 },
+    }
+    for i in 0..p.count { p.bands[i] = bands[i] }
+    p
+}
+
+pub fn Sound.sane(mut s: Sound) {
+    fix_bands(mut s.bands)
+    s.tone = fix_tone(s.tone)
+    s.preamp = fix_preamp(s.preamp)
+    s.spatial.width = fix(s.spatial.width, 10.0, 90.0, 30.0)
+    s.spatial.room = fix(s.spatial.room, 0.0, 1.0, 0.35)
+    s.spatial.distance = fix(s.spatial.distance, 0.0, 1.0, 0.4)
+    s.spatial.widen = fix(s.spatial.widen, 0.0, 1.0, 0.5)
+    s.smart.amount = fix(s.smart.amount, 0.0, 1.0, 0.6)
+}
+
+pub fn Sound.room(s: Sound) -> dsp.RoomShape { dsp.RoomShape { width: s.spatial.width, room: s.spatial.room, distance: s.spatial.distance } }
+
+pub fn Sound.params(s: Sound, eq_on: bool, headphones: bool, volume: f32) -> dsp.StripParams {
+    dsp.StripParams {
+        eq: eq_params(s.bands, s.tone, s.preamp, s.headroom, eq_on),
+        smart_on: s.smart.on,
+        smart_amount: s.smart.amount,
+        spatial_on: s.spatial.on,
+        headphones,
+        widen: s.spatial.widen,
+        volume,
+    }
+}
+
+/// How the microphone sounds. This is what a microphone preset holds.
+@derive(std.Json, std.Eq, Show)
+pub struct Voice {
+    pub bands: Vec<dsp.Band> = []
+    pub tone: Tone = Tone {}
+    pub preamp: f32 = 0.0
+    pub rumble: bool = true
+    pub clean_on: bool = true
+    pub clean: f32 = 0.9
+    pub gate_on: bool = false
+    pub gate_auto: bool = true
+    pub gate: f32 = -60.0
+    pub comp_on: bool = false
+    pub comp: f32 = 0.4
+}
+
+pub fn Voice.sane(mut v: Voice) {
+    fix_bands(mut v.bands)
+    v.tone = fix_tone(v.tone)
+    v.preamp = fix_preamp(v.preamp)
+    v.clean = fix(v.clean, 0.0, 1.0, 0.9)
+    v.gate = fix(v.gate, -90.0, 0.0, -60.0)
+    v.comp = fix(v.comp, 0.0, 1.0, 0.4)
+}
+
+pub fn Voice.params(v: Voice, eq_on: bool, volume: f32) -> dsp.MicParams {
+    dsp.MicParams {
+        eq: eq_params(v.bands, v.tone, v.preamp, false, eq_on),
+        rumble: v.rumble,
+        clean_on: v.clean_on,
+        clean: v.clean,
+        gate_on: v.gate_on,
+        gate_auto: v.gate_auto,
+        gate_threshold: v.gate,
+        comp_on: v.comp_on,
+        comp: v.comp,
+        volume,
+    }
+}
+
+/// A channel's sound and where it came from.
+@derive(std.Json, std.Eq, Show)
+pub struct Tune {
+    pub eq_on: bool = true
+    pub sound: Sound = Sound {}
+    /// Name of the preset the sound was last loaded from.
+    pub preset: Option<str> = .None
+}
+
+/// The same for a microphone.
+@derive(std.Json, std.Eq, Show)
+pub struct VoiceTune {
+    pub eq_on: bool = true
+    pub sound: Voice = Voice {}
+    pub preset: Option<str> = .None
+}
+
+/// A device profile's own channel sounds: one per channel, or none at all.
+@derive(std.Eq, Show)
+pub struct Tunes { pub v: Vec<Tune> = [] }
+
+impl std.Json for Tunes {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let v: Option<Vec<Tune>> = if x.v.is_empty() { .None } else { .Some(x.v.clone()) }
+        std.Json.to_json(v, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Tunes fails { std.json.Bad } { std.Json.from_json_at<Tunes>(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Tunes fails { std.json.Bad } {
+        let found: Option<Vec<Tune>> = std.Json.from_json_at(bytes, mut at, depth)?
+        let .Some(v) = found else { return Tunes {} }
+        while v.len() < CHANNELS { v.push(Tune {}) }
+        v.truncate(CHANNELS)
+        Tunes { v }
+    }
+    fn absent() -> Tunes fails { std.json.Bad } { Tunes {} }
+}
+
+@derive(std.Json, std.Eq, Show)
+pub struct ChannelCfg {
+    pub shown: bool = true
+    /// The silent device its apps play into.
+    pub sink: Option<str> = .None
+    /// None plays on the main output.
+    pub output: Option<str> = .None
+    /// Slider position, 0 to 1.
+    pub volume: f32 = 1.0
+    pub muted: bool = false
+    /// Used unless the device profile brings its own.
+    pub tune: Tune = Tune {}
+}
+
+/// What belongs to one output: its names, and a profile for each thing that gets plugged into it.
+@derive(std.Json, std.Eq, Show)
+pub struct OutputCfg {
+    /// What Windows calls it. Recognises it on another USB port, and names it while it is unplugged.
+    pub windows_name: str = ""
+    pub name: Option<str> = .None
+    /// Switch to it as soon as it is plugged in.
+    pub auto: bool = false
+    pub profiles: Vec<Profile> = [Profile {}]
+    pub current: u64 = 0
+}
+
+priv fn OutputCfg.sane(mut o: OutputCfg) {
+    if o.profiles.is_empty() { o.profiles.push(Profile {}) }
+    o.current = std.num.min(o.current, o.profiles.len() - 1)
+    for i in 0..o.profiles.len() { o.profiles[i].sane() }
+}
+
+pub fn OutputCfg.profile(o: OutputCfg) -> view Profile from { o } { o.profiles[o.current] }
+pub fn OutputCfg.title(o: OutputCfg) -> str { o.name.clone() ?? o.windows_name.clone() }
+
+/// Correction for one pair of headphones or speakers.
+@derive(std.Json, std.Eq, Show)
+pub struct Profile {
+    /// Empty for the one every device starts with.
+    pub name: str = ""
+    /// Decides how spatial sound works.
+    pub headphones: bool = true
+    pub eq_on: bool = true
+    pub bands: Vec<dsp.Band> = []
+    pub tone: Tone = Tone {}
+    pub preamp: f32 = 0.0
+    pub headroom: bool = false
+    /// The channels' sounds while this profile is in use. None leaves them as they are.
+    pub tunes: Tunes = Tunes {}
+}
+
+pub fn Profile.sane(mut p: Profile) {
+    fix_bands(mut p.bands)
+    p.tone = fix_tone(p.tone)
+    p.preamp = fix_preamp(p.preamp)
+    for i in 0..p.tunes.v.len() { p.tunes.v[i].sound.sane() }
+}
+
+pub fn Profile.params(p: Profile) -> dsp.EqParams { eq_params(p.bands, p.tone, p.preamp, p.headroom, p.eq_on) }
+
+/// Leaves the sound exactly as it is.
+pub fn Profile.is_plain(p: Profile) -> bool {
+    p.preamp == 0.0 && (!p.eq_on || !curve(p.bands, p.tone).view_of().any({ b => b.does_something() }))
+}
+
+/// Every microphone keeps its own settings: gain and tone belong to the hardware.
+@derive(std.Json, std.Eq, Show)
+pub struct InputCfg {
+    pub windows_name: str = ""
+    pub name: Option<str> = .None
+    pub tune: VoiceTune = VoiceTune {}
+}
+
+pub fn InputCfg.title(i: InputCfg) -> str { i.name.clone() ?? i.windows_name.clone() }
+
+@derive(std.Json, std.Eq, Show)
+pub struct MicCfg {
+    pub on: bool = false
+    /// None means whatever Windows uses.
+    pub input: Option<str> = .None
+    /// The playing side of the virtual cable other programs record from.
+    pub cable: Option<str> = .None
+    pub volume: f32 = 1.0
+    pub muted: bool = false
+    /// Hear yourself. Never survives a restart: nobody wants to be greeted by their own echo.
+    pub listen: bool = false
+}
+
+/// A saved sound.
+@derive(std.Json, std.Eq, Show)
+pub struct SavedSound { pub name: str, pub sound: Sound }
+@derive(std.Json, std.Eq, Show)
+pub struct SavedVoice { pub name: str, pub sound: Voice }
+
+@derive(std.Json, Copy, std.Eq, Show)
+pub enum Lang { @std.Json(rename_all: "lowercase") En, Tr }
+
+@derive(std.Json, std.Eq, Show)
+pub struct Settings {
+    pub version: u32 = 1
+    /// None follows Windows.
+    pub lang: Option<Lang> = .None
+    /// Was switched on when last used.
+    pub power: bool = false
+    pub start_with_windows: bool = false
+    pub latency: u8 = 1
+    pub keep_awake: bool = false
+    /// Outputs the user has listened to, latest first. The first one that is plugged in plays.
+    pub order: Vec<str> = []
+    /// Device profiles, by device id.
+    pub outputs: Shelf<OutputCfg> = Shelf {}
+    pub inputs: Shelf<InputCfg> = Shelf {}
+    pub channels: Vec<ChannelCfg> = [ChannelCfg {}, ChannelCfg {}, ChannelCfg {}, ChannelCfg { shown: false }]
+    pub mic: MicCfg = MicCfg {}
+    /// -1 is only game, 1 is only chat.
+    pub chatmix: f32 = 0.0
+    /// Which channel a program plays into, by lower-case file name.
+    pub apps: std.Map<str, u64> = Map.new()
+    pub sounds: Vec<SavedSound> = []
+    pub voices: Vec<SavedVoice> = []
+    /// Names of favourite presets.
+    pub favourites: Vec<str> = []
+    /// Left, top, right and bottom.
+    pub window: Option<Vec<i32>> = .None
+    pub maximized: bool = false
+    /// The introduction has been seen.
+    pub welcomed: bool = false
+    /// Has been told where the program goes when the window is closed.
+    pub knows_tray: bool = false
+    /// The devices in use right now, or used last. Set by the program, not by the user.
+    pub now_output: Option<str> = .None
+    pub now_input: Option<str> = .None
+}
+
+/// Windows puts a number in front of a device that moved to another port: "Speakers (2- Thing)".
+priv fn plain_name(windows_name: str) -> str {
+    let open = windows_name.find("(") catch { _ => return windows_name.clone() }
+    let inside = windows_name[open + 1..windows_name.len()]
+    let dash = inside.find("- ") catch { _ => return windows_name.clone() }
+    if dash == 0 { return windows_name.clone() }
+    for i in 0..dash { if inside.byte(i) < '0' || inside.byte(i) > '9' { return windows_name.clone() } }
+    "${windows_name[0..open + 1]}${inside[dash + 2..inside.len()]}"
+}
+
+/// Turns a slider position into a level: half way is -12 dB, which sounds about half as loud.
+pub fn taper(v: f32) -> f32 { v * v }
+
+/// Level in dB for a slider position, for labels.
+pub fn taper_db(v: f32) -> f32 { 20.0 * taper(v).max(1e-6).log10() }
+
+/// Pulls everything into range, whatever the file says.
+pub fn Settings.sane(mut s: Settings) {
+    while s.channels.len() < CHANNELS { s.channels.push(ChannelCfg {}) }
+    s.channels.truncate(CHANNELS)
+    for i in 0..CHANNELS {
+        s.channels[i].volume = fix(s.channels[i].volume, 0.0, 1.0, 1.0)
+        s.channels[i].tune.sound.sane()
+    }
+    s.mic.volume = fix(s.mic.volume, 0.0, 1.0, 1.0)
+    s.mic.listen = false
+    for k in 0..s.outputs.v.len() { s.outputs.v[k].sane() }
+    for k in 0..s.inputs.v.len() { s.inputs.v[k].tune.sound.sane() }
+    s.chatmix = fix(s.chatmix, -1.0, 1.0, 0.0)
+    s.apps.retain { _, c => c < CHANNELS }
+    // earlier versions let one's own presets take the place of built-in ones
+    for i in 0..s.sounds.len() {
+        s.sounds[i].sound.sane()
+        s.sounds[i].name = own_name(s.sounds[i].name)
+    }
+    for i in 0..s.voices.len() {
+        s.voices[i].sound.sane()
+        s.voices[i].name = own_name(s.voices[i].name)
+    }
+    if s.window.clone() is .Some(w) && w.len() != 4 { s.window = .None }
+    s.channels[GAME].shown = true
+    s.latency = std.num.min(s.latency, 2u8)
+}
+
+/// Leaves the choice of silent devices and of the virtual microphone to the program again.
+pub fn Settings.forget_devices(mut s: Settings) {
+    for i in 0..CHANNELS { s.channels[i].sink = .None }
+    s.mic.cable = .None
+}
+
+pub fn Settings.how_late(s: Settings) -> audio.Latency {
+    match s.latency {
+        0 => .Low,
+        1 => .Balanced,
+        _ => .Safe,
+    }
+}
+
+/// The level a channel ends up at, everything included.
+pub fn Settings.level(s: Settings, channel: u64) -> f32 {
+    if s.channels[channel].muted { return 0.0 }
+    let mix: f32 = if channel == GAME { 1.0 - s.chatmix.max(0.0) } else if channel == CHAT { 1.0 + s.chatmix.min(0.0) } else { 1.0 }
+    taper(s.channels[channel].volume) * taper(mix)
+}
+
+/// The device a channel is heard on.
+pub fn Settings.output_of(s: Settings, channel: u64) -> Option<str> {
+    if s.channels[channel].output is .Some(_) { s.channels[channel].output.clone() } else { s.now_output.clone() }
+}
+
+/// The settings of the device a channel is heard on.
+pub fn Settings.output_at(s: Settings, channel: u64) -> Option<u64> { s.outputs.find(s.output_of(channel)) }
+
+/// Whether what plays in a channel is heard on headphones.
+pub fn Settings.on_headphones(s: Settings, channel: u64) -> bool {
+    if s.output_at(channel) is .Some(i) { s.outputs.v[i].profile().headphones } else { true }
+}
+
+/// The device whose profile has a sound of its own for a channel.
+priv fn own_place(s: Settings, channel: u64) -> Option<u64> {
+    let i = s.output_at(channel)?
+    if s.outputs.v[i].profile().tunes.v.is_empty() { .None } else { .Some(i) }
+}
+
+/// The sound of a channel: the device profile's own one if it has them, else the general one.
+pub fn Settings.tune(s: Settings, channel: u64) -> Tune {
+    let i = own_place(s, channel) ?? return s.channels[channel].tune.clone()
+    s.outputs.v[i].profiles[s.outputs.v[i].current].tunes.v[channel].clone()
+}
+
+pub fn Settings.edit_tune(mut s: Settings, channel: u64, how: |mut Tune| -> ()) {
+    match own_place(s, channel) {
+        .Some(i) => how(mut s.outputs.v[i].profiles[s.outputs.v[i].current].tunes.v[channel]),
+        .None => how(mut s.channels[channel].tune),
+    }
+}
+
+/// Gives a profile its own channel sounds, starting with what is heard now, or takes them away.
+pub fn Settings.set_own_tunes(mut s: Settings, at: u64, own: bool) {
+    let now = s.outputs.v[at].current
+    if own == !s.outputs.v[at].profiles[now].tunes.v.is_empty() { return }
+    let tunes: Vec<Tune> = []
+    if own { for c in s.channels { tunes.push(c.tune.clone()) } }
+    s.outputs.v[at].profiles[now].tunes.v = tunes
+}
+
+pub fn Settings.voice(s: Settings) -> VoiceTune {
+    if s.inputs.find(s.now_input) is .Some(i) { s.inputs.v[i].tune.clone() } else { VoiceTune {} }
+}
+
+/// Changes the settings of the microphone in use. Does nothing while there is no microphone.
+pub fn Settings.edit_voice(mut s: Settings, how: |mut VoiceTune| -> ()) {
+    let .Some(id) = s.now_input.clone() else { return }
+    let i = s.inputs.find(s.now_input) ?? add(mut s.inputs, id, InputCfg {})
+    how(mut s.inputs.v[i].tune)
+}
+
+priv fn is_here(devices: [audio.Device], id: str) -> bool { devices.any({ d => d.id == id }) }
+
+/// Makes sure every plugged-in device has an entry, and recognises devices that Windows lists
+/// under a new id because they moved to another port. `skip` holds the silent devices.
+pub fn Settings.meet(mut s: Settings, devices: [audio.Device], skip: [str]) {
+    for d in devices {
+        if !d.active || d.kind is .Virtual | .Sonar | .Own(_) || skip.any({ x => x == d.id }) { continue }
+        let id = d.id.clone()
+        let plain = plain_name(d.name)
+        if d.output {
+            let at = s.outputs.find(.Some(id.clone()))
+            for i in 0..s.outputs.v.len() {
+                if at is .Some(_) || is_here(devices, s.outputs.ids[i]) || plain_name(s.outputs.v[i].windows_name) != plain { continue }
+                let old = std.mem.replace(mut s.outputs.ids[i], id.clone())
+                for k in 0..s.order.len() { if s.order[k] == old { s.order[k] = id.clone() } }
+                for k in 0..CHANNELS { if (s.channels[k].output.clone() ?? "") == old { s.channels[k].output = .Some(id.clone()) } }
+                at = .Some(i)
+            }
+            let i = at ?? add(mut s.outputs, id, OutputCfg { profiles: [Profile { headphones: d.kind != .Display }] })
+            s.outputs.v[i].windows_name = d.name.clone()
+        } else {
+            let at = s.inputs.find(.Some(id.clone()))
+            for i in 0..s.inputs.v.len() {
+                if at is .Some(_) || is_here(devices, s.inputs.ids[i]) || plain_name(s.inputs.v[i].windows_name) != plain { continue }
+                let old = std.mem.replace(mut s.inputs.ids[i], id.clone())
+                if (s.mic.input.clone() ?? "") == old { s.mic.input = .Some(id.clone()) }
+                at = .Some(i)
+            }
+            let i = at ?? add(mut s.inputs, id, InputCfg {})
+            s.inputs.v[i].windows_name = d.name.clone()
+        }
+    }
+}
+
+/// Puts a device first in line.
+pub fn Settings.prefer(mut s: Settings, output: str) {
+    let order: Vec<str> = [output.clone()]
+    for id in s.order { if id != output && order.len() < 20 { order.push(id.clone()) } }
+    s.order = order
+}
+
+pub fn Settings.strip(s: Settings, channel: u64) -> dsp.StripParams {
+    let t = s.tune(channel)
+    t.sound.params(t.eq_on, s.on_headphones(channel), s.level(channel))
+}
+
+pub fn Settings.mic_params(s: Settings) -> dsp.MicParams {
+    let t = s.voice()
+    t.sound.params(t.eq_on, if s.mic.muted { 0.0 } else { taper(s.mic.volume) })
+}
+
+priv fn read(path: str) -> Option<Settings> needs { win.Win } {
+    let text = win.read_file(path) catch { _ => return .None }
+    .Some(std.json.decode_bytes<Settings>(text) catch { _ => return .None })
+}
+
+/// `settings.json` and `backup` make `settings.backup.json`.
+priv fn beside(path: str, what: str) -> str { "${path[0..path.len() - 5]}.$what.json" }
+
+pub fn Settings.load(path: str) -> Settings needs { win.Win } {
+    let found = read(path)
+    if found is .None {
+        // damaged: keep it for a look, and go on with the last good copy
+        if win.file_exists(path) { win.rename_file(path, beside(path, "damaged")) catch { _ => () } }
+        found = read(beside(path, "backup"))
+    }
+    let s = found ?? Settings {}
+    s.sane()
+    s
+}
+
+/// Never leaves a half-written file behind, and keeps the version before.
+pub fn Settings.save(s: Settings, path: str) needs { win.Win } fails { win.Fault } {
+    let calm = s.clone()
+    calm.mic.listen = false
+    let text = std.json.encode(calm)
+    let pretty = std.json.format_pretty(text) catch { _ => text }
+    win.make_folder(win.folder_of(path))
+    if win.file_exists(path) { win.copy_file(path, beside(path, "backup")) catch { _ => () } }
+    win.write_file(path, std.bytes.of_str(pretty))?
+}

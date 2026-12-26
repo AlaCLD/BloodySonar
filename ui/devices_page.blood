@@ -1,0 +1,301 @@
+/// Device profiles: every output is corrected on its own, and every microphone keeps its settings.
+namespace ui
+
+fn devices_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Win } {
+    let l = m.lang
+    let a = page
+    ui.accent = theme.DEVICE
+    // start with the device that is playing
+    let there = if v.device is .Some((out, dev)) { if out { m.s.outputs.find(.Some(dev.clone())) is .Some(_) } else { m.s.inputs.find(.Some(dev.clone())) is .Some(_) } } else { false }
+    if !there {
+        let first: Option<str> = if m.s.now_output is .Some(d) { .Some(d.clone()) } else if m.s.outputs.ids.is_empty() { .None } else { .Some(m.s.outputs.ids[0].clone()) }
+        v.device = if first is .Some(d) && m.s.outputs.find(.Some(d.clone())) is .Some(_) { .Some((true, d.clone())) } else { .None }
+    }
+    let left = a.left((a.w * 0.27).clamp(230.0, 300.0))
+    let _ = a.left(18.0)
+    device_list(mut ui, m, mut v, left)
+    let .Some((out, dev)) = v.device.clone() else {
+        empty_page(mut ui, a, icons.HEADPHONES, l.t("No headphones or speakers are plugged in."), l.t("Plug something in and its profile appears here."))
+        return
+    }
+    if out { if m.s.outputs.find(.Some(dev.clone())) is .Some(i) { output_side(mut ui, mut m, mut v, a, i, dev) } } else if m.s.inputs.find(.Some(dev.clone())) is .Some(i) { input_side(mut ui, mut m, mut v, a, i, dev) }
+}
+
+/// A line in the list of devices.
+priv struct DeviceRow { away: bool, title: str, dev: str, icon: str, playing: bool, low: str }
+
+priv fn earlier(a: DeviceRow, b: DeviceRow) -> std.Ordering {
+    if a.away != b.away { return if b.away { .Less } else { .Greater } }
+    if a.playing != b.playing { return if a.playing { .Less } else { .Greater } }
+    std.text.cmp(a.low, b.low)
+}
+
+priv fn device_list(mut ui: Ui, m: app.Model, mut v: View, a: R) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(8.0, 8.0)
+    let me = id("device list")
+    let y = b.y + ui.scroll_begin(me, b)
+    let start = y
+    for out in [true, false] {
+        let _ = ui.g.text(r(b.x + 10.0, y, b.w - 20.0, 30.0), if out { l.t("Listening") } else { l.t("Microphones") }, style(12.0, 600), theme.FAINT, .Left)
+        y += 32.0
+        let rows: Vec<DeviceRow> = []
+        for dev in if out { m.s.outputs.ids } else { m.s.inputs.ids } {
+            if out && is_silent(m, dev) { continue }
+            let here = if find_device(m, dev) is .Some(i) { m.status.devices[i].active } else { false }
+            let now = if out { m.s.now_output.clone() } else { m.s.now_input.clone() }
+            let title = title_of(m, dev)
+            let low = win.lower(title)
+            rows.push(DeviceRow { away: !here, title, dev: dev.clone(), icon: if out { output_icon(m, .Some(dev.clone())) } else { icons.MIC }, playing: here && now == .Some(dev.clone()), low })
+        }
+        rows.sort_by({ a, b => earlier(a, b) })
+        for x in rows {
+            let line = r(b.x, y, b.w, 50.0)
+            y += 53.0
+            let here = v.device is .Some((o, d)) && o == out && d == x.dev
+            let hit = ui.act(sub(7, x.dev, 0), line)
+            if hit.clicked && !here {
+                v.device = .Some((out, x.dev.clone()))
+                v.rename = .None
+                ui.scroll_to_top(id("page"))
+            }
+            let k = ui.glide(sub(7, x.dev, 0), if here { 1.0 } else if hit.hover { 0.5 } else { 0.0 }, 22.0)
+            ui.g.round(line, 9.0, theme.RAISED.a(k))
+            ui.g.fade = if x.away { 0.5 } else { 1.0 }
+            ui.g.icon(r(line.x + 12.0, line.y, 21.0, line.h), x.icon, if x.playing { ui.accent } else { theme.SOFT })
+            let w = line.w - 56.0
+            let _ = ui.g.text(r(line.x + 44.0, line.y + 7.0, w, 19.0), x.title, if here { STRONG } else { BODY }, theme.INK, .Left)
+            let _ = ui.g.text(r(line.x + 44.0, line.y + 26.0, w, 16.0), about_device(m, x, out), TINY, if x.playing { ui.accent } else { theme.FAINT }, .Left)
+            ui.g.fade = 1.0
+        }
+        y += 10.0
+    }
+    ui.scroll_end(me, b, y - start)
+}
+
+priv fn about_device(m: app.Model, x: DeviceRow, out: bool) -> str {
+    let l = m.lang
+    if x.away { return if find_device(m, x.dev) is .Some(_) { l.t("Switched off in Windows") } else { l.t("Not plugged in") } }
+    if out && m.s.outputs.find(.Some(x.dev.clone())) is .Some(i) {
+        let name = profile_title(l, m.s.outputs.v[i].profile())
+        return if x.playing { l.tf("Playing · {}", [name]) } else { name }
+    }
+    if x.playing { l.t("In use") } else { l.t("Plugged in") }
+}
+
+/// A name with a pen next to it, or the field to change it. Returns the new name.
+priv fn name_field(mut ui: Ui, mut v: View, key: str, a: R, text: str, st: Style) -> Option<str> needs { win.Win } {
+    let l = ui.lang
+    if v.rename is .Some((k, so_far)) && k == key {
+        let now = so_far.clone()
+        let me = sub(8, key, 0)
+        if ui.focus != .Some(me) && ui.edit is .None { ui.focus = .Some(me) }
+        let done = ui.text_field(me, a, mut now, l.t("Name"), .Left)
+        if done.enter || done.left {
+            v.rename = .None
+            return .Some(now.trim())
+        }
+        v.rename = if done.escape { .None } else { .Some((key.clone(), now)) }
+        return .None
+    }
+    let w = ui.g.width(text, st).min(a.w - 34.0)
+    let _ = ui.g.text(a, text, st, theme.INK, .Left)
+    if ui.icon_button(sub(9, key, 0), r(a.x + w + 6.0, a.center().y - 13.0, 26.0, 26.0), icons.PEN, false, l.t("Rename")) { v.rename = .Some((key.clone(), text.clone())) }
+    .None
+}
+
+/// A name of the user's own, unless it is empty or what Windows says anyway.
+priv fn own_or_none(name: str, windows_name: str) -> Option<str> { if name == "" || name == windows_name { .None } else { .Some(name.clone()) } }
+
+priv fn output_side(mut ui: Ui, mut m: app.Model, mut v: View, side: R, i: u64, dev: str) needs { win.Win } {
+    let l = m.lang
+    let a = side
+    let spot = app.Spot.Output(dev.clone())
+    let here = if find_device(m, dev) is .Some(n) { m.status.devices[n].active } else { false }
+    let playing = here && m.s.now_output == .Some(dev.clone())
+    let (title, windows_name) = (m.s.outputs.v[i].title(), m.s.outputs.v[i].windows_name.clone())
+    let about = if title != windows_name { windows_name.clone() } else if playing { l.t("Playing right now") } else { "" }
+    let at = page_head(mut ui, mut m, mut v, spot, mut a, output_icon(m, .Some(dev.clone())), "", about)
+    if !playing && here {
+        let text = l.t("Listen on this")
+        let w = ui.button_width(text, false)
+        if ui.button(id("use now"), at.take_right(w).mid(w, 32.0), text, "", .Main) { m.s.prefer(dev) }
+        at.w -= 10.0
+    }
+    if name_field(mut ui, mut v, dev, r(at.x, at.y - 1.0, at.w, 28.0), title, TITLE) is .Some(name) { m.s.outputs.v[i].name = own_or_none(name, windows_name) }
+
+    // --- what kind of thing it is ---
+    let line = a.top(34.0)
+    let _ = a.top(12.0)
+    let kind: u64 = if m.s.outputs.v[i].profile().headphones { 0 } else { 1 }
+    let w = (line.w * 0.4).min(230.0)
+    if ui.segments(id("kind of device"), line.left(w), [l.t("Headphones"), l.t("Speakers")], mut kind) {
+        let n = m.s.outputs.v[i].current
+        m.s.outputs.v[i].profiles[n].headphones = kind == 0
+    }
+    let _ = line.left(20.0)
+    let _ = ui.switch_row(id("auto"), line, l.t("Switch to it as soon as it is plugged in"), mut m.s.outputs.v[i].auto)
+
+    tabs(mut ui, mut m, mut v, a.top(36.0), i, dev)
+    let _ = a.top(10.0)
+
+    let wide = a.w >= 760.0
+    let low: f32 = if wide { 170.0 } else { 170.0 * 2.0 + 14.0 }
+    let high = (a.h - low - 14.0).max(330.0)
+    let all = high + 14.0 + low
+    let me = id("page")
+    let shown = r(a.x - 8.0, a.y, a.w + 16.0, a.h)
+    let dy = ui.scroll_begin(me, shown)
+    let b = r(a.x, a.y + dy, a.w, all)
+    eq_card(mut ui, mut m, mut v, spot, b.top(high))
+    let _ = b.top(14.0)
+    let cells: Vec<R> = if wide { b.columns([1.0, 1.05, 1.15], 14.0) } else { b.top(170.0).columns([1.0, 1.0], 14.0) }
+    if !wide {
+        let _ = b.top(14.0)
+        cells.push(b)
+    }
+    let _ = tone_card(mut ui, mut m, spot, cells[0])
+    own_sounds(mut ui, mut m, cells[1], i)
+    measured(mut ui, mut m, mut v, cells[2], spot)
+    ui.scroll_end(me, shown, all)
+}
+
+/// The first free "Profile 2" and so on.
+priv fn numbered(l: app.Lang, o: app.OutputCfg) -> str {
+    let n: u64 = 2
+    loop {
+        let name = l.tf("Profile {}", ["$n"])
+        if !o.profiles.view_of().any({ x => x.name == name }) { return name }
+        n += 1
+    }
+}
+
+const MOST_PROFILES: u64 = 12
+
+/// One tab for each thing that gets plugged into the device.
+priv fn tabs(mut ui: Ui, mut m: app.Model, mut v: View, a: R, at: u64, dev: str) needs { win.Win } {
+    let l = m.lang
+    let names: Vec<str> = []
+    for x in m.s.outputs.v[at].profiles { names.push(profile_title(l, x)) }
+    let current = m.s.outputs.v[at].current
+    let more = r(a.right() - 32.0, a.y + 2.0, 32.0, 32.0)
+    let menu = id("profile menu")
+    if ui.icon_button(menu, more, icons.DOTS, false, l.t("More")) {
+        ui.open_menu(menu, r(more.right() - 200.0, more.y, 200.0, more.h), [
+            Item { icon: icons.PEN, ..item(l.t("Rename")) }
+            Item { icon: icons.COPY, ..item(l.t("Duplicate")) }
+            Item { icon: icons.TRASH, bad: true, off: names.len() < 2, ..item(l.t("Delete")) }
+        ])
+    }
+    let picked = ui.picked(menu)
+    let wants: Vec<f32> = []
+    let sum: f32 = 0.0
+    for n in names {
+        let w = (ui.g.width(n, STRONG) + 30.0).clamp(64.0, 220.0)
+        wants.push(w)
+        sum += w + 6.0
+    }
+    let squeeze = ((a.w - 32.0 - 8.0 - 38.0) / sum).min(1.0)
+    let x = a.x
+    let to = current
+    for i in 0..names.len() {
+        let c = r(x, a.y + 2.0, wants[i] * squeeze, 32.0)
+        x += c.w + 6.0 * squeeze
+        let key = "$dev#$i"
+        if v.rename is .Some((k, _)) && k == key {
+            c.w = c.w.max(150.0)
+            if name_field(mut ui, mut v, key, c, names[i], BODY) is .Some(new) { m.s.outputs.v[at].profiles[i].name = new }
+            x = c.right() + 6.0
+            continue
+        }
+        let me = sub(10, key, 0)
+        let hit = ui.act(me, c)
+        if hit.double { v.rename = .Some((key, names[i].clone())) } else if hit.clicked { to = i }
+        let on = i == current
+        let k = ui.glide(me, if hit.hover { 1.0 } else { 0.0 }, 22.0)
+        ui.g.round(c, 9.0, if on { ui.accent.a(0.17) } else { theme.CARD.mix(theme.HOVER, k) })
+        let _ = ui.g.text(c.pad(10.0, 0.0), names[i], if on { STRONG } else { BODY }, if on { ui.accent } else { theme.SOFT.mix(theme.INK, k) }, .Center)
+    }
+    let add = ui.icon_button(id("add profile"), r(x, a.y + 2.0, 32.0, 32.0), icons.PLUS, false, l.t("Another profile, for other headphones on the same device"))
+    m.s.outputs.v[at].current = to
+    let room = names.len() < MOST_PROFILES
+    if add && room {
+        let name = numbered(l, m.s.outputs.v[at])
+        let headphones = m.s.outputs.v[at].profile().headphones
+        m.s.outputs.v[at].profiles.push(app.Profile { name: name.clone(), headphones })
+        m.s.outputs.v[at].current = names.len()
+        v.rename = .Some(("$dev#${names.len()}", name))
+    }
+    let .Some(n) = picked else { return }
+    if n == 0 { v.rename = .Some(("$dev#$current", names[current].clone())) } else if n == 1 && room {
+        let name = numbered(l, m.s.outputs.v[at])
+        let copy = m.s.outputs.v[at].profiles[current].clone()
+        copy.name = name
+        m.s.outputs.v[at].profiles.push(copy)
+        m.s.outputs.v[at].current = m.s.outputs.v[at].profiles.len() - 1
+    } else if n == 2 && names.len() > 1 {
+        let spot = app.Spot.Output(dev.clone())
+        m.settle(spot)
+        let _ = m.s.outputs.v[at].profiles.try_remove(current)
+        m.s.outputs.v[at].current = if current > 0 { current - 1 } else { 0 }
+        m.settle(spot)
+        m.say_undo(l.tf("“{}” deleted", [names[current].clone()]), .Last(spot.clone()))
+    }
+}
+
+priv fn own_sounds(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let was = !m.s.outputs.v[i].profile().tunes.v.is_empty()
+    let own = was
+    card_switch(mut ui, mut b, id("own sounds"), icons.MIXER, l.t("Own channel sounds"), mut own)
+    let _ = ui.g.para(b, if own { l.t("Game, Chat and Media have their own presets and equalizers while this profile is in use.") } else { l.t("Game, Chat and Media sound the same on every device. Turn this on to give this profile its own set.") }, SMALL, theme.FAINT)
+    if own != was { m.s.set_own_tunes(i, own) }
+}
+
+priv fn measured(mut ui: Ui, mut m: app.Model, mut v: View, a: R, spot: app.Spot) needs { win.Win } {
+    let l = m.lang
+    ui.card(a)
+    let b = a.pad(16.0, 14.0)
+    let _ = card_title(mut ui, mut b, icons.IMPORT, l.t("Correction from a measurement"))
+    let low = b.take_bottom(32.0)
+    let _ = ui.g.para(b, l.t("AutoEq and squig.link offer an equalizer for almost every headphone. Copy the text for Equalizer APO and paste it here."), SMALL, theme.FAINT)
+    let w = (low.w - 8.0) * 0.5
+    if ui.button(id("paste eq"), low.left(w), l.t("Paste"), icons.IMPORT, .Plain) { paste_eq(mut ui, mut m, spot) }
+    let _ = low.left(8.0)
+    if ui.button(id("open eq"), low, l.t("From a file…"), icons.FOLDER, .Plain) { v.wish = .Some(.OpenEq(spot.clone())) }
+}
+
+priv fn input_side(mut ui: Ui, mut m: app.Model, mut v: View, side: R, i: u64, dev: str) needs { win.Win } {
+    let l = m.lang
+    let a = side
+    ui.accent = theme.MIC
+    let (title, windows_name) = (m.s.inputs.v[i].title(), m.s.inputs.v[i].windows_name.clone())
+    let here = if find_device(m, dev) is .Some(n) { m.status.devices[n].active } else { false }
+    let used = here && m.s.now_input == .Some(dev.clone())
+    let head = a.top(44.0)
+    let _ = a.top(14.0)
+    let tile = head.left(44.0)
+    ui.g.round(tile, 12.0, ui.accent.a(0.14))
+    ui.g.icon(tile.mid(24.0, 24.0), icons.MIC, ui.accent)
+    let _ = head.left(14.0)
+    let about = if title != windows_name { windows_name.clone() } else if used { l.t("In use") } else { "" }
+    let _ = ui.g.text(r(head.x, head.y + 26.0, head.w, 18.0), about, SMALL, theme.FAINT, .Left)
+    if name_field(mut ui, mut v, dev, r(head.x, head.y - 1.0, head.w, 28.0), title, TITLE) is .Some(name) { m.s.inputs.v[i].name = own_or_none(name, windows_name) }
+    let c = a.top(150.0)
+    ui.card(c)
+    let b = c.pad(18.0, 16.0)
+    let low = b.take_bottom(34.0)
+    let _ = ui.g.para(b, l.t("Every microphone remembers its own settings: preamp, noise removal, gate, compressor and equalizer. They come back by themselves when you switch to it."), BODY, theme.SOFT)
+    if used {
+        let text = l.t("Open its settings")
+        let w = ui.button_width(text, false)
+        if ui.button(id("to mic"), low.left(w), text, "", .Main) { v.go(mut ui, .Mic) }
+    } else if here {
+        let text = l.t("Use this microphone")
+        let w = ui.button_width(text, false)
+        if ui.button(id("use mic"), low.left(w), text, "", .Main) { m.s.mic.input = .Some(dev.clone()) }
+    }
+}

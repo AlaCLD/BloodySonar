@@ -1,0 +1,225 @@
+/// Settings of the program itself.
+namespace ui
+
+const PAD: f32 = 18.0
+
+fn options_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Win } {
+    let a = page
+    ui.accent = theme.GOOD
+    let _ = ui.g.text(a.top(34.0), m.lang.t("Settings"), TITLE, theme.INK, .Left)
+    let _ = a.top(12.0)
+    let me = id("page")
+    let shown = r(a.x - 8.0, a.y, a.w + 16.0, a.h)
+    let dy = ui.scroll_begin(me, shown)
+    let b = r(a.x, a.y + dy, a.w, 4000.0)
+    let two = a.w >= 860.0
+    let cells: Vec<R> = if two { b.columns([1.0, 1.0], 14.0) } else { [b, b] }
+    let (left, right) = (cells[0], cells[1])
+    general(mut ui, mut m, mut left)
+    delay_card(mut ui, mut m, mut left)
+    presets_card(mut ui, mut m, mut v, mut left)
+    if !two { right = left }
+    own_devices(mut ui, m, mut v, mut right)
+    silent_devices(mut ui, mut m, mut right)
+    cable_card(mut ui, mut m, mut v, mut right)
+    about_card(mut ui, mut v, mut right)
+    ui.scroll_end(me, shown, left.y.max(right.y) - b.y)
+}
+
+/// A card as high as it needs to be: draws it, and moves on to below it.
+priv fn stacked(mut ui: Ui, mut col: R, height: f32, icon: str, title: str) -> R needs { win.Win } {
+    let c = col.top(height + PAD * 2.0 + 36.0)
+    let _ = col.top(14.0)
+    ui.card(c)
+    let b = c.pad(PAD, PAD)
+    let _ = card_title(mut ui, mut b, icon, title)
+    b
+}
+
+priv fn general(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win } {
+    let l = m.lang
+    let b = stacked(mut ui, mut col, 40.0 + 34.0 * 2.0 + 40.0, icons.GEAR, l.t("General"))
+    let line = b.top(32.0)
+    let _ = b.top(8.0)
+    let at: u64 = if l == .En { 1 } else { 0 }
+    if ui.segments(id("language"), line.take_right(200.0), ["Türkçe", "English"], mut at) {
+        m.lang = if at == 0 { .Tr } else { .En }
+        m.s.lang = .Some(m.lang)
+    }
+    let _ = ui.g.text(line, l.t("Language"), BODY, theme.INK, .Left)
+    let on = m.s.start_with_windows
+    if ui.switch_row(id("autostart"), b.top(34.0), l.t("Start with Windows, in the notification area"), mut on) {
+        if app.start_with_windows(on) { m.s.start_with_windows = on } else { m.warn(l.t("Windows did not allow that.")) }
+    }
+    let _ = ui.switch_row(id("awake"), b.top(34.0), l.t("Keep the output awake"), mut m.s.keep_awake)
+    let _ = ui.g.para(r(b.x + 50.0, b.y, b.w - 50.0, 40.0), l.t("Helps with devices that swallow the first moment of a sound or click after a pause. The PC then does not go to sleep by itself."), SMALL, theme.FAINT)
+}
+
+priv fn delay_card(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win } {
+    let l = m.lang
+    let b = stacked(mut ui, mut col, 32.0 + 10.0 + 38.0, icons.CLOCK, l.t("Delay"))
+    let at = m.s.latency.to_u64()
+    if ui.segments(id("latency"), b.top(32.0), [l.t("Lowest"), l.t("Balanced"), l.t("Safest")], mut at) { m.s.latency = at.to_u8() }
+    let _ = b.top(10.0)
+    let text = if at == 0 {
+        l.t("20 to 35 ms on top of what a program already has, depending on the devices. For fast games; may crackle when the processor is very busy.")
+    } else if at == 1 { l.t("35 to 45 ms. The right choice for almost everybody.") } else { l.t("45 to 55 ms. For slower PCs, or if you ever hear crackling.") }
+    let _ = ui.g.para(b, text, SMALL, theme.FAINT)
+}
+
+priv fn presets_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs { win.Win } {
+    let l = m.lang
+    let b = stacked(mut ui, mut col, 38.0 + 10.0 + 32.0, icons.LEVEL, l.t("Presets"))
+    let _ = ui.g.para(b.top(38.0), l.t("Presets you made in SteelSeries Sonar can be brought over. Nothing is changed in Sonar."), SMALL, theme.FAINT)
+    let _ = b.top(10.0)
+    let line = b.top(32.0)
+    let text = l.t("Bring over from Sonar")
+    let w = ui.button_width(text, true)
+    ui.g.fade = if v.has_sonar { 1.0 } else { 0.4 }
+    if ui.button(id("sonar"), line.left(w), text, icons.IMPORT, .Plain) && v.has_sonar { bring_from_sonar(mut m) }
+    ui.g.fade = 1.0
+    let _ = line.left(8.0)
+    let folder = l.t("Open the folder")
+    let w = ui.button_width(folder, true)
+    if ui.button(id("folder"), line.left(w), folder, icons.FOLDER, .Ghost) { v.wish = .Some(.OpenFolder) }
+}
+
+/// Whether our own devices can be added, and if nothing is in the way, a button for that.
+fn add_devices(mut ui: Ui, m: app.Model, mut wish: Option<Wish>, line: R, look: Look) needs { win.Win } {
+    let label = m.lang.t("Add devices")
+    let w = ui.button_width(label, true)
+    let free = job_text(m) is .None
+    ui.g.fade = if free { 1.0 } else { 0.4 }
+    if ui.button(id("add devices"), r(line.x, line.y, w, line.h), label, icons.PLUS, look) && free { wish = .Some(.OwnDevices(true)) }
+    ui.g.fade = 1.0
+}
+
+/// What Windows or we are busy with, if it is about our own devices.
+fn job_text(m: app.Model) -> Option<str> {
+    match m.status.job {
+        .Some(.Working(add)) => .Some(if add { m.lang.t("Adding the devices. The sound may stop for a moment.") } else { m.lang.t("Removing the devices. The sound may stop for a moment.") })
+        .Some(_) => .Some(m.lang.t("Windows is asking for your permission…"))
+        .None => .None
+    }
+}
+
+priv fn own_devices(mut ui: Ui, m: app.Model, mut v: View, mut col: R) needs { win.Win } {
+    let l = m.lang
+    let (channels, mic) = audio.own_there(m.status.devices)
+    let can = v.can_add
+    let text = if channels && mic {
+        l.t("Any program can pick “Tizbas - Gaming”, “Chat”, “Media” and “Microphone” in its own sound settings, as long as Tizbas is on.")
+    } else if channels {
+        l.t("Any program can pick “Tizbas - Gaming”, “Chat” and “Media” in its own sound settings, as long as Tizbas is on. The microphone is missing.")
+    } else if can {
+        l.t("Adds “Tizbas - Gaming”, “Chat”, “Media” and “Microphone” to Windows, so that you can pick them in the sound settings of any program. They run on the signed sound driver that came with Steam, and Windows asks for your permission.")
+    } else {
+        l.t("“Tizbas - Gaming”, “Chat”, “Media” and “Microphone” could be real devices in Windows. That needs the sound driver Steam installs when it streams a game for the first time, and it isn't on this PC.")
+    }
+    let busy = job_text(m)
+    let h = ui.g.para_height(text, SMALL, col.w - PAD * 2.0)
+    let buttons = channels || can
+    let b = stacked(mut ui, mut col, h + if buttons { 10.0 + 32.0 } else { 0.0 }, icons.SPEAKERS, l.t("Tizbas in every program"))
+    let _ = ui.g.para(b.top(h), text, SMALL, theme.FAINT)
+    if !buttons { return }
+    let _ = b.top(10.0)
+    let line = b.top(32.0)
+    if !(channels && mic) && can {
+        add_devices(mut ui, m, mut v.wish, line, if channels { .Plain } else { .Main })
+        let w = ui.button_width(l.t("Add devices"), true)
+        let _ = line.left(w + 8.0)
+    }
+    if channels {
+        let label = l.t("Remove devices")
+        let w = ui.button_width(label, true)
+        ui.g.fade = if busy is .None { 1.0 } else { 0.4 }
+        if ui.button(id("remove devices"), line.left(w), label, icons.TRASH, .Ghost) && busy is .None { v.wish = .Some(.OwnDevices(false)) }
+        ui.g.fade = 1.0
+        let _ = line.left(8.0)
+    }
+    if busy is .Some(what) { let _ = ui.g.text(line, what, SMALL, theme.WARN, .Left) }
+}
+
+priv fn silent_devices(mut ui: Ui, mut m: app.Model, mut col: R) needs { win.Win } {
+    let l = m.lang
+    let shown = shown_channels(m)
+    let b = stacked(mut ui, mut col, 76.0 + 40.0 * shown.len().to_f32(), icons.CABLE, l.t("Silent devices"))
+    let _ = ui.g.para(b.top(68.0), l.t("Programs play into a silent device, one per channel, and Tizbas picks the sound up there. Good for that: anything you never plug headphones into. While Tizbas is off, a device chosen here stays switched off in Windows."), SMALL, theme.FAINT)
+    let _ = b.top(8.0)
+    // everything that isn't being listened to
+    let list: Vec<audio.Device> = []
+    for d in m.status.devices { if m.status.fit(d) > 0 && m.s.now_output != .Some(d.id.clone()) { list.push(d.clone()) } }
+    for i in shown {
+        ui.accent = theme.CHANNEL[i]
+        let line = b.top(40.0)
+        let name = line.left(112.0)
+        ui.g.icon(r(name.x, name.y, 19.0, name.h), CHANNEL_ICONS[i], ui.accent)
+        let _ = ui.g.text(r(name.x + 28.0, name.y, name.w - 28.0, name.h), channel_name(l, i), BODY, theme.INK, .Left)
+        let own = m.s.channels[i].sink.clone()
+        let text = if own is .Some(d) { title_of(m, d) } else if m.status.sinks[i] is .Some(d) { l.tf("Automatic · {}", [title_of(m, d)]) } else { l.t("None left, choose one") }
+        let me = sub(11, "sink", i)
+        let at = line.mid(line.w, 32.0)
+        if ui.picker(me, at, "", text, SMALL) {
+            let menu: Vec<Item> = [Item { mark: own is .None, ..item(l.t("Automatic")) }]
+            for d in list { menu.push(Item { icon: device_icon(d.kind), note: sink_note(m, d, i), mark: own == .Some(d.id.clone()), ..item(device_title(m, d)) }) }
+            ui.open_menu(me, at, menu)
+        }
+        if ui.picked(me) is .Some(n) {
+            let to: Option<str> = if n >= 1 && n <= list.len() { .Some(list[n - 1].id.clone()) } else { .None }
+            // two channels can't share one
+            if to is .Some(_) { for k in 0..app.CHANNELS { if m.s.channels[k].sink == to { m.s.channels[k].sink = .None } } }
+            m.s.channels[i].sink = to
+        }
+    }
+    ui.accent = theme.GOOD
+}
+
+/// What there is to say about a silent device: useless, taken by another channel, or just right.
+priv fn sink_note(m: app.Model, d: audio.Device, i: u64) -> str {
+    let l = m.lang
+    if m.status.deaf.contains(d.id) { return l.t("no sound comes through") }
+    for n in 0..app.CHANNELS { if n != i && m.s.channels[n].shown && m.s.channels[n].sink == .Some(d.id.clone()) { return channel_name(l, n) } }
+    if m.status.fit(d) >= 2 { l.t("ideal") } else { "" }
+}
+
+priv fn cable_card(mut ui: Ui, mut m: app.Model, mut v: View, mut col: R) needs { win.Win } {
+    let l = m.lang
+    let cables: Vec<audio.Device> = []
+    for d in m.status.devices { if d.output && !(d.kind == .Sonar && m.status.sonar) && audio.other_end(d, m.status.devices) is .Some(_) { cables.push(d.clone()) } }
+    let b = stacked(mut ui, mut col, 54.0 + 8.0 + 32.0, icons.MIC, l.t("Microphone for other programs"))
+    let _ = ui.g.para(b.top(54.0), l.t("Discord and games can only record from a device. A virtual cable is one that exists in software: Tizbas plays the finished voice into it, and the others record it from there."), SMALL, theme.FAINT)
+    let _ = b.top(8.0)
+    let line = b.top(32.0)
+    ui.accent = theme.MIC
+    if cables.is_empty() {
+        // with our own devices comes a microphone
+        if !v.can_add {
+            let text = l.t("Look at VB-CABLE")
+            let w = ui.button_width(text, false)
+            if ui.button(id("vb"), line.take_right(w), text, "", .Plain) { v.wish = .Some(.Web("https://vb-audio.com/Cable/")) }
+        }
+        let _ = ui.g.text(line, if m.status.sonar { l.t("None found (Sonar is using its own)") } else { l.t("None found") }, BODY, theme.WARN, .Left)
+    } else {
+        let own = m.s.mic.cable.clone()
+        let text = if own is .Some(d) { title_of(m, d) } else if m.status.cable is .Some(d) { l.tf("Automatic · {}", [device_title(m, d)]) } else { l.t("Automatic") }
+        let me = id("cable")
+        if ui.picker(me, line, "", text, SMALL) {
+            let menu: Vec<Item> = [Item { mark: own is .None, ..item(l.t("Automatic")) }]
+            for d in cables { menu.push(Item { icon: icons.CABLE, note: if m.status.deaf.contains(d.id) { l.t("no sound comes through") } else { "" }, mark: own == .Some(d.id.clone()), ..item(device_title(m, d)) }) }
+            ui.open_menu(me, line, menu)
+        }
+        if ui.picked(me) is .Some(n) { m.s.mic.cable = if n >= 1 && n <= cables.len() { .Some(cables[n - 1].id.clone()) } else { .None } }
+    }
+    ui.accent = theme.GOOD
+}
+
+priv fn about_card(mut ui: Ui, mut v: View, mut col: R) needs { win.Win } {
+    let l = ui.lang
+    let b = stacked(mut ui, mut col, 32.0, icons.INFO, l.t("About"))
+    let line = b.top(32.0)
+    let w = ui.button_width(l.t("Licences"), false)
+    if ui.button(id("licences"), line.take_right(w), l.t("Licences"), "", .Ghost) { v.sheet = .Some(.Licences) }
+    let mark = line.left(52.0)
+    logo(mut ui, mark.mid(40.0, 22.0).moved(-6.0, 0.0), 2.4)
+    let _ = ui.g.text(line, "Tizbas ${app.VERSION}", STRONG, theme.INK, .Left)
+}

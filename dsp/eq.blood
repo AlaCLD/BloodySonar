@@ -1,0 +1,335 @@
+/// The equalizer itself: runs the bands over the sound, gliding between settings so dragging a
+/// point around never clicks.
+namespace dsp
+
+pub const MAX_BANDS: u64 = 20
+/// Bass, voice and treble: the three quick sliders.
+pub const TONES: u64 = 3
+const RUNNERS: u64 = 23
+/// Settings are updated this often (in samples) while they glide.
+const SUB: u64 = 32
+
+/// The quick sliders are ordinary bands behind the scenes.
+pub fn tone_band(i: u64, tone: [f32; 3]) -> Band {
+    if i == 0 { Band.new(.LowShelf, 110.0, tone[0], 0.6) }
+    else if i == 1 { Band.new(.Peak, 2200.0, tone[1], 0.55) }
+    else { Band.new(.HighShelf, 6500.0, tone[2], 0.6) }
+}
+
+/// State-variable form of a second-order filter. Same response, but it stays calm while its
+/// settings are being changed.
+@derive(Copy)
+priv struct Svf {
+    a1: f64 = 0.0
+    a2: f64 = 0.0
+    a3: f64 = 0.0
+    m0: f64 = 0.0
+    m1: f64 = 0.0
+    m2: f64 = 0.0
+}
+
+priv fn svf_from(f: Biquad) -> Svf {
+    let top = 1.0 - f.a1 + f.a2
+    let g = ((1.0 + f.a1 + f.a2) / top).max(0.0).sqrt()
+    if g < 1e-12 { return Svf { m0: f.b0 } }
+    let d = 4.0 / top
+    let k = (1.0 - f.a2) * d / (2.0 * g)
+    let m0 = (f.b0 - f.b1 + f.b2) / top
+    let s1 = 1.0 / (1.0 + g * (g + k))
+    Svf {
+        a1: s1
+        a2: g * s1
+        a3: g * g * s1
+        m0
+        m1: (f.b0 - f.b2 - m0 * (1.0 - f.a2)) * d / (2.0 * g)
+        m2: (f.b1 - m0 * f.a1) * d / (2.0 * g * g)
+    }
+}
+
+priv fn toward(a: Svf, b: Svf, k: f64) -> Svf {
+    Svf {
+        a1: (b.a1 - a.a1) * k
+        a2: (b.a2 - a.a2) * k
+        a3: (b.a3 - a.a3) * k
+        m0: (b.m0 - a.m0) * k
+        m1: (b.m1 - a.m1) * k
+        m2: (b.m2 - a.m2) * k
+    }
+}
+
+/// Which part of the spectrum a boost belongs to, in the order they are played. `PARTS` for everything
+/// that takes sound away.
+priv fn part_of(b: Band) -> u64 {
+    if !b.kind.has_gain() || b.gain <= 0.0 { return PARTS }
+    let (bass, treble): (f32, f32) = match b.kind {
+        .LowShelf => (600.0, 8000.0)
+        .HighShelf => (120.0, 2000.0)
+        _ => (250.0, 4000.0)
+    }
+    if b.freq < bass { BASS } else if b.freq < treble { MIDDLE } else { TREBLE }
+}
+const TREBLE: u64 = 0
+const MIDDLE: u64 = 1
+const BASS: u64 = 2
+const PARTS: u64 = 3
+
+/// The sound on its way through the filters.
+priv struct Work { d: [[f64; 32]; 8] }
+
+/// Turns down what the boosts of one part add when there is no room for it, and only that. A huge bass
+/// boost would otherwise make the limiter turn down everything else with every beat.
+priv struct Room {
+    rest: Peaks
+    added: Peaks
+    tail: Tail
+    /// Room the boosts have in any case, as a share of what is there already.
+    share: f32
+    before: [[f64; 32]; 8]
+}
+
+priv fn room_new(part: u64, rate: f64) -> Room {
+    let (fall, share): (f64, f32) = if part == TREBLE { (0.08, 0.35) } else if part == MIDDLE { (0.15, 0.6) } else { (0.2, 0.8) }
+    Room {
+        rest: Peaks.new(0.0, 0.02, 0.5, rate)
+        added: Peaks.new(0.0, MOMENT, fall, rate)
+        tail: Tail.new(rate)
+        share
+        before: [[0.0; 32]; 8]
+    }
+}
+
+/// `w` is the sound with the boosts, `r.before` without them. Returns how many times louder the
+/// peaks would have been.
+priv fn fit(mut r: Room, mut w: Work, chans: u64, len: u64, limit: f32) -> f32 {
+    let asked: f64 = 0.0
+    let got: f64 = 0.0
+    for i in 0..len {
+        let rest: f64 = 0.0
+        let added: f64 = 0.0
+        for c in 0..chans {
+            let b = r.before[c][i]
+            rest = rest.max(b.abs())
+            added = added.max((w.d[c][i] - b).abs())
+        }
+        let go = r.tail.push(added.to_f32())
+        let quiet = r.rest.follow(rest.to_f32(), go)
+        let more = r.added.follow(added.to_f32(), go)
+        let room = (limit - quiet).max(r.share * limit.max(quiet))
+        let gain: f64 = if more > room { (room / more).to_f64() } else { 1.0 }
+        for c in 0..chans {
+            let d = w.d[c][i]
+            asked = asked.max(d.abs())
+            if gain < 1.0 {
+                let b = r.before[c][i]
+                d = b + (d - b) * gain
+                w.d[c][i] = d
+            }
+            got = got.max(d.abs())
+        }
+    }
+    if got > 0.0 { (asked / got).to_f32() } else { 1.0 }
+}
+
+priv struct Runner {
+    want: Band
+    /// Where in the row it plays.
+    part: u64
+    /// What is playing now, somewhere on the way to `want`.
+    now: Band
+    /// How much of the band is mixed in; turning it on or off fades this.
+    mix: f64
+    sections: u64
+    coef: [Svf; 4]
+    /// Two numbers for each section and channel.
+    s1: [[f64; 8]; 4]
+    s2: [[f64; 8]; 4]
+}
+
+priv fn runner_new() -> Runner {
+    let off = Band { on: false }
+    Runner { want: off, part: PARTS, now: off, mix: 0.0, sections: 0, coef: [Svf {}; 4], s1: [[0.0; 8]; 4], s2: [[0.0; 8]; 4] }
+}
+
+priv fn redesign(mut r: Runner, rate: f64) -> [Svf; 4] {
+    let b: [Biquad; 4] = [Biquad {}; 4]
+    r.sections = design(r.now, rate, mut b)
+    let out: [Svf; 4] = [Svf {}; 4]
+    for i in 0..r.sections { out[i] = svf_from(b[i]) }
+    out
+}
+
+@inline
+priv fn silent(r: Runner) -> bool { r.mix == 0.0 && !r.want.does_something() }
+
+priv fn ease(now: f32, want: f32, close: f32, glide: f32) -> f32 {
+    if (now - want).abs() < close { want } else { now + (want - now) * glide }
+}
+
+/// The same on a scale of octaves.
+priv fn ease_log(now: f32, want: f32, close: f32, glide: f32) -> f32 {
+    let a = now.log2()
+    let b = want.log2()
+    if (a - b).abs() < close { want } else { (a + (b - a) * glide).exp2() }
+}
+
+/// Runs up to `SUB` samples. `glide` and `fade` say how fast settings move per call.
+priv fn run(mut r: Runner, mut w: Work, chans: u64, len: u64, rate: f64, glide: f32, fade: f64) {
+    let wanted = r.want.does_something()
+    if r.mix == 0.0 && wanted {
+        // starting from silence: load the settings directly
+        r.now = r.want
+        r.part = part_of(r.want)
+        r.s1 = [[0.0; 8]; 4]
+        r.s2 = [[0.0; 8]; 4]
+        r.coef = redesign(mut r, rate)
+    }
+    // a different kind of filter, or one that moves to another part, fades out first and comes back new
+    let same_shape = r.now.kind == r.want.kind && r.now.slope == r.want.slope && part_of(r.want) == r.part
+    let target: f64 = if wanted && same_shape { 1.0 } else { 0.0 }
+    let mix0 = r.mix
+    let mix1 = if target > mix0 { (mix0 + fade).min(1.0) } else { (mix0 - fade).max(target) }
+    r.mix = mix1
+
+    let moving = target == 1.0 && (r.now.freq != r.want.freq || r.now.gain != r.want.gain || r.now.q != r.want.q)
+    if moving {
+        r.now.freq = ease_log(r.now.freq, r.want.freq, 2e-4, glide)
+        r.now.gain = ease(r.now.gain, r.want.gain, 0.003, glide)
+        r.now.q = ease_log(r.now.q, r.want.q, 1e-3, glide)
+        let next = redesign(mut r, rate)
+        let steps: [Svf; 4] = [Svf {}; 4]
+        for i in 0..r.sections { steps[i] = toward(r.coef[i], next[i], 1.0 / len.to_f64()) }
+        play(mut r, mut w, chans, len, mix0, mix1, true, steps)
+        r.coef = next
+    } else {
+        play(mut r, mut w, chans, len, mix0, mix1, false, [Svf {}; 4])
+    }
+}
+
+priv fn play(mut r: Runner, mut w: Work, chans: u64, len: u64, mix0: f64, mix1: f64, moving: bool, steps: [Svf; 4]) {
+    let dmix = (mix1 - mix0) / len.to_f64()
+    let blend = mix0 != 1.0 || mix1 != 1.0
+    let dry: [f64; 32] = [0.0; 32]
+    for ch in 0..chans {
+        if blend { dry = w.d[ch] }
+        for i in 0..r.sections {
+            let c = r.coef[i]
+            let st = steps[i]
+            let s1 = r.s1[i][ch]
+            let s2 = r.s2[i][ch]
+            for n in 0..len {
+                if moving {
+                    c.a1 += st.a1
+                    c.a2 += st.a2
+                    c.a3 += st.a3
+                    c.m0 += st.m0
+                    c.m1 += st.m1
+                    c.m2 += st.m2
+                }
+                let x = w.d[ch][n]
+                let v3 = x - s2
+                let v1 = c.a1 * s1 + c.a2 * v3
+                let v2 = s2 + c.a2 * s1 + c.a3 * v3
+                s1 = 2.0 * v1 - s1
+                s2 = 2.0 * v2 - s2
+                w.d[ch][n] = c.m0 * x + c.m1 * v1 + c.m2 * v2
+            }
+            r.s1[i][ch] = s1
+            r.s2[i][ch] = s2
+        }
+        if blend {
+            let m = mix0
+            for n in 0..len {
+                m += dmix
+                let y = dry[n]
+                w.d[ch][n] = y + (w.d[ch][n] - y) * m
+            }
+        }
+    }
+}
+
+pub struct Eq {
+    rate: f64
+    runners: Vec<Runner>
+    glide: f32
+    fade: f64
+    rooms: Vec<Room>
+    work: Work
+    /// How many times louder the boosts asked for than there was room, since last asked. 1 if all fits.
+    pub held: f32
+}
+
+pub fn Eq.new(rate: f64) -> Eq {
+    let runners: Vec<Runner> = Vec.with_capacity(RUNNERS)
+    for _ in 0..RUNNERS { runners.push(runner_new()) }
+    let rooms: Vec<Room> = Vec.with_capacity(PARTS)
+    for p in 0..PARTS { rooms.push(room_new(p, rate)) }
+    Eq {
+        rate
+        runners: move runners
+        glide: one_pole(0.012, rate / SUB.to_f64()).to_f32()
+        fade: SUB.to_f64() / (0.012 * rate)
+        rooms: move rooms
+        work: Work { d: [[0.0; 32]; 8] }
+        held: 1.0
+    }
+}
+
+/// Loads new settings; the sound glides over to them.
+pub fn Eq.set(mut e: Eq, bands: [Band], tone: [f32; 3], on: bool) {
+    for i in 0..RUNNERS {
+        let was = e.runners[i].want
+        e.runners[i].want = if i >= MAX_BANDS || i < bands.len() {
+            let b = if i >= MAX_BANDS { tone_band(i - MAX_BANDS, tone) } else { bands[i] }.sane()
+            Band { on: b.on && on, ..b }
+        } else {
+            Band { on: false, kind: was.kind, slope: was.slope }
+        }
+    }
+}
+
+/// `limit` is the highest level that still fits afterwards. What the boosts add beyond that is held
+/// back, without touching the rest.
+pub fn Eq.process(mut e: Eq, mut b: Block, limit: f32) {
+    let any = false
+    for i in 0..RUNNERS { any = any || !silent(e.runners[i]) }
+    if !any { return }
+    let at: u64 = 0
+    let chans = b.chans
+    while at < b.len {
+        let len = std.num.min(SUB, b.len - at)
+        for c in 0..chans {
+            for i in 0..len { e.work.d[c][i] = b.data[c][at + i].to_f64() }
+        }
+        for i in 0..RUNNERS {
+            if silent(e.runners[i]) { continue }
+            if e.runners[i].mix == 0.0 { e.runners[i].part = part_of(e.runners[i].want) }
+            if e.runners[i].part == PARTS { run(mut e.runners[i], mut e.work, chans, len, e.rate, e.glide, e.fade) }
+        }
+        for p in 0..PARTS {
+            let used = false
+            for i in 0..RUNNERS {
+                if e.runners[i].part != p || silent(e.runners[i]) { continue }
+                if !used {
+                    used = true
+                    for c in 0..chans { e.rooms[p].before[c] = e.work.d[c] }
+                }
+                run(mut e.runners[i], mut e.work, chans, len, e.rate, e.glide, e.fade)
+            }
+            if used { e.held = e.held.max(fit(mut e.rooms[p], mut e.work, chans, len, limit)) }
+        }
+        for c in 0..chans {
+            for i in 0..len { b.data[c][at + i] = e.work.d[c][i].to_f32() }
+        }
+        at += len
+    }
+}
+
+/// How much the boosts were held back since the last call, in dB.
+pub fn Eq.take_held(mut e: Eq) -> f32 {
+    let h = lin_to_db(e.held)
+    e.held = 1.0
+    h
+}
+
+/// A plain second-order high-pass with the usual flat response, for fixed clean-up jobs.
+pub fn rumble_filter(freq: f32) -> Band { Band.new(.LowCut, freq, 0.0, BUTTERWORTH) }

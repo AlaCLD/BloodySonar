@@ -1,0 +1,183 @@
+namespace dsp
+
+priv fn left_of(kind: TestSound, rate: f64) -> Vec<f32> {
+    let x = make_sound(kind, rate)
+    let out: Vec<f32> = []
+    for i in 0..x.len() / 2 { out.push(x[i * 2]) }
+    out
+}
+
+/// A voice of sorts: a buzz that glides, through a few resonances, in syllables.
+priv fn voice_like(rate: f64, n: u64, pitch: f64) -> Vec<f32> {
+    let phase: f64 = 0.0
+    let low: [f64; 3] = [0.0; 3]
+    let band: [f64; 3] = [0.0; 3]
+    let hz: [f64; 3] = [600.0, 1500.0, 2700.0]
+    let out: Vec<f32> = []
+    for i in 0..n {
+        let t = i.to_f64() / rate
+        phase += pitch * (1.0 + 0.12 * (t * 5.3).sin()) / rate
+        phase = phase - phase.floor()
+        let buzz = (1.0 - 2.0 * phase) * sq(0.5 + 0.5 * (t * 21.0).sin())
+        let y: f64 = 0.0
+        for j in 0u64..3 {
+            let f = 2.0 * (PI * hz[j] / rate).sin()
+            let high = buzz - low[j] - 0.2 * band[j]
+            band[j] += f * high
+            low[j] += f * band[j]
+            y += band[j] * 0.3
+        }
+        out.push((y * 0.3).to_f32())
+    }
+    out
+}
+
+priv fn some_noise(n: u64) -> Vec<f32> {
+    let r = Rng.new(7)
+    let out: Vec<f32> = []
+    for _ in 0..n { out.push(r.next() * 0.5) }
+    out
+}
+
+priv fn looped(x: [f32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(x[i % x.len()]) }
+    out
+}
+
+/// What `find` makes of every quarter of a second: how often it was sure, how often it could have been, and
+/// whether it was ever wrong.
+priv fn judge(sound: [f32], mix: [f32], shift: u64, rate: f64, expected: f32, there: bool) -> (u64, u64, bool) {
+    let n = (rate * 0.3).to_u64()
+    let span = (rate * 0.08).to_u64()
+    let sure: u64 = 0
+    let of: u64 = 0
+    let good = true
+    let at = rate.to_u64() / 10
+    while at + n + span < sound.len() {
+        of += 1
+        if find(sound[at..at + n], mix[at - shift..at - shift + n + span], rate, expected) is .Some(f) {
+            sure += 1
+            let right = match f {
+                .Missing => !there
+                .There(.None) => there
+                .There(.Some(g)) => there && (g / expected - 1.0).abs() < 0.03
+            }
+            good = good && right
+        }
+        at += rate.to_u64() / 4
+    }
+    (sure, of, good)
+}
+
+priv fn try_pairs(rate: f64, first: u64) {
+    let n = (rate * 3.0).to_u64()
+    let sounds: Vec<Vec<f32>> = [looped(left_of(.Music, rate), n), looped(left_of(.Steps, rate), n), some_noise(n), voice_like(rate, n, 120.0), voice_like(rate, n, 210.0)]
+    let shift = (rate * 0.0371).to_u64()
+    let gains: [(f32, f32); 5] = [(1.0, 0.0), (1.0, 1.0), (0.3, 1.0), (1.0, 4.0), (0.05, 1.0)]
+    for b in 0..sounds.len() {
+        if b == first { continue }
+        let k = (mean_power(sounds[first]) / mean_power(sounds[b])).sqrt()
+        for (gain, others) in gains {
+            // it is there, only turned down like the rest, and later than it could be
+            let late: Vec<f32> = []
+            let with: Vec<f32> = []
+            let without: Vec<f32> = []
+            for i in 0..n {
+                late.push(if i < 311 { 0.0 } else { sounds[first][i - 311] })
+                with.push(gain * (sounds[first][i] + others * k * sounds[b][i]))
+                without.push(gain * others.max(0.3) * k * sounds[b][i])
+            }
+            let (yes, of, right) = judge(late, with, shift, rate, gain, true)
+            assert(right)
+            let (no, _, right) = judge(late, without, shift, rate, gain, false)
+            assert(right)
+            // much louder ones may drown it
+            assert(others > 2.0 || (yes * 2 >= of && no * 2 >= of))
+        }
+    }
+}
+
+test "music is found among others" { try_pairs(48000.0, 0) }
+test "steps are found among others" { try_pairs(48000.0, 1) }
+test "noise is found among others" { try_pairs(48000.0, 2) }
+test "a voice is found among others" { try_pairs(48000.0, 3) }
+test "another voice is found among others" { try_pairs(48000.0, 4) }
+test "a voice is found among others at 96 kHz" { try_pairs(96000.0, 3) }
+
+/// Two threads that write their packets, and somebody who looks now and then.
+priv struct Pair {
+    sound: Ring
+    mix: Ring
+    t: u64
+    x: Vec<f32>
+    /// How much later the program arrives by itself, frames.
+    later: u64
+    /// Its sound is only fetched now and then, and too late to get all of it.
+    lazy: bool
+}
+
+priv fn Pair.new(later: u64, lazy: bool) -> Pair {
+    Pair { sound: Ring.new(48000.0, 1), mix: Ring.new(48000.0, 1), t: 1000000000, x: left_of(.Music, 48000.0), later, lazy }
+}
+
+/// Ten milliseconds. The device hands out nothing at all while nothing plays there.
+priv fn Pair.step(mut p: Pair, plays: bool, on_device: Option<f32>) {
+    let start = p.t / 10000000 * 480
+    let quiet = !p.sound.sounds(p.t)
+    let b = zeros(480)
+    if !(p.lazy && quiet) || p.t % 40000000 == 0 {
+        for i in 0u64..480 { b[i] = if plays { p.x[(start + i) % p.x.len()] } else { 0.0 } }
+        let _ = p.sound.push(b, p.t)
+    }
+    if on_device is .Some(g) {
+        for i in 0u64..480 { b[i] = p.x[(start + p.later + i) % p.x.len()] * g }
+        let _ = p.mix.push(b, p.t + 1300000)
+    }
+    p.t += 10000000
+}
+
+priv fn Pair.look(p: Pair) -> Option<Finding> { arrives(p.sound, p.mix, 1.0, p.t - 7000000) }
+
+test "notices a silent device at once" {
+    let p = Pair.new(0, false)
+    for _ in 0u64..60 {
+        p.step(false, .None)
+        assert(p.look() is .None)
+    }
+    let took: u64 = 0
+    while took < 20 && p.look() != .Some(.Missing) {
+        p.step(true, .None)
+        took += 1
+    }
+    assert(took >= 1 && took <= 4)
+}
+
+test "a usual program is never taken for a missing one" {
+    // the program's own sound trails by 20 to 60 ms
+    let kinds: [(u64, bool); 5] = [(960, false), (1500, true), (2090, false), (2090, true), (2880, true)]
+    let pauses: [u64; 10] = [1, 2, 4, 5, 6, 9, 14, 30, 70, 130]
+    for (later, lazy) in kinds {
+        let p = Pair.new(later, lazy)
+        for _ in 0u64..60 { p.step(false, .None) }
+        // what the device has already played still has to come
+        let tail = (later + 479) / 480
+        // starts, stops, and starts again, with breaks of any length in between
+        for pause in pauses {
+            let sure: u64 = 0
+            for i in 0u64..45 {
+                p.step(i >= tail, .Some(1.0))
+                if p.look() is .Some(x) {
+                    assert(match x { .There(.Some(g)) => (g - 1.0).abs() < 0.03, .There(.None) => true, .Missing => false })
+                    sure += 1
+                }
+            }
+            assert(sure > 18)
+            for i in 0..pause {
+                p.step(i < tail, .None)
+                assert(p.look() != .Some(.Missing))
+            }
+            for i in pause..std.num.max(tail, pause) { p.step(i < tail, .Some(0.0)) }
+        }
+    }
+}

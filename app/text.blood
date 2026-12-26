@@ -1,0 +1,49 @@
+/// The words on the screen, in the user's language.
+namespace app
+
+/// What Windows is set to.
+pub fn system_language() -> Lang needs { win.Win } {
+    // the lower ten bits are the language, the rest is the country
+    if win.Win.language() % 1024 == 0x1F { Lang.Tr } else { Lang.En }
+}
+
+priv fn before(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) } }
+    a.len() < b.len()
+}
+
+/// Where a text is in the list of words.
+priv fn find_word(english: str) -> Option<u64> {
+    let (lo, hi) = (0u64, WORDS.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if before(WORDS[mid].0, english) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < WORDS.len() && WORDS[lo].0 == english { .Some(lo) } else { .None }
+}
+
+/// Whether this is a text of the program itself, in either language, and not a name from somewhere else.
+pub fn is_our_text(text: str) -> bool {
+    for w in WORDS { if w.0 == text || w.1 == text { return true } }
+    false
+}
+
+/// The text in the chosen language.
+pub fn Lang.t(l: Lang, english: str) -> str {
+    if l == .Tr && find_word(english) is .Some(i) { return WORDS[i].1.clone() }
+    english.clone()
+}
+
+/// The text with `{}` replaced, one after the other.
+pub fn Lang.tf(l: Lang, english: str, parts: [str]) -> str {
+    let text = l.t(english)
+    let out = ""
+    let from: u64 = 0
+    for p in parts {
+        let i = text.find_from("{}", from) catch { _ => break }
+        out = "$out${text[from..i]}$p"
+        from = i + 2
+    }
+    "$out${text[from..text.len()]}"
+}

@@ -1,0 +1,44 @@
+/// The logo as an icon: for the program itself, and for the notification area.
+namespace ui
+
+/// Distance from a point to a line between two others.
+priv fn away(q: P, a: P, b: P) -> f32 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let u = (((q.x - a.x) * dx + (q.y - a.y) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0)
+    q.dist(p(a.x + dx * u, a.y + dy * u))
+}
+
+/// The pixels from the top left: blue, green, red, opacity. `lit` is in colour, otherwise grey.
+/// `tile` puts the curve on a dark tile, without it the background stays clear.
+pub fn mark(size: u64, lit: bool, tile: bool) -> Vec<u8> {
+    let s = size.to_f32()
+    let (side, high, width) = if tile { (0.17f32, 0.44f32, (s * 0.09).max(1.7)) } else { (0.06f32, 0.7f32, (s * 0.135).max(1.9)) }
+    let curve: Vec<P> = []
+    for i in 0u64..49 {
+        let x = i.to_f32() / 48.0
+        curve.push(p(s * (side + (1.0 - 2.0 * side) * x), s * (0.5 + high * 0.56 - high * logo_curve(x))))
+    }
+    let radius = s * 0.23
+    let out: Vec<u8> = Vec.with_capacity(size * size * 4)
+    for y in 0..size {
+        for x in 0..size {
+            let q = p(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let d: f32 = 1e9
+            for i in 1..curve.len() { d = d.min(away(q, curve[i - 1], curve[i])) }
+            let ink = (width * 0.5 + 0.5 - d).clamp(0.0, 1.0)
+            let line = if lit { theme.spectrum((q.x / s - side) / (1.0 - 2.0 * side)) } else { theme.SOFT }
+            let plate: f32 = 0.0
+            if tile {
+                // how far outside of the rounded corners
+                let cx = ((q.x - s * 0.5).abs() - (s * 0.5 - radius)).max(0.0)
+                let cy = ((q.y - s * 0.5).abs() - (s * 0.5 - radius)).max(0.0)
+                plate = (radius + 0.5 - p(cx, cy).dist(p(0.0, 0.0))).clamp(0.0, 1.0)
+            }
+            let back = theme.RAISED.mix(theme.RAIL, q.y / s)
+            let a = plate + ink * (1.0 - plate)
+            let c = if a > 0.0 { back.mix(line, ink / a) } else { line }
+            for v in [c.b, c.g, c.r, a] { out.push((v * 255.0).round().clamp(0.0, 255.0).to_u8()) }
+        }
+    }
+    out
+}
