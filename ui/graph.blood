@@ -422,7 +422,8 @@ pub fn Graph.editor(mut g: Graph, mut ui: Ui, me: u64, a: R, of: str, mut bands:
 
     // --- the chosen one ---
     let .Some(i) = chosen else {
-        let _ = ui.g.text(b, l.t("Drag a point to shape the sound"), SMALL, ui.g.skin.faint, .Right)
+        let hint = l.t("Drag a point to shape the sound")
+        if ui.g.fits(hint, SMALL, b.w) { let _ = ui.g.text(b, hint, SMALL, ui.g.skin.faint, .Right) }
         return
     }
     if ui.icon_button(sub(me, "delete", 0), b.take_right(32.0).mid(30.0, 30.0), icons.TRASH, false, l.t("Delete this band")) {

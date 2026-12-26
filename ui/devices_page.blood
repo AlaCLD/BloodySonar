@@ -279,7 +279,8 @@ priv fn input_side(mut ui: Ui, mut m: app.Model, mut v: View, side: R, i: u64, d
     let _ = a.top(14.0)
     let tile = head.left(44.0)
     ui.g.round(tile, 12.0, ui.accent.a(0.14))
-    ui.g.icon(tile.mid(24.0, 24.0), icons.MIC, ui.accent)
+    let size: f32 = if ui.g.skin.dots { 33.0 } else { 24.0 }
+    ui.g.icon(tile.mid(size, size), icons.MIC, ui.accent)
     let _ = head.left(14.0)
     let about = if title != windows_name { windows_name.clone() } else if used { l.t("In use") } else { "" }
     let _ = ui.g.text(r(head.x, head.y + 26.0, head.w, 18.0), about, SMALL, ui.g.skin.faint, .Left)

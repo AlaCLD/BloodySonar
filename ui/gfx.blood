@@ -54,6 +54,7 @@ pub struct Gfx {
     formats: std.Map<u64, u64> = Map.new()
     layouts: std.Map<u64, Laid> = Map.new()
     icons: std.Map<u64, u64> = Map.new()
+    masks: std.Map<u64, Mask> = Map.new()
     /// The pictures of programs, 0 for those without.
     images: std.Map<str, u64> = Map.new()
     spectrum: u64 = 0
@@ -68,6 +69,10 @@ pub struct Gfx {
     clips: Vec<R> = []
     /// Multiplies the opacity of everything, for things that are switched off.
     pub fade: f32 = 1.0
+    /// Writes with the usual letters even if the theme has others.
+    pub plain: bool = false
+    /// Whether the capital letter of an i has a dot.
+    pub turkish: bool = false
     /// Collects every text and where it is, when somebody wants to check.
     pub watched: bool = false
     pub seen: Vec<Seen> = []
@@ -184,6 +189,7 @@ pub fn Gfx.close(move g: Gfx) needs { win.Win } {
     for l in g.layouts.values_view() { win.release(l.layout) }
     for x in g.formats.values_view() { win.release(x) }
     for x in g.icons.values_view() { win.release(x) }
+    for x in g.masks.values_view() { win.release(x.image) }
     for x in g.images.values_view() { win.release(x) }
     for x in g.fades.values_view() { win.release(x) }
     for x in [g.target, g.chain, g.spectrum, g.brush, g.round, g.dotted, g.tabular, g.dw, g.dc, g.factory, g.d3d] { win.release(x) }
@@ -243,6 +249,7 @@ pub fn Gfx.begin(mut g: Gfx, back: theme.Color) needs { win.Win } fails { win.Fa
             if g.layouts.lookup(k) is .Some(l) { win.release(l.layout) }
             g.layouts.retain { x, _ => x != k }
         }
+        g.forget_masks(300)
     }
     g.clips.clear()
     g.fade = 1.0
@@ -317,7 +324,7 @@ pub fn write_png(path: str, w: u32, h: u32, data: [u8]) needs { win.Win } fails 
 // ---- shapes ----
 
 /// The brush in this colour.
-priv fn Gfx.solid(g: Gfx, c: theme.Color) -> u64 needs { win.Win } {
+fn Gfx.solid(g: Gfx, c: theme.Color) -> u64 needs { win.Win } {
     win.Win.d_floats(win.slot(g.brush, 8), g.brush, [c.r, c.g, c.b, c.a * g.fade])
     g.brush
 }
@@ -482,6 +489,7 @@ priv fn Gfx.icon_shape(mut g: Gfx, icon: str) -> Option<u64> needs { win.Win } {
 }
 
 priv fn Gfx.with_icon(mut g: Gfx, a: R, icon: str, c: theme.Color, filled: bool) needs { win.Win } {
+    if g.skin.dots && g.dotted_icon(a, icon, filled, c) { return }
     let .Some(shape) = g.icon_shape(icon) else { return }
     let k = a.w.min(a.h) / 24.0
     let at = a.mid(24.0 * k, 24.0 * k)
@@ -580,12 +588,15 @@ priv fn Gfx.lay_out(mut g: Gfx, s: str, st: Style, max: f32, wrap: bool) -> Laid
 }
 
 pub fn Gfx.width(mut g: Gfx, s: str, st: Style) -> f32 needs { win.Win } {
-    if g.in_dots(s, st) is .Some(w) { return w }
+    if g.in_dots(s, st, 1e9) is .Some((_, w)) { return w }
     g.lay(s, st, 10000.0, false).w
 }
 
-/// How wide this is if it is written in dots.
-priv fn Gfx.in_dots(g: Gfx, s: str, st: Style) -> Option<f32> { if g.skin.dots && st == TITLE { g.dotted_width(s, st) } else { .None } }
+/// Whether one line of this fits into so much room.
+pub fn Gfx.fits(mut g: Gfx, s: str, st: Style, room: f32) -> bool needs { win.Win } {
+    if g.in_dots(s, st, room + 0.6) is .Some((_, w)) { return w <= room + 0.6 }
+    g.lay(s, st, 10000.0, false).w <= room + 0.5
+}
 
 /// One line, centred vertically, cut short with dots if it doesn't fit. Returns its width.
 pub fn Gfx.text(mut g: Gfx, a: R, s: str, st: Style, c: theme.Color, align: Align) -> f32 needs { win.Win } {
@@ -595,12 +606,13 @@ pub fn Gfx.text(mut g: Gfx, a: R, s: str, st: Style, c: theme.Color, align: Alig
         .Center => 0.5
         .Right => 1.0
     }
-    if g.in_dots(s, st) is .Some(w) && w <= a.w {
-        let h = g.pitch(st) * 11.0
-        let at = p(a.x + (a.w - w) * share, a.y + (a.h - h) * 0.5)
-        g.write_dots(at, s, st, c)
-        if g.watched { g.note(s, r(at.x, at.y, w, h), w, a.w) }
-        return w
+    if g.in_dots(s, st, a.w + 0.6) is .Some((how, w)) {
+        let h = g.dots_high(how, st)
+        let fits = w <= a.w + 0.6
+        let at = p(a.x + if fits { (a.w - w) * share } else { 0.0 }, a.y + (a.h - h) * 0.5)
+        if fits { g.write_dots(at, s, st, how, c) } else { g.write_dots(at, g.cut_dots(s, st, how, a.w), st, how, c) }
+        if g.watched { g.note(s, r(at.x, at.y, w.min(a.w), h), w, a.w + 0.6) }
+        return w.min(a.w)
     }
     // a little slack: the exact width may round to one that is too small
     let l = g.lay(s, st, a.w + 0.6, false)

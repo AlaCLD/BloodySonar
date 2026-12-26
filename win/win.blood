@@ -299,6 +299,7 @@ pub shareable extern service Win {
     @indirect fn m_gradient(f: u64, this: u64, @ptr where: [f32], how: u64, stops: u64, mut out: u64) -> i32;
     @indirect fn m_dashes(f: u64, this: u64, @ptr how: [u32], dashes: u64, n: u32, mut out: u64) -> i32;
     @indirect fn m_bitmap(f: u64, this: u64, size: u64, data: u64, pitch: u32, @ptr how: [u32], mut out: u64) -> i32;
+    @indirect fn m_bits(f: u64, this: u64, size: u64, @ptr data: [u8], pitch: u32, @ptr how: [u32], mut out: u64) -> i32;
     @indirect fn m_surface(f: u64, this: u64, surface: u64, @ptr how: [u32], mut out: u64) -> i32;
     @indirect fn m_map(f: u64, this: u64, how: u32, @ptr mut out: [u64]) -> i32;
     @indirect fn m_convert(f: u64, this: u64, from: u64, format: Guid, dither: i32, palette: u64, limit: f64, kind: i32) -> i32;
@@ -320,6 +321,7 @@ pub shareable extern service Win {
     @indirect fn d_clip(f: u64, this: u64, @ptr where: [f32], how: i32);
     @indirect fn d_text(f: u64, this: u64, at: u64, layout: u64, brush: u64, how: i32);
     @indirect fn d_image(f: u64, this: u64, image: u64, @ptr where: [f32], opacity: f32, how: i32, part: u64, depth: u64);
+    @indirect fn d_mask(f: u64, this: u64, mask: u64, brush: u64, what: i32, @ptr where: [f32], part: u64);
     @indirect fn d_begin(f: u64, this: u64, at: u64, how: i32);
     @indirect fn d_points(f: u64, this: u64, @ptr points: [u64], n: u32);
     @indirect fn m_verdict(f: u64, this: u64, mut hr: i32, mut out: u64) -> i32;

@@ -1,142 +1,228 @@
-/// Letters made of dots, for the themes that write their headings that way.
+/// Letters and icons made of dots, for the theme that is made of them. The shapes are in dot_shapes.blood.
 namespace ui
 
-/// Five dots wide and eleven high: two rows above, seven for a capital letter, and two below.
-/// The lowest bit is the dot at the top left. Before it is the letter, as a number.
-const LETTERS: [(u32, u64); 96] = [
-    (0x21, 0x10042108400),
-    (0x22, 0x29400),
-    (0x23, 0xA57D5F52800),
-    (0x25, 0x19C88889CC00),
-    (0x26, 0x164D44549800),
-    (0x27, 0x8400),
-    (0x28, 0x20842108800),
-    (0x29, 0x11084210400),
-    (0x2B, 0x213E420000),
-    (0x2C, 0x221000000000),
-    (0x2D, 0x1E000000),
-    (0x2E, 0x10000000000),
-    (0x2F, 0x10888884000),
-    (0x30, 0xE8CEB98B800),
-    (0x31, 0x71084218800),
-    (0x32, 0x1F089908B800),
-    (0x33, 0xE8C10447C00),
-    (0x34, 0x847D2A62000),
-    (0x35, 0xE8C20F0FC00),
-    (0x36, 0xE8C5E113000),
-    (0x37, 0x21088887C00),
-    (0x38, 0xE8C5D18B800),
-    (0x39, 0x6443D18B800),
-    (0x3A, 0x800100000),
-    (0x3B, 0x221000200000),
-    (0x3F, 0x4011108B800),
-    (0x41, 0x118C7F18B800),
-    (0x42, 0xF8C5F18BC00),
-    (0x43, 0xE884218B800),
-    (0x44, 0xF8C6318BC00),
-    (0x45, 0x1F085E10FC00),
-    (0x46, 0x1085E10FC00),
-    (0x47, 0xE8C7A18B800),
-    (0x48, 0x118C7F18C400),
-    (0x49, 0x71084211C00),
-    (0x4A, 0x64A10847000),
-    (0x4B, 0x11494654C400),
-    (0x4C, 0x1F0842108400),
-    (0x4D, 0x118C6B5DC400),
-    (0x4E, 0x11CE6B39C400),
-    (0x4F, 0xE8C6318B800),
-    (0x50, 0x1085F18BC00),
-    (0x51, 0x164D6318B800),
-    (0x52, 0x11495F18BC00),
-    (0x53, 0xF841C10F800),
-    (0x54, 0x42108427C00),
-    (0x55, 0xE8C6318C400),
-    (0x56, 0x4546318C400),
-    (0x57, 0x11DD6B18C400),
-    (0x58, 0x118A88A8C400),
-    (0x59, 0x42108A8C400),
-    (0x5A, 0x1F0888887C00),
-    (0x5F, 0x1F0000000000),
-    (0x61, 0x1E8FA0E00000),
-    (0x62, 0xF8C66D08400),
-    (0x63, 0xE8862E00000),
-    (0x64, 0x1E8C73684000),
-    (0x65, 0xE0FE2E00000),
-    (0x66, 0x2108E213000),
-    (0x67, 0x3A1E8C63E00000),
-    (0x68, 0x118C66D08400),
-    (0x69, 0x10842100400),
-    (0x6A, 0x8A42108401000),
-    (0x6B, 0x928CA908400),
-    (0x6C, 0x10842108400),
-    (0x6D, 0x15AD6AB00000),
-    (0x6E, 0x118C66D00000),
-    (0x6F, 0xE8C62E00000),
-    (0x70, 0x42F8C62F00000),
-    (0x71, 0x421E8C63E00000),
-    (0x72, 0x10846D00000),
-    (0x73, 0xF8383E00000),
-    (0x74, 0xC1084710800),
-    (0x75, 0x16CC63100000),
-    (0x76, 0x45463100000),
-    (0x77, 0xAAD63100000),
-    (0x78, 0x115115100000),
-    (0x79, 0x3A1E8C63100000),
-    (0x7A, 0x1F1111F00000),
-    (0xB0, 0x228800),
-    (0xB7, 0x2000000),
-    (0xC4, 0x118C7F18B80A),
-    (0xC7, 0x188E884218B800),
-    (0xD6, 0xE8C6318B80A),
-    (0xDC, 0xE8C6318C40A),
-    (0xE4, 0x1E8FA0E02800),
-    (0xE7, 0x188E8862E00000),
-    (0xF6, 0xE8C62E02800),
-    (0xFC, 0x16CC63102800),
-    (0x11E, 0xE8C7A18B80E),
-    (0x11F, 0x3A1E8C63E03A20),
-    (0x130, 0x71084211C02),
-    (0x131, 0x10842100000),
-    (0x15E, 0x188F841C10F800),
-    (0x15F, 0x188F8383E00000),
-    (0x2212, 0x1E000000),
-]
+/// How a text is written: the letters of headings, the small ones as large as those, the small ones,
+/// or the small ones where there is little room.
+@derive(Copy, std.Eq, Show)
+enum Letters { Big, Large, Small, Narrow }
 
-/// The dots of a letter, and how many columns it takes.
-priv fn letter(c: u32) -> Option<(u64, u64)> {
-    // two empty columns between words, and one more on each side
-    if c == 32 { return .Some((0, 2)) }
-    for (at, dots) in LETTERS {
-        if at == c {
-            let n: u64 = 5
-            while n > 1 && dots & (0x4210842108421 << (n - 1)) == 0 { n -= 1 }
-            return .Some((dots, n))
-        }
+/// Something drawn with small dots, kept for the next time. It has no colour yet, only what is covered.
+@derive(Copy)
+struct Mask { image: u64, seen: u64 }
+
+/// The capital letter for a letter, and the same sign for signs that only differ in print.
+fn capital(c: u32, turkish: bool) -> u32 {
+    if c == 0x69 { return if turkish { 0x130 } else { 0x49 } }
+    let k = if c >= 0x61 && c <= 0x7A || c >= 0xE0 && c <= 0xFE && c != 0xF7 { c - 32 } else { c }
+    match k {
+        0x131 => 0x49
+        0x15F => 0x15E
+        0x11F => 0x11E
+        0xC2 => 0x41
+        0x2013 => 0x2D
+        0x2014 => 0x2D
+        0x2212 => 0x2D
+        0x2018 => 0x27
+        0x2019 => 0x27
+        0x201C => 0x22
+        0x201D => 0x22
+        _ => k
+    }
+}
+
+/// The lists are in order.
+priv fn find_dots(list: [(u32, u64)], c: u32) -> Option<u64> {
+    let (from, to) = (0u64, list.len())
+    while from < to {
+        let mid = (from + to) / 2
+        if list[mid].0 == c { return .Some(list[mid].1) }
+        if list[mid].0 < c { from = mid + 1 } else { to = mid }
     }
     .None
 }
 
-/// How far apart the dots are: always whole pixels, or they would blur.
-fn Gfx.pitch(g: Gfx, st: Style) -> f32 { (st.size * 0.125 * g.scale).round().max(1.0) / g.scale }
-
-/// How wide this is in dots, or nothing if a letter is missing. Then it is written the usual way.
-fn Gfx.dotted_width(g: Gfx, s: str, st: Style) -> Option<f32> {
-    let n: u64 = 0
-    for c in std.text.chars(s) {
-        let (_, columns) = letter(c)?
-        n += columns + 1
+/// The dots of a letter, and how many columns it takes.
+priv fn Gfx.letter(g: Gfx, c: u32, how: Letters) -> Option<(u64, u64)> {
+    // two empty columns between words, and one more on each side
+    if c == 32 || c == 0xA0 { return .Some((0, 2)) }
+    let dots = if how == .Big { find_dots(BIG_LETTERS, c)? } else {
+        let k = capital(c, g.turkish)
+        let thin: Option<u64> = if how == .Narrow { find_dots(NARROW_LETTERS, k) } else { .None }
+        if thin is .Some(x) { x } else { find_dots(SMALL_LETTERS, k)? }
     }
-    if n == 0 { .None } else { .Some((n - 1).to_f32() * g.pitch(st)) }
+    let n: u64 = 5
+    while n > 1 && dots & (0x4210842108421 << (n - 1)) == 0 { n -= 1 }
+    .Some((dots, n))
 }
 
-fn Gfx.write_dots(mut g: Gfx, at: P, s: str, st: Style, c: theme.Color) needs { win.Win } {
-    let step = g.pitch(st)
-    let (x, y) = (g.snap(at.x), g.snap(at.y))
-    for ch in std.text.chars(s) {
-        let (dots, columns) = letter(ch) ?? (0, 0)
-        for i in 0u64..55 {
-            if (dots >> i) & 1 == 1 { g.disc(p(x + ((i % 5).to_f32() + 0.5) * step, y + ((i / 5).to_f32() + 0.5) * step), step * 0.44, c) }
+/// How many pixels the dots of a heading are apart: always whole ones, or they would blur.
+fn Gfx.pitch(g: Gfx, st: Style) -> f32 { (st.size * 0.125 * g.scale).round().max(1.0) / g.scale }
+
+/// The same for the small ones. A dot and the gap next to it need two pixels.
+priv fn Gfx.small_step(g: Gfx) -> u64 { (g.scale * 2.0 + 0.25).floor().max(2.0).to_u64() }
+
+/// How many columns this takes, or nothing if a letter is missing. Then it is written the usual way.
+priv fn Gfx.columns(g: Gfx, s: str, how: Letters) -> Option<u64> {
+    let n: u64 = 0
+    for c in std.text.chars(s) {
+        let (_, columns) = g.letter(c, how)?
+        n += columns + 1
+    }
+    if n == 0 { .None } else { .Some(n - 1) }
+}
+
+/// How many pixels the dots of these letters are apart.
+priv fn Gfx.step(g: Gfx, st: Style, how: Letters) -> u64 { if how == .Big || how == .Large { (g.pitch(st) * g.scale).round().to_u64() } else { g.small_step() } }
+
+/// How wide so many columns are.
+priv fn Gfx.wide(g: Gfx, columns: u64, st: Style, how: Letters) -> f32 { (columns * g.step(st, how)).to_f32() / g.scale }
+
+/// The dotted letters for this in so much room, and how wide it gets. That can be too wide.
+fn Gfx.in_dots(g: Gfx, s: str, st: Style, room: f32) -> Option<(Letters, f32)> {
+    if !g.skin.dots || g.plain { return .None }
+    let how: Letters = if st.size >= 20.0 { .Big } else if st.size >= 12.5 { .Small } else { .Narrow }
+    let w = g.wide(g.columns(s, how)?, st, how)
+    if how == .Narrow || w <= room { return .Some((how, w)) }
+    let next: Letters = if how == .Big { .Large } else { .Narrow }
+    .Some((next, g.wide(g.columns(s, next)?, st, next)))
+}
+
+/// As much of it as fits, with three dots at the end.
+fn Gfx.cut_dots(g: Gfx, s: str, st: Style, how: Letters, room: f32) -> str {
+    let (n, at, last) = (0u64, 0u64, 0u64)
+    for c in std.text.chars(s) {
+        let (_, columns) = g.letter(c, how) ?? (0, 0)
+        n += columns + 1
+        if g.wide(n + 5, st, how) > room { break }
+        at = after_letter(s, at)
+        // no gap in front of the dots
+        if c != 32 { last = at }
+    }
+    "${s[0..last]}…"
+}
+
+/// How high the letters are, without what goes above and below them.
+fn Gfx.dots_high(g: Gfx, how: Letters, st: Style) -> f32 {
+    if how == .Big { g.pitch(st) * 7.0 } else { (g.step(st, how) * 5 - 1).to_f32() / g.scale }
+}
+
+/// Writes it with the top left corner of its capital letters here.
+fn Gfx.write_dots(mut g: Gfx, at: P, s: str, st: Style, how: Letters, c: theme.Color) needs { win.Win } {
+    if how == .Big {
+        let step = g.pitch(st)
+        let (x, y) = (g.snap(at.x), g.snap(at.y - step * 2.0))
+        for ch in std.text.chars(s) {
+            let (dots, columns) = g.letter(ch, how) ?? (0, 0)
+            for i in 0u64..55 {
+                if (dots >> i) & 1 == 1 { g.disc(p(x + ((i % 5).to_f32() + 0.5) * step, y + ((i / 5).to_f32() + 0.5) * step), step * 0.44, c) }
+            }
+            x += (columns + 1).to_f32() * step
         }
-        x += (columns + 1).to_f32() * step
+        return
+    }
+    let step = g.step(st, how)
+    let k = blend(hash_text(s), step << 8 | flag(how == .Narrow) << 1 | flag(g.turkish))
+    let wide = g.columns(s, how) ?? 0
+    if g.masks.lookup(k) is .None {
+        let lit: Vec<bool> = Vec.with_capacity(wide * 9)
+        for _ in 0..wide * 9 { lit.push(false) }
+        let x: u64 = 0
+        for ch in std.text.chars(s) {
+            let (dots, columns) = g.letter(ch, how) ?? (0, 0)
+            for i in 0u64..45 { if (dots >> i) & 1 == 1 { lit[(i / 5) * wide + x + i % 5] = true } }
+            x += columns + 1
+        }
+        g.keep_mask(k, lit, wide, step)
+    }
+    g.draw_mask(k, p(at.x, g.snap(at.y) - (step * 2).to_f32() / g.scale), wide, 9, step, c)
+}
+
+/// Draws an icon with dots. False if there is none like that.
+fn Gfx.dotted_icon(mut g: Gfx, a: R, icon: str, filled: bool, c: theme.Color) -> bool needs { win.Win } {
+    let size = a.w.min(a.h)
+    // too small for eleven dots
+    if size < 16.5 { return false }
+    let step = (size * g.scale / 11.0).round().max(2.0).to_u64()
+    let k = blend(hash_text(icon), step << 8 | flag(filled) << 3 | 4)
+    if g.masks.lookup(k) is .None {
+        let rows: Option<[u16; 11]> = .None
+        for (name, full, x) in DOT_ICONS { if name == icon && (full == filled || rows is .None) { rows = .Some(x) } }
+        let .Some(found) = rows else { return false }
+        let lit: Vec<bool> = Vec.with_capacity(121)
+        for row in found { for x in 0u16..11 { lit.push((row >> x) & 1 == 1) } }
+        g.keep_mask(k, lit, 11, step)
+    }
+    // the gap after the last dot doesn't count
+    let wide = (step * 11 - 1).to_f32() / g.scale
+    let at = a.mid(wide, wide)
+    g.draw_mask(k, p(at.x, at.y), 11, 11, step, c)
+    true
+}
+
+/// How much of the pixels around a dot it covers. The dot starts one pixel in.
+priv fn dot_shape(step: u64) -> Vec<f32> {
+    // in the middle of a pixel if there are only two for it and the gap, so that it stays a dot
+    let (at, radius) = if step == 2 { (1.5f32, 0.8f32) } else { (1.0 + step.to_f32() * 0.5, step.to_f32() * 0.44) }
+    let out: Vec<f32> = []
+    for y in 0..step + 2 {
+        for x in 0..step + 2 {
+            let n: f32 = 0.0
+            for i in 0u64..64 {
+                let (dx, dy) = (x.to_f32() + ((i % 8).to_f32() + 0.5) * 0.125 - at, y.to_f32() + ((i / 8).to_f32() + 0.5) * 0.125 - at)
+                if dx * dx + dy * dy <= radius * radius { n += 1.0 }
+            }
+            out.push(n / 64.0)
+        }
+    }
+    out
+}
+
+/// Makes the picture for these dots, with one pixel more on every side.
+priv fn Gfx.keep_mask(mut g: Gfx, k: u64, lit: [bool], columns: u64, step: u64) needs { win.Win } {
+    let rows = lit.len() / columns
+    let (w, h) = (columns * step + 2, rows * step + 2)
+    let sum: Vec<f32> = Vec.with_capacity(w * h)
+    for _ in 0..w * h { sum.push(0.0) }
+    let shape = dot_shape(step)
+    for i in 0..lit.len() {
+        if !lit[i] { continue }
+        let from = i / columns * step * w + i % columns * step
+        for y in 0..step + 2 {
+            for x in 0..step + 2 {
+                let old = sum[from + y * w + x]
+                sum[from + y * w + x] = old + shape[y * (step + 2) + x] * (1.0 - old)
+            }
+        }
+    }
+    let px: Vec<u8> = Vec.with_capacity(w * h)
+    for x in sum { px.push((x * 255.0).round().to_u8()) }
+    let image: u64 = 0
+    // one byte per pixel
+    let _ = win.Win.m_bits(win.slot(g.dc, 4), g.dc, pair_of(w.to_u32(), h.to_u32()), px, w.to_u32(), [65, 1, (96.0f32).to_bits(), (96.0f32).to_bits()], mut image)
+    g.masks.insert(k, Mask { image, seen: g.frame })
+}
+
+priv fn Gfx.draw_mask(mut g: Gfx, k: u64, at: P, columns: u64, rows: u64, step: u64, c: theme.Color) needs { win.Win } {
+    let .Some(m) = g.masks.lookup(k) else { return }
+    if m.seen != g.frame {
+        m.seen = g.frame
+        g.masks.insert(k, m)
+    }
+    if m.image == 0 { return }
+    let one = 1.0 / g.scale
+    let (x, y) = (g.snap(at.x) - one, g.snap(at.y) - one)
+    // it only works without smooth edges, and this has none
+    win.Win.d_i(win.slot(g.dc, 32), g.dc, 1)
+    win.Win.d_mask(win.slot(g.dc, 25), g.dc, m.image, g.solid(c), 0, [x, y, x + (columns * step + 2).to_f32() * one, y + (rows * step + 2).to_f32() * one], 0)
+    win.Win.d_i(win.slot(g.dc, 32), g.dc, 0)
+}
+
+/// Lets go of what hasn't been drawn for so many frames.
+fn Gfx.forget_masks(mut g: Gfx, frames: u64) needs { win.Win } {
+    let old: Vec<u64> = []
+    for k in g.masks.keys() { if g.masks.lookup(k) is .Some(m) && g.frame - m.seen >= frames { old.push(k) } }
+    for k in old {
+        if g.masks.lookup(k) is .Some(m) { win.release(m.image) }
+        g.masks.retain { x, _ => x != k }
     }
 }

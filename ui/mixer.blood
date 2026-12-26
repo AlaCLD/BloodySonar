@@ -139,7 +139,8 @@ priv fn master(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32) nee
 
 priv fn small_line(mut ui: Ui, a: R, name: str, value: str) needs { win.Win } {
     let line = a
-    let _ = ui.g.text(line.take_right(54.0), value, SMALL.even(), ui.g.skin.soft, .Right)
+    let w = ui.g.width(value, SMALL.even()).clamp(24.0, 54.0)
+    let _ = ui.g.text(line.take_right(w + 2.0), value, SMALL.even(), ui.g.skin.soft, .Right)
     let _ = ui.g.text(line, name, SMALL, ui.g.skin.faint, .Left)
 }
 

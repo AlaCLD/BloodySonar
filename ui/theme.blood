@@ -49,6 +49,9 @@ pub fn Skin.tint(s: Skin, at: f32) -> Color {
     s.spectrum[5]
 }
 
+/// The star of a favourite. Without colours in the channels, the grey of aux would look switched off.
+pub fn Skin.star(s: Skin) -> Color { if s.dots { s.accent } else { s.channel[3] } }
+
 /// Dark words on a bright background.
 pub fn Skin.is_light(s: Skin) -> bool { s.back.g > 0.5 }
 
@@ -101,10 +104,10 @@ pub const SKINS: [Skin; 8] = [
         id: 2,
         back: hex(0x000000), rail: hex(0x000000), card: hex(0x101012), well: hex(0x050506),
         raised: hex(0x1F1F22), hover: hex(0x2E2E32), line: hex(0x2A2A2D),
-        ink: hex(0xFFFFFF), soft: hex(0xB4B4B9), faint: hex(0x7E7E84), dark: hex(0x000000), shade: hex(0x000000),
+        ink: hex(0xFFFFFF), soft: hex(0xC8C8CD), faint: hex(0x9A9AA0), dark: hex(0x000000), shade: hex(0x000000),
         accent: hex(0xFF2A2A), good: hex(0xF0F0F2), warn: hex(0xFFD23F), bad: hex(0xFF8A1F),
         mic: hex(0xFF2A2A), device: hex(0xD9D9DE),
-        channel: [hex(0xFFFFFF), hex(0xB9B9BF), hex(0x8C8C93), hex(0xFFA39C)],
+        channel: [hex(0xFFFFFF), hex(0xCFCFD4), hex(0xA6A6AD), hex(0x85858C)],
         spectrum: [hex(0xFF2A2A), hex(0xFF6E68), hex(0xFFB9B5), hex(0xFFFFFF), hex(0xC9C9CE), hex(0x9A9AA1)],
         dots: true,
     },

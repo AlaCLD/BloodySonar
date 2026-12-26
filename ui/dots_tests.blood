@@ -1,0 +1,36 @@
+/// Whether everything the program says can be written with dots.
+namespace ui
+
+test "every letter of ours has dots" {
+    for turkish in [false, true] {
+        let g = Gfx { skin: theme.named("dots"), turkish }
+        for w in app.WORDS {
+            // without the places for names and numbers
+            let text = std.text.replace(if turkish { w.1 } else { w.0 }, "{}", "0")
+            for st in [HEAD, SMALL] { assert(g.in_dots(text, st, 1e9) is .Some(_)) }
+        }
+        assert(g.in_dots("−12.5 dB, 100%, 30°, Q 0.71, 2.9 kHz", TITLE, 1e9) is .Some(_))
+        // other alphabets are written the usual way
+        assert(g.in_dots("Наушники", HEAD, 1e9) is .None)
+    }
+    let g = Gfx { skin: theme.named("graphite") }
+    assert(g.in_dots("Mixer", TITLE, 1e9) is .None)
+}
+
+test "dotted text that is too long is cut" {
+    let g = Gfx { skin: theme.named("dots") }
+    let name = "Speakers (Steam Streaming Speakers)"
+    for room in [40.0f32, 81.0, 120.0, 200.0] {
+        let short = g.cut_dots(name, SMALL, .Narrow, room)
+        assert(std.text.ends_with(short, "…") && short.len() < name.len())
+        assert(g.in_dots(short, SMALL, room) is .Some((.Narrow, w)) && w <= room)
+    }
+    // wide letters first, narrow ones where there is less room
+    let (_, wide) = g.in_dots("Headphones", HEAD, 1e9) ?? (.Big, 0.0)
+    assert(g.in_dots("Headphones", HEAD, wide) is .Some((.Small, _)) && g.in_dots("Headphones", HEAD, wide - 1.0) is .Some((.Narrow, _)))
+}
+
+test "an i keeps its dot in Turkish" {
+    assert(capital(0x69, true) == 0x130 && capital(0x69, false) == 0x49 && capital(0x131, true) == 0x49)
+    assert(capital(0x15F, true) == 0x15E && capital(0xE7, true) == 0xC7 && capital(0x7A, false) == 0x5A)
+}

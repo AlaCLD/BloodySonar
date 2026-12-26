@@ -38,7 +38,8 @@ fn with_own(mut m: app.Model, job: Option<audio.Job>) needs { win.Win } {
 }
 
 fn prepare(shot: Shot, mut m: app.Model, mut v: View) needs { win.Win } {
-    let n = shot.name
+    // the same as in the other themes
+    let n = std.text.strip_prefix(shot.name, "theme-dots-") ?? shot.name.clone()
     let s = app.demo_status()
     if std.text.starts_with(n, "options-update") {
         s.updates.found.asked = 1
@@ -291,6 +292,14 @@ test "pictures of the theme made of dots" {
             Shot { name: "theme-daylight-options", page: .Options, theme: "daylight" }
             Shot { name: "theme-daylight-start", page: .Mixer, click: .Some(p(46.0, 760.0)), theme: "daylight" }
             Shot { name: "theme-dots-start", page: .Mixer, click: .Some(p(46.0, 760.0)), theme: "dots" }
+            Shot { name: "theme-dots-presets", page: .Channel(app.GAME), theme: "dots" }
+            Shot { name: "theme-dots-menu", page: .Channel(app.MEDIA), click: .Some(p(500.0, 260.0)), right: true, theme: "dots" }
+            Shot { name: "theme-dots-game-band", page: .Channel(app.GAME), click: .Some(p(813.0, 293.0)), theme: "dots" }
+            Shot { name: "theme-dots-options-update-ready", page: .Options, end: true, theme: "dots" }
+            Shot { name: "theme-dots-small-mixer", page: .Mixer, small: true, theme: "dots" }
+            Shot { name: "theme-dots-small-game", page: .Channel(app.GAME), small: true, theme: "dots" }
+            Shot { name: "theme-dots-small-mic", page: .Mic, small: true, theme: "dots" }
+            Shot { name: "theme-dots-small-devices", page: .Devices, small: true, theme: "dots" }
         ])? == "")
     } }
 }

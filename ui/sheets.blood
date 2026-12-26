@@ -242,9 +242,9 @@ priv fn presets_open(mut ui: Ui, mut m: app.Model, mut s: PresetList) -> bool ne
         }
         if over || fav {
             let keep = ui.accent
-            ui.accent = ui.g.skin.channel[app.AUX]
+            ui.accent = ui.g.skin.star()
             if ui.icon_button(fan, star, icons.STAR, fav, if fav { l.t("No longer a favourite") } else { l.t("Favourite") }) { wanted = .Some(.Star(row.key.clone())) }
-            if fav { ui.g.icon_filled(star.mid(19.0, 19.0), icons.STAR, ui.g.skin.channel[app.AUX]) }
+            if fav { ui.g.icon_filled(star.mid(19.0, 19.0), icons.STAR, ui.g.skin.star()) }
             ui.accent = keep
         }
         let taken = ui.active == .Some(bin) || ui.active == .Some(pen) || ui.active == .Some(fan)

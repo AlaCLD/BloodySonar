@@ -28,6 +28,20 @@ test "every theme can be read" {
     }
 }
 
+test "the channels of a theme belong together" {
+    for i in 0..COUNT {
+        let s = SKINS[i]
+        for a in 0u64..4 { for b in 0..a { assert(s.channel[a] != s.channel[b]) } }
+        if !s.dots { continue }
+        // from white to grey in even steps, and no other colour
+        for k in 0u64..4 {
+            let c = s.channel[k]
+            assert(c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) < 0.04)
+            if k > 0 { assert(contrast(s.channel[k - 1], c) > 1.4) }
+        }
+    }
+}
+
 test "a theme from another version is no problem" {
     assert(named("") == GRAPHITE && named("something new") == GRAPHITE && named("graphite") == GRAPHITE)
 }

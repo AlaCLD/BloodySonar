@@ -79,6 +79,7 @@ pub fn View.spot(v: View, m: app.Model) -> Option<app.Spot> {
 pub fn draw_frame(mut ui: Ui, mut m: app.Model, mut v: View) needs { win.Win } {
     let (w, h) = (ui.size.x, ui.size.y)
     ui.lang = m.lang
+    ui.g.turkish = m.lang == .Tr
     v.looked += ui.io.dt
     if v.looked > 3.0 {
         v.looked = 0.0
@@ -325,8 +326,12 @@ priv fn toast(mut ui: Ui, mut m: app.Model, w: f32, h: f32) needs { win.Win } {
 pub fn card_title(mut ui: Ui, mut b: R, icon: str, text: str) -> R needs { win.Win } {
     let row = b.top(26.0)
     let _ = b.top(10.0)
-    let i = row.left(27.0)
-    ui.g.icon(r(i.x, i.y, 19.0, i.h), icon, ui.accent)
+    let room: f32 = if ui.g.skin.dots { 30.0 } else { 27.0 }
+    // where it is tight, the words matter more
+    if ui.g.fits(text, HEAD, row.w - room) || !ui.g.fits(text, HEAD, row.w) {
+        let i = row.left(room)
+        ui.g.icon(r(i.x, i.y, 19.0, i.h), icon, ui.accent)
+    }
     let _ = ui.g.text(row, text, HEAD, ui.g.skin.ink, .Left)
     row
 }
@@ -637,7 +642,8 @@ fn page_head(mut ui: Ui, mut m: app.Model, mut v: View, spot: app.Spot, mut a: R
     let _ = a.top(14.0)
     let tile = b.left(44.0)
     ui.g.round(tile, 12.0, ui.accent.a(0.14))
-    ui.g.icon(tile.mid(24.0, 24.0), icon, ui.accent)
+    let size: f32 = if ui.g.skin.dots { 33.0 } else { 24.0 }
+    ui.g.icon(tile.mid(size, size), icon, ui.accent)
     let _ = b.left(14.0)
 
     let more = b.take_right(34.0)
@@ -749,17 +755,20 @@ fn programs(mut ui: Ui, mut m: app.Model, a: R, channel: u64) needs { win.Win } 
     }
     let (x, y) = (a.x, a.y)
     let left = mine.len()
+    if a.h < 27.5 { return }
     for one in mine {
         let w = (ui.g.width(app_title(l, one), SMALL) + 38.0 + if one.past is .Some(_) || one.stays { 18.0 } else { 0.0 }).min(a.w)
-        if x + w > a.right() + 0.5 && x > a.x {
+        // the last line says how many more there are
+        let more = l.tf("+{} more", ["$left"])
+        let last = y + 60.0 > a.bottom() + 0.5
+        let room = if last && left > 1 { ui.g.width(more, SMALL) + 5.0 } else { 0.0 }
+        if x + w + room > a.right() + 0.5 && (x > a.x || room > 0.0) {
+            if last {
+                let _ = ui.g.text(r(x, y, a.right() - x, 28.0), more, SMALL, ui.g.skin.faint, .Left)
+                break
+            }
             x = a.x
             y += 32.0
-        }
-        // the last line says how many more there are
-        if y + 28.0 > a.bottom() + 0.5 { break }
-        if y + 60.0 > a.bottom() + 0.5 && left > 1 && x + w + 44.0 > a.right() {
-            let _ = ui.g.text(r(x, y, a.right() - x, 28.0), l.tf("+{} more", ["$left"]), SMALL, ui.g.skin.faint, .Left)
-            break
         }
         chip(mut ui, mut m, r(x, y, w, 28.0), one, channel)
         left -= 1
@@ -792,8 +801,11 @@ priv fn chip(mut ui: Ui, mut m: app.Model, c: R, one: app.App, channel: u64) nee
     ui.g.fade = if dragged { 0.3 } else if one.active { 1.0 } else { 0.6 }
     ui.g.round(c, 8.0, ui.g.skin.raised.mix(ui.g.skin.hover, k))
     let picture = r(c.x + 7.0, c.y + 6.0, 16.0, 16.0)
-    if !ui.g.program(picture, one.exe) { ui.g.icon(picture, icons.VOLUME, ui.g.skin.soft) }
     let b = r(c.x + 29.0, c.y, c.w - 36.0, c.h)
+    if !ui.g.program(picture, one.exe) {
+        // where it is tight, the words matter more
+        if ui.g.fits(app_title(l, one), SMALL, b.w) || !ui.g.fits(app_title(l, one), SMALL, c.w - 8.0) { ui.g.icon(picture, icons.VOLUME, ui.g.skin.soft) } else { b = c.pad(4.0, 0.0) }
+    }
     if one.past is .Some(_) || one.stays { ui.g.icon(b.take_right(16.0).mid(15.0, 15.0), icons.WARNING, ui.g.skin.warn) }
     let _ = ui.g.text(b, app_title(l, one), SMALL, ui.g.skin.ink, .Left)
     ui.g.fade = 1.0

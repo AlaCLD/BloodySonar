@@ -2,7 +2,7 @@
 /// Sorted by the English text.
 namespace app
 
-const WORDS: [(str, str); 283] = [
+pub const WORDS: [(str, str); 283] = [
     ("+{} more", "+{} tane daha"),
     ("20 to 35 ms on top of what a program already has, depending on the devices. For fast games; may crackle when the processor is very busy.", "Programın kendi gecikmesine aygıtlara göre 20-35 ms ekler. Hızlı oyunlar için; işlemci çok meşgulken çıtırtı olabilir."),
     ("35 to 45 ms. The right choice for almost everybody.", "35-45 ms. Hemen herkes için doğru seçim."),
