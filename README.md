@@ -3,12 +3,13 @@
 A free equalizer, mixer and microphone processor for everything Windows plays, in one 7 MB program with no driver of its own and no installer, written in [Blood](https://github.com/anomalyco/blood).
 
 - **Mixer** with Game, Chat and Media, plus a spare channel. Each has its own equalizer, preset, volume and output. ChatMix fades between the game and the voices.
+- **Duo**, a channel that is heard on two devices at once, for two people with a pair of headphones each. The same programs, equalizer and preset, but a volume and a mute button for each of them. *Add a duo channel* in the mixer brings it up.
 - **Equalizer** with up to 20 bands per channel (bell, shelves, cuts, notch), drawn over the live spectrum. Quick knobs for bass, mids and treble. A/B comparison, undo, and a preamp from **-30 to +30 dB**. When a boost asks for more room than there is, the boost gives way instead of the voices, and a limiter keeps the rest from distorting. Both let go slowly while a sound dies away, so that the room behind it isn't pumped up into a reverb, and not at all between the waves of deep bass.
 - **Device profiles**. Every output has its own correction equalizer and preamp on top of the channels, and they switch by themselves when the output changes or is plugged in. One device can hold several profiles, for example one for each pair of headphones on the same DAC, and a profile can bring its own set of channel sounds.
 - **Microphone** with DeepFilterNet 3 noise removal, noise gate, compressor, low cut, equalizer and preamp. Every microphone remembers its own settings.
 - **Smart volume** and **spatial sound** for each channel, for headphones and for speakers, with 7.1 input where the silent device offers it.
 - **Themes**: Graphite, Blood, Dot matrix, Arctic, Tube amp, Forest, Neon and Daylight, one click each in the settings. Dot matrix is made of dots: letters, numbers, icons and meters. The icons in the taskbar and the notification area go along.
-- **BloodySonar in every program**: on request it adds "BloodySonar - Gaming", "Chat", "Media", "Aux" and "Microphone" to Windows, for programs that let you pick a device.
+- **BloodySonar in every program**: on request it adds "BloodySonar - Gaming", "Chat", "Media", "Aux", "Duo" and "Microphone" to Windows, for programs that let you pick a device.
 - **Presets**: built in, your own, or brought over from SteelSeries Sonar. The equalizer text of AutoEq, squig.link and Equalizer APO can be pasted and copied.
 
 ![The equalizer of the game channel](docs/equalizer.png)
@@ -73,12 +74,13 @@ They are found automatically and can be chosen in the settings:
 
 ### BloodySonar's own devices
 
-A sound device needs a driver, and Windows only loads drivers that Microsoft has signed. Steam brings one along that does what is needed: it plays into nothing, and has a recording end where the same sound comes out again. Any number of devices can share a driver, so *Settings > BloodySonar in every program > Add devices* makes five more of them, with names of their own. Steam's device stays as it is.
+A sound device needs a driver, and Windows only loads drivers that Microsoft has signed. Steam brings one along that does what is needed: it plays into nothing, and has a recording end where the same sound comes out again. Any number of devices can share a driver, so *Settings > BloodySonar in every program > Add devices* makes six more of them, with names of their own. Steam's device stays as it is.
 
 - Adding and removing them takes administrator rights, so Windows asks, unless it is set never to. Only that one step runs with them: `BloodySonar.exe --devices add` starts, does its work, writes into the log what it did, and ends. If something goes wrong, it removes what it has added.
 - Without Steam's driver on the PC there is no button. Steam installs it when it streams a game for the first time.
 - They are switched on while BloodySonar uses them and off otherwise. A program that is set to one of them then plays on the default device instead of into nothing.
 - A program that has picked one of them by itself belongs to that channel.
+- "BloodySonar - Duo" came with version 2.4. Where the others were added before that, *Add devices* adds the missing one and leaves the rest alone. Until then the duo channel uses another silent device.
 
 ### The microphone
 
@@ -152,6 +154,7 @@ Three threads share the work besides those for the sound. One only takes in what
 | `TIZBAS_FOLDER` | A folder for the settings and the diary of the tests. Set it, so that they stay away from your own |
 | `TIZBAS_PICTURES` | A folder for pictures of every page in both languages |
 | `TIZBAS_MONKEY` | How many pictures long the random input goes on, instead of 1500 |
+| `TIZBAS_LONG` | How many seconds one sound plays on two devices, instead of 2 |
 
 ## Licence
 

@@ -31,8 +31,8 @@ pub struct Skin {
     pub accent: Color
     pub good: Color, pub warn: Color, pub bad: Color
     pub mic: Color, pub device: Color
-    /// Game, chat, media and aux.
-    pub channel: [Color; 4]
+    /// Game, chat, media, aux and duo.
+    pub channel: [Color; 5]
     /// The colours of the frequencies, from bass to treble.
     pub spectrum: [Color; 6]
     /// Headings and meters are made of dots.
@@ -85,7 +85,7 @@ pub const SKINS: [Skin; 8] = [
         ink: hex(0xEEF0F1), soft: hex(0xA3AAB1), faint: hex(0x6F777F), dark: hex(0x0B0D0E), shade: hex(0x0B0D0E),
         accent: hex(0x45D483), good: hex(0x45D483), warn: hex(0xFFB03A), bad: hex(0xFF5A4F),
         mic: hex(0xFFA23A), device: hex(0x35D0C5),
-        channel: [hex(0x45D483), hex(0x3FB6FF), hex(0xFF6B7A), hex(0xE8D44D)],
+        channel: [hex(0x45D483), hex(0x3FB6FF), hex(0xFF6B7A), hex(0xE8D44D), hex(0xB2E24F)],
         spectrum: [hex(0xFF5D3A), hex(0xFF9A3D), hex(0xFFD34D), hex(0x86E07A), hex(0x35D0E0), hex(0x4AA8FF)],
         dots: false,
     },
@@ -96,7 +96,7 @@ pub const SKINS: [Skin; 8] = [
         ink: hex(0xF7ECEA), soft: hex(0xC4A6A8), faint: hex(0x92727A), dark: hex(0x140709), shade: hex(0x0B0607),
         accent: hex(0xFF3348), good: hex(0x6FCF8E), warn: hex(0xFFC247), bad: hex(0xFF7A1F),
         mic: hex(0xF3DCC6), device: hex(0x9FB4C2),
-        channel: [hex(0xFF3D50), hex(0xFF9A52), hex(0xFF93B8), hex(0xE3C558)],
+        channel: [hex(0xFF3D50), hex(0xFF9A52), hex(0xFF93B8), hex(0xE3C558), hex(0xA9C77B)],
         spectrum: [hex(0xD9233F), hex(0xFF3D50), hex(0xFF6B47), hex(0xFF9A4D), hex(0xFFC46B), hex(0xFFE7C4)],
         dots: false,
     },
@@ -107,7 +107,7 @@ pub const SKINS: [Skin; 8] = [
         ink: hex(0xFFFFFF), soft: hex(0xC8C8CD), faint: hex(0x9A9AA0), dark: hex(0x000000), shade: hex(0x000000),
         accent: hex(0xFF2A2A), good: hex(0xF0F0F2), warn: hex(0xFFD23F), bad: hex(0xFF8A1F),
         mic: hex(0xFF2A2A), device: hex(0xD9D9DE),
-        channel: [hex(0xFFFFFF), hex(0xCFCFD4), hex(0xA6A6AD), hex(0x85858C)],
+        channel: [hex(0xFFFFFF), hex(0xD8D8DD), hex(0xB6B6BC), hex(0x7C7C83), hex(0x9999A0)],
         spectrum: [hex(0xFF2A2A), hex(0xFF6E68), hex(0xFFB9B5), hex(0xFFFFFF), hex(0xC9C9CE), hex(0x9A9AA1)],
         dots: true,
     },
@@ -118,7 +118,7 @@ pub const SKINS: [Skin; 8] = [
         ink: hex(0xEAF3FC), soft: hex(0xA2B6CE), faint: hex(0x71869F), dark: hex(0x07101A), shade: hex(0x070C14),
         accent: hex(0x7FDBFF), good: hex(0x6BE3B4), warn: hex(0xFFC66E), bad: hex(0xFF7683),
         mic: hex(0xFFC796), device: hex(0x8CEBDD),
-        channel: [hex(0x7FDBFF), hex(0x5A93FF), hex(0xFF9FB2), hex(0xDDE88F)],
+        channel: [hex(0x7FDBFF), hex(0x5A93FF), hex(0xFF9FB2), hex(0xDDE88F), hex(0x9EEBA0)],
         spectrum: [hex(0xFF8A7A), hex(0xFFB98A), hex(0xFFE3A0), hex(0xA6EBC0), hex(0x7FDBFF), hex(0x6AA0FF)],
         dots: false,
     },
@@ -129,7 +129,7 @@ pub const SKINS: [Skin; 8] = [
         ink: hex(0xFCF0DC), soft: hex(0xC9B395), faint: hex(0x937D61), dark: hex(0x160E06), shade: hex(0x0C0805),
         accent: hex(0xFFA62B), good: hex(0xA6CF68), warn: hex(0xFFD45A), bad: hex(0xFF5638),
         mic: hex(0xF8E7C6), device: hex(0x9DBBCB),
-        channel: [hex(0xFFA62B), hex(0x74C7B2), hex(0xFF7A5C), hex(0xD8D36A)],
+        channel: [hex(0xFFA62B), hex(0x74C7B2), hex(0xFF7A5C), hex(0xD8D36A), hex(0x93D07C)],
         spectrum: [hex(0xFF5429), hex(0xFF842C), hex(0xFFB43C), hex(0xFFD97C), hex(0xD5E2A6), hex(0x93D5C3)],
         dots: false,
     },
@@ -140,7 +140,7 @@ pub const SKINS: [Skin; 8] = [
         ink: hex(0xECF6ED), soft: hex(0xA6BCAB), faint: hex(0x708A78), dark: hex(0x06100A), shade: hex(0x050A07),
         accent: hex(0xA4E05C), good: hex(0x6FDC8C), warn: hex(0xF4C24E), bad: hex(0xF26D57),
         mic: hex(0xEDA35C), device: hex(0x5FD0BC),
-        channel: [hex(0xA4E05C), hex(0x58B7E6), hex(0xEF8A63), hex(0xEBDA62)],
+        channel: [hex(0xA4E05C), hex(0x58B7E6), hex(0xEF8A63), hex(0xEBDA62), hex(0xF2A0B5)],
         spectrum: [hex(0xEF7352), hex(0xF0A24E), hex(0xEBDA62), hex(0xA4E05C), hex(0x5FD0BC), hex(0x58B7E6)],
         dots: false,
     },
@@ -151,7 +151,7 @@ pub const SKINS: [Skin; 8] = [
         ink: hex(0xF0FAFF), soft: hex(0x97AFD0), faint: hex(0x667CA0), dark: hex(0x03060C), shade: hex(0x03060C),
         accent: hex(0x00E5FF), good: hex(0x2BFF9B), warn: hex(0xFFE04A), bad: hex(0xFF3355),
         mic: hex(0xFFE04A), device: hex(0x5B95FF),
-        channel: [hex(0x00E5FF), hex(0x2BFF9B), hex(0xFF4FA3), hex(0xFF9A3C)],
+        channel: [hex(0x00E5FF), hex(0x2BFF9B), hex(0xFF4FA3), hex(0xFF9A3C), hex(0xC6FF3D)],
         spectrum: [hex(0xFF2F8E), hex(0xFF6A7A), hex(0xFFE04A), hex(0x5CFFB0), hex(0x00E5FF), hex(0x2F8FFF)],
         dots: false,
     },
@@ -162,7 +162,7 @@ pub const SKINS: [Skin; 8] = [
         ink: hex(0x14181B), soft: hex(0x485159), faint: hex(0x69727B), dark: hex(0xFFFFFF), shade: hex(0x56616B),
         accent: hex(0x0B7F43), good: hex(0x0B7F43), warn: hex(0xA65F00), bad: hex(0xCC2F27),
         mic: hex(0xB85C00), device: hex(0x087F7C),
-        channel: [hex(0x0B7F43), hex(0x0F6CBD), hex(0xCB3350), hex(0x7F6700)],
+        channel: [hex(0x0B7F43), hex(0x0F6CBD), hex(0xCB3350), hex(0x7F6700), hex(0x4F7A00)],
         spectrum: [hex(0xD63F1C), hex(0xC96A00), hex(0x9A7B00), hex(0x2F8F3E), hex(0x0A8592), hex(0x1B6BCB)],
         dots: false,
     },

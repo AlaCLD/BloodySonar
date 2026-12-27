@@ -2,8 +2,10 @@
 /// through. It is made once and lives as long as the program.
 namespace audio
 
-/// The channels of the mixer.
-pub const CHANNELS: u64 = 4
+/// The channels of the mixer, and one more: what plays the duo channel on its second device.
+pub const CHANNELS: u64 = 6
+pub const DUO: u64 = 4
+pub const TWIN: u64 = 5
 /// Buffers for sound on its way from one thread to another. Most hold 0.7 seconds of stereo at 48 kHz,
 /// which is what nearly everything plays: 256 KB each. The others hold the same in 7.1, or at 192 kHz.
 const RINGS: u64 = 28
@@ -320,8 +322,12 @@ fn Hub.request_room(h: Hub, i: u64) needs { win.Win } {
 
 pub fn Hub.is_testing(h: Hub, i: u64) -> bool { h.chans[i].testing.get() }
 
-/// Wakes the output of a channel.
+/// Wakes the output of a channel, or both of them.
 fn Hub.wake(h: Hub, i: u64) needs { win.Win } {
+    h.wake_one(i)
+    if i == DUO { h.wake_one(TWIN) }
+}
+priv fn Hub.wake_one(h: Hub, i: u64) needs { win.Win } {
     let p = h.chans[i].player.get()
     if p > 0 { let _ = win.Win.event_set(h.posts[p.to_u64() - 1].nudge) }
 }

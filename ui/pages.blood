@@ -18,7 +18,7 @@ pub struct View {
     /// A name being changed: whose it is, and the text so far.
     rename: Option<(str, str)> = .None
     /// The highest samples of every channel since the last frame.
-    peaks: [[f32; 2]; 4] = [[0.0; 2]; 4]
+    peaks: [[f32; 2]; 6] = [[0.0; 2]; 6]
     /// Windows has the driver for devices of our own, and Sonar has left presets. Looked up once in a while.
     can_add: bool = false
     has_sonar: bool = false
@@ -40,9 +40,9 @@ pub enum Wish {
     Web(str)
 }
 
-pub const CHANNEL_ICONS: [str; 4] = [icons.GAME, icons.CHAT, icons.MEDIA, icons.AUX]
+pub const CHANNEL_ICONS: [str; 5] = [icons.GAME, icons.CHAT, icons.MEDIA, icons.AUX, icons.DUO]
 
-pub fn channel_name(l: app.Lang, i: u64) -> str { l.t(["Game", "Chat", "Media", "Aux"][i]) }
+pub fn channel_name(l: app.Lang, i: u64) -> str { l.t(["Game", "Chat", "Media", "Aux", "Duo"][i]) }
 
 pub fn device_icon(k: audio.Kind) -> str {
     match k {
@@ -110,9 +110,9 @@ pub fn draw_frame(mut ui: Ui, mut m: app.Model, mut v: View) needs { win.Win } {
     if m.is_pending() { ui.again = true }
 }
 
-priv fn peaks_of(h: audio.Hub) -> [[f32; 2]; 4] {
-    let out: [[f32; 2]; 4] = [[0.0; 2]; 4]
-    for i in 0u64..4 { out[i] = [h.chans[i].left.take(), h.chans[i].right.take()] }
+priv fn peaks_of(h: audio.Hub) -> [[f32; 2]; 6] {
+    let out: [[f32; 2]; 6] = [[0.0; 2]; 6]
+    for i in 0..audio.CHANNELS { out[i] = [h.chans[i].left.take(), h.chans[i].right.take()] }
     out
 }
 
@@ -121,7 +121,7 @@ pub fn look_at(mut m: app.Model, v: View) needs { win.Win } {
     let shown: Option<u64> = if v.visible && v.page == .Devices && v.device is .Some((out, dev)) && out { m.status.meter(.Some(dev.clone())) } else { .None }
     let mic_page = v.visible && v.page == .Mic
     let hear_test = m.hub({ h =>
-        for i in 0u64..4 { h.chans[i].watched.set(v.visible && v.page == .Channel(i)) }
+        for i in 0..app.CHANNELS { h.chans[i].watched.set(v.visible && v.page == .Channel(i)) }
         for i in 0..h.outlets.len() { h.outlets[i].watched.set(shown == .Some(i)) }
         h.mic.watched.set(mic_page)
         if !mic_page && h.mic_test() != .Off { h.set_mic_test(.Off) }
@@ -253,7 +253,7 @@ pub fn press_power(mut m: app.Model, mut v: View) needs { win.Win } {
 /// Why something doesn't play, if anything doesn't.
 priv fn broken(m: app.Model) -> Option<str> {
     for h in m.status.health { if h is .Broken(why) { return .Some(why.clone()) } }
-    if m.status.output_health is .Broken(why) { return .Some(why.clone()) }
+    for h in [m.status.output_health.clone(), m.status.also_health.clone()] { if h is .Broken(why) { return .Some(why.clone()) } }
     .None
 }
 
@@ -750,7 +750,7 @@ fn programs(mut ui: Ui, mut m: app.Model, a: R, channel: u64) needs { win.Win } 
     let mine: Vec<app.App> = []
     for x in m.status.apps { if place_of(m, x) == channel { mine.push(x.clone()) } }
     if mine.is_empty() {
-        let _ = ui.g.text(a.pad(8.0, 0.0), l.t("No programs"), SMALL, ui.g.skin.faint, .Center)
+        let _ = ui.g.text(a, l.t("No programs"), SMALL, ui.g.skin.faint, .Center)
         return
     }
     let (x, y) = (a.x, a.y)

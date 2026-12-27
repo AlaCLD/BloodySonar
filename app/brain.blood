@@ -98,17 +98,17 @@ pub fn Brain.own_devices(b: Brain, add: bool, window: u64) needs { win.Win } {
     b.send(.Own(.Done { add, trouble }))
 }
 
-const PARTS: u64 = CHANNELS + 1
+const PARTS: u64 = audio.CHANNELS + 1
 
 /// How it went while it was on, for the diary. The last part is the output.
 priv struct Tally {
     since: u64
     /// Dropouts as last seen. They start again when a stream does.
-    seen: [u32; 5] = [0; 5]
-    drops: [u32; 5] = [0; 5]
+    seen: [u32; 7] = [0; 7]
+    drops: [u32; 7] = [0; 7]
     /// Most the limiters have held back, and what the boosts asked for beyond that, dB.
-    limited: [f32; 5] = [0.0; 5]
-    held: [f32; 5] = [0.0; 5]
+    limited: [f32; 7] = [0.0; 7]
+    held: [f32; 7] = [0.0; 7]
     delay: f32 = 0.0
     /// Dropouts and holes of the microphone, at the start and now.
     mic_first: [u32; 2] = [0; 2]
@@ -121,9 +121,9 @@ priv struct Tally {
 fn Tally.new(h: audio.Hub, outlet: Option<u64>) -> Tally needs { win.Win } {
     let t = Tally { since: win.now(), told_at: win.now() }
     t.look(h, outlet)
-    t.drops = [0; 5]
-    t.limited = [0.0; 5]
-    t.held = [0.0; 5]
+    t.drops = [0; 7]
+    t.limited = [0.0; 7]
+    t.held = [0.0; 7]
     t.delay = 0.0
     t.mic_first = t.mic
     t.told = t.mic
@@ -133,7 +133,7 @@ fn Tally.new(h: audio.Hub, outlet: Option<u64>) -> Tally needs { win.Win } {
 fn Tally.look(mut t: Tally, h: audio.Hub, outlet: Option<u64>) {
     t.mic = [h.mic.drops.get(), h.mic.holes.get()]
     for i in 0..PARTS {
-        let (drops, limited, held) = if i < CHANNELS {
+        let (drops, limited, held) = if i < audio.CHANNELS {
             (h.chans[i].drops.get(), h.chans[i].limited.get(), h.chans[i].held.get())
         } else if outlet is .Some(o) {
             (h.outlets[o].late.get(), h.outlets[o].limited.get(), h.outlets[o].held.get())
@@ -143,7 +143,7 @@ fn Tally.look(mut t: Tally, h: audio.Hub, outlet: Option<u64>) {
         t.limited[i] = t.limited[i].max(limited.abs())
         t.held[i] = t.held[i].max(held.abs())
     }
-    for i in 0..CHANNELS { t.delay = t.delay.max(h.chans[i].delay.get()) }
+    for i in 0..audio.CHANNELS { t.delay = t.delay.max(h.chans[i].delay.get()) }
 }
 
 /// Others hear these and we don't, so the diary says so while it happens.
@@ -200,7 +200,9 @@ priv fn write_down(old: Status, new: Status) needs { World } {
     if new.on != old.on { World.note(if new.on { "on" } else { "off" }) }
     if new.problem is .Some(p) && new.problem != old.problem { World.note("switched itself off: $p") }
     if new.sonar != old.sonar { World.note(if new.sonar { "Sonar is running" } else { "Sonar has ended" }) }
-    if new.output != old.output || new.outputs != old.outputs || new.on != old.on { World.note("heard on ${new.call(new.output)}, channels on${new.call_all(new.outputs)}") }
+    if new.output != old.output || new.outputs != old.outputs || new.also != old.also || new.on != old.on {
+        World.note("heard on ${new.call(new.output)}, channels on${new.call_all(new.outputs)} second one ${new.call(new.also)}")
+    }
     if new.sinks != old.sinks { World.note("silent devices:${new.call_all(new.sinks)}") }
     if direct_ones(new) != direct_ones(old) { World.note("in Windows' fast mode, listened to by themselves:${direct_ones(new)}") }
     if new.stuck != old.stuck {
@@ -211,10 +213,10 @@ priv fn write_down(old: Status, new: Status) needs { World } {
     if new.input != old.input || new.mic_on != old.mic_on || new.mic_open != old.mic_open {
         World.note("microphone ${new.call(new.input)}, passed on through ${if new.cable is .Some(c) { c.name.clone() } else { "nothing" }}: ${new.mic_on}, open: ${new.mic_open}")
     }
-    if new.health != old.health || new.output_health != old.output_health || new.mic_health != old.mic_health {
+    if new.health != old.health || new.output_health != old.output_health || new.also_health != old.also_health || new.mic_health != old.mic_health {
         let all = ""
         for h in new.health { all = "$all ${feels(h)}," }
-        World.note("channels$all output ${feels(new.output_health)}, microphone ${feels(new.mic_health)}")
+        World.note("channels$all output ${feels(new.output_health)}, second one ${feels(new.also_health)}, microphone ${feels(new.mic_health)}")
     }
 }
 

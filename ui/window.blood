@@ -99,7 +99,7 @@ fn Shell.step(mut s: Shell) -> Option<u64> needs { win.Win } {
 fn Shell.hears(s: Shell) -> bool {
     s.m.hub({ h =>
         let loud = h.mic.input.get() > 3e-4
-        for i in 0..app.CHANNELS { loud = loud || h.chans[i].left.get() > 3e-4 || h.chans[i].right.get() > 3e-4 }
+        for i in 0..audio.CHANNELS { loud = loud || h.chans[i].left.get() > 3e-4 || h.chans[i].right.get() > 3e-4 }
         loud
     })
 }

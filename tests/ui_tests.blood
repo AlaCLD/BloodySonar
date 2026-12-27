@@ -50,7 +50,7 @@ test "draws icons, curves and pictures of programs" {
         g.picture(420.0, 150.0, 2.0)?
         g.begin(theme.GRAPHITE.back)?
         let x: f32 = 10.0
-        for icon in [icons.MIXER, icons.GAME, icons.CHAT, icons.MEDIA, icons.AUX, icons.MIC, icons.HEADPHONES, icons.GEAR, icons.POWER, icons.STAR] {
+        for icon in [icons.MIXER, icons.GAME, icons.CHAT, icons.MEDIA, icons.AUX, icons.DUO, icons.MIC, icons.HEADPHONES, icons.GEAR, icons.POWER, icons.STAR] {
             g.icon(r(x, 10.0, 28.0, 28.0), icon, theme.GRAPHITE.ink)
             x += 40.0
         }

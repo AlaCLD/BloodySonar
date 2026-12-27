@@ -99,7 +99,7 @@ pub struct Direct {
     above_us: Vec<u32> = []
 }
 
-pub fn Direct.new() -> Direct { Direct { places: [Place {}, Place {}, Place {}, Place {}] } }
+pub fn Direct.new() -> Direct { Direct { places: [Place {}, Place {}, Place {}, Place {}, Place {}] } }
 
 priv fn new_place(s: Scene, channel: u64, now: u64) -> Place needs { World } {
     let .Some(id) = s.sinks[channel].clone() else { return Place {} }
@@ -330,7 +330,7 @@ priv fn compare(mut d: Direct, s: Scene, now: u64) needs { World } {
         d.places[c].asked = true
         for i in 0..d.found.len() { if d.found[i].channel == c && !is_missing(d.found[i]) { d.found[i].next = now } }
     }
-    let measured: Vec<Option<f32>> = [.None, .None, .None, .None]
+    let measured: Vec<Option<f32>> = [.None, .None, .None, .None, .None]
     for i in 0..d.found.len() {
         if now < d.found[i].next || d.places[d.found[i].channel].muted { continue }
         let (state, wait) = ask(mut d, s, now, i, mut measured)

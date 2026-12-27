@@ -47,7 +47,7 @@ pub struct Pc {
     rival: Option<str> = .None
     /// Devices without a volume control of their own.
     soft: Vec<str> = []
-    lift: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    lift: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0]
     /// Devices that swallow what is played into them.
     deaf: Vec<str> = []
     /// Programs that were changed while they weren't running.
@@ -415,7 +415,8 @@ fn copies(f: view std.sync.Mutex<Pc>) -> str {
         all
     })
 }
-fn sinks(a: Arranger) -> str { names(a.status.sinks) }
+/// Those of the usual four channels.
+fn sinks(a: Arranger) -> str { names(a.status.sinks.view_of()[0..DUO]) }
 
 fn set(f: view std.sync.Mutex<Pc>, id: str, on: bool) { f.with({ mut s => s.set(id, on) }) }
 fn turn(f: view std.sync.Mutex<Pc>, id: str, level: f32) { f.with({ mut s => s.volumes.insert(id.clone(), Volume { level: grid(id, level) }) }) }
@@ -1625,7 +1626,7 @@ test "nobody is listened to where nobody can be in a hurry" {
 fn own_devices(active: bool) -> Vec<audio.Device> {
     let v: Vec<audio.Device> = []
     let part: u64 = 0
-    for n in ["Gaming", "Chat", "Media", "Aux", "Microphone"] {
+    for n in ["Gaming", "Chat", "Media", "Aux", "Microphone", "Duo"] {
         v.push(dev("t$part", "BloodySonar - $n", true, active, .Own(part)))
         v.push(dev("e$part", "BloodySonar - $n (internal)", false, active, .Own(part)))
         part += 1
@@ -1636,6 +1637,13 @@ fn own_devices(active: bool) -> Vec<audio.Device> {
 fn with_own(s: Pc) -> Pc {
     let c = s.clone()
     for d in own_devices(false) { c.devices.push(d.clone()) }
+    c
+}
+
+/// The same from a version that did not know the duo channel.
+fn with_old_ones(s: Pc) -> Pc {
+    let c = with_own(s)
+    c.devices.retain({ d => d.kind != audio.Kind.Own(audio.DUO_DEVICE) })
     c
 }
 
@@ -1727,6 +1735,116 @@ test "adding our own devices while everything plays" {
         a.set_job(.Done { add: false, trouble: .None })
         a.tick(EVERYTHING)
         assert(a.is_on() && at(f, 1) == "steam")
+    }
+    assert_sense(move f)
+}
+
+/// Two people, two devices, one sound.
+fn both(also: str) -> Settings {
+    let s = heard_on(["dac"])
+    s.channels[DUO].shown = true
+    s.channels[DUO].also = .Some(also.clone())
+    s.apps.insert("spotify.exe", DUO)
+    s
+}
+
+fn plan(f: view std.sync.Mutex<Pc>, i: u64) -> audio.ChannelPlan { f.with({ mut s => s.plan.channels[i].clone() }) }
+
+test "the duo channel is heard on two devices" {
+    let f = std.sync.Mutex.new(move with_own(pc()))
+    provide { World.Fake(f) } {
+        let before = picture(f)
+        let a = on(both("headset"))
+        assert(sinks(a) == "t0 t1 t2 -" && is_it(a.status.sinks[DUO], "t5"))
+        assert(at(f, 2) == "t5" && app_of(a, "spotify.exe").channel == DUO)
+        // both take the sound from the same place, and everything else is heard on the first one only
+        let (one, two) = (plan(f, DUO), plan(f, audio.TWIN))
+        assert(is_it(one.source, "t5") && is_it(two.source, "t5"))
+        assert(is_it(one.output, "dac") && is_it(two.output, "headset") && is_it(a.status.also, "headset"))
+        assert(f.with({ mut s => s.plan.channels.len() == audio.CHANNELS }))
+        for i in 0..DUO { assert(is_it(plan(f, i).output, "dac")) }
+
+        // the second one is pulled out: the first one goes on alone, and nobody else gets the sound
+        set(f, "headset", false)
+        a.tick(EVERYTHING)
+        assert(plan(f, audio.TWIN).output is .None && is_it(plan(f, DUO).output, "dac") && at(f, 2) == "t5")
+        set(f, "headset", true)
+        a.tick(EVERYTHING)
+        assert(is_it(plan(f, audio.TWIN).output, "headset"))
+
+        // everything moves to the second device: once is enough there
+        a.set_settings(Settings { order: ["headset"], ..both("headset") })
+        a.tick(EVERYTHING)
+        assert(is_it(plan(f, DUO).output, "headset") && plan(f, audio.TWIN).output is .None)
+
+        // the channel is taken away again
+        let s = both("headset")
+        s.channels[DUO].shown = false
+        a.set_settings(s)
+        a.tick(EVERYTHING)
+        assert(plan(f, audio.TWIN).output is .None && plan(f, audio.TWIN).source is .None)
+        assert(!active(f, "t5"))
+        a.set_power(false)
+        assert_same(picture(f), before)
+    }
+    assert_sense(move f)
+}
+
+test "a program in a hurry is heard on both devices" {
+    let f = std.sync.Mutex.new(move with_own(pc()))
+    f.with({ mut s => s.progs[1].fast = true })
+    provide { World.Fake(f) } {
+        let a = on(both("headset"))
+        for _ in 0u64..40 { pass(f, mut a, 250) }
+        let programs = plan(f, DUO).programs
+        assert(programs == [(2u32, true)] && plan(f, audio.TWIN).programs == programs)
+    }
+    assert_sense(move f)
+}
+
+/// The device for it is missing on every PC where ours were added by an earlier version.
+test "the duo channel makes do with the idle one of the spare channel" {
+    let f = std.sync.Mutex.new(move with_old_ones(pc()))
+    provide { World.Fake(f) } {
+        let a = on(both("headset"))
+        assert(sinks(a) == "t0 t1 t2 -" && is_it(a.status.sinks[DUO], "t3") && at(f, 2) == "t3")
+        // which may want it back
+        let s = both("headset")
+        s.channels[AUX].shown = true
+        a.set_settings(s)
+        a.tick(EVERYTHING)
+        assert(sinks(a) == "t0 t1 t2 t3" && is_it(a.status.sinks[DUO], "steam"))
+        a.set_settings(both("headset"))
+        a.tick(EVERYTHING)
+        assert(is_it(a.status.sinks[DUO], "t3"))
+    }
+    assert_sense(move f)
+}
+
+/// Nothing that plays is touched while the missing one is added.
+test "adding only the device for the duo channel" {
+    let f = std.sync.Mutex.new(move with_old_ones(pc()))
+    provide { World.Fake(f) } {
+        let s = with_mic(both("headset"))
+        s.channels[MEDIA].sink = .Some("jack")
+        let a = on(s)
+        assert(sinks(a) == "t0 t1 jack -" && is_it(a.status.sinks[DUO], "t3") && inputs(f) == "e4 e4 e4")
+        a.set_job(.Working(true))
+        for d in own_devices(true) {
+            if d.kind != audio.Kind.Own(audio.DUO_DEVICE) { continue }
+            defaults(f, d.output, d.id)
+            f.with({ mut s => s.devices.push(d.clone()) })
+            later(f, 300)
+            a.tick(EVERYTHING)
+            assert(sinks(a) == "t0 t1 jack -" && is_it(a.status.sinks[DUO], "t3"))
+            assert(outputs(f) == "t0 t0 t1" && inputs(f) == "e4 e4 e4")
+        }
+        for id in ["t5", "e5"] { set(f, id, false) }
+        a.set_job(.Done { add: true, trouble: .None })
+        a.tick(EVERYTHING)
+        // what was chosen by hand stays
+        assert(sinks(a) == "t0 t1 jack -" && is_it(a.status.sinks[DUO], "t5") && at(f, 2) == "t5")
+        assert(!active(f, "t3") && !active(f, "e5"))
     }
     assert_sense(move f)
 }

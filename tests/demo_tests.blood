@@ -28,9 +28,9 @@ pub fn demo_status() -> Status {
     Status {
         on: true
         output: .Some("dac")
-        outputs: [.Some("dac"), .Some("dac"), .Some("dac"), .Some("dac")]
-        sinks: [.Some("steam"), .Some("spdif"), .Some("jack"), .None]
-        health: [.Fine, .Fine, .Fine, .Off]
+        outputs: [.Some("dac"), .Some("dac"), .Some("dac"), .Some("dac"), .Some("dac")]
+        sinks: [.Some("steam"), .Some("spdif"), .Some("jack"), .None, .None]
+        health: [.Fine, .Fine, .Fine, .Off, .Off]
         output_health: .Fine
         volume: Volume { level: 0.62 }
         input: .Some("mic")

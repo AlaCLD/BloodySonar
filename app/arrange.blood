@@ -48,14 +48,17 @@ pub struct Status {
     pub devices: Vec<audio.Device> = []
     /// The main output, and where each channel is heard.
     pub output: Option<str> = .None
-    pub outputs: Vec<Option<str>> = [.None, .None, .None, .None]
-    pub sinks: Vec<Option<str>> = [.None, .None, .None, .None]
+    pub outputs: Vec<Option<str>> = [.None, .None, .None, .None, .None]
+    /// Where the duo channel is heard as well.
+    pub also: Option<str> = .None
+    pub sinks: Vec<Option<str>> = [.None, .None, .None, .None, .None]
     /// The volume in dB at which sound arrives from a silent device, where it doesn't follow the slider.
-    pub stuck: Vec<Option<f32>> = [.None, .None, .None, .None]
+    pub stuck: Vec<Option<f32>> = [.None, .None, .None, .None, .None]
     /// Devices that swallow what is played into them, so that they are of no use.
     pub deaf: Vec<str> = []
-    pub health: Vec<audio.Health> = [.Off, .Off, .Off, .Off]
+    pub health: Vec<audio.Health> = [.Off, .Off, .Off, .Off, .Off]
     pub output_health: audio.Health = .Off
+    pub also_health: audio.Health = .Off
     /// Of the main output.
     pub volume: Volume = Volume {}
     pub input: Option<str> = .None
@@ -72,6 +75,8 @@ pub struct Status {
     pub meters: Vec<str> = []
     /// Our own devices are being added or removed.
     pub job: Option<audio.Job> = .None
+    /// Those of our own that stay in use while others are added.
+    pub kept: Vec<str> = []
     pub updates: Updates = Updates {}
 }
 
@@ -79,12 +84,14 @@ pub struct Status {
 pub fn Status.fit(s: Status, d: audio.Device) -> u64 {
     // nobody else plays it on the speakers any more
     if sonar_channel(d) is .Some(_) && !s.sonar { return 3 }
-    if d.kind.is_own() && s.is_held() { return 0 }
+    if s.holds(d) { return 0 }
     d.sink_fit()
 }
 
-/// Our own devices come or go this very moment, so nothing may depend on them.
+/// Our own devices come or go this very moment.
 fn Status.is_held(s: Status) -> bool { s.job is .Some(.Working(_)) }
+/// This is one of them, so nothing may depend on it.
+fn Status.holds(s: Status, d: audio.Device) -> bool { d.kind.is_own() && s.is_held() && !s.kept.contains(d.id) }
 
 /// Changes to the settings that come from outside the window.
 @derive(std.Eq)
@@ -130,8 +137,9 @@ priv struct Cable { into: str, end: str }
 @derive(std.Eq)
 priv struct Layout {
     output: Option<str> = .None
-    outputs: Vec<Option<str>> = [.None, .None, .None, .None]
-    sinks: Vec<Option<str>> = [.None, .None, .None, .None]
+    outputs: Vec<Option<str>> = [.None, .None, .None, .None, .None]
+    also: Option<str> = .None
+    sinks: Vec<Option<str>> = [.None, .None, .None, .None, .None]
     input: Option<str> = .None
     cable: Option<Cable> = .None
 }
@@ -223,7 +231,7 @@ priv fn sonar_channel(d: audio.Device) -> Option<u64> {
 
 /// The channel a device stands for by its name, for ours and Sonar's.
 priv fn channel_of(d: audio.Device) -> Option<u64> {
-    if d.kind is .Own(part) && d.output && part != audio.MIC { .Some(part) } else { sonar_channel(d) }
+    if d.kind is .Own(part) && d.output { audio.channel_of_part(part) } else { sonar_channel(d) }
 }
 
 priv fn differs(a: Volume, b: Volume) -> bool { (a.level - b.level).abs() > 0.004 || a.muted != b.muted }
@@ -243,9 +251,14 @@ pub fn Arranger.hurries(a: Arranger, now_ms: u64) -> bool { a.on && a.direct.hur
 /// How far adding or removing our own devices has come.
 pub fn Arranger.set_job(mut a: Arranger, job: audio.Job) {
     a.status.job = .Some(job)
+    if job is .Working(add) {
+        a.status.kept.clear()
+        // where only the newest one is missing, the others go on as before
+        if add && audio.own_there(a.devices) == (true, true) { for d in a.devices { if d.kind.is_own() { a.status.kept.push(d.id.clone()) } } }
+    }
     if job is .Done { add, trouble } {
         a.status.job = .None
-        if add && (trouble is .None || trouble is .Some(.NoMic)) { a.s.forget_devices() }
+        if add && (trouble is .None || trouble is .Some(.NoMic)) { if a.status.kept.is_empty() { a.s.forget_devices() } else { a.s.channels[DUO].sink = .None } }
         a.news.push(News.Own { add, trouble })
     }
 }
@@ -399,7 +412,7 @@ priv fn main_input(a: Arranger) -> Option<str> needs { World } {
 
 /// Whether the voice can go to other programs through this one, and where it comes out.
 priv fn cable_end(a: Arranger, d: audio.Device) -> Option<str> {
-    if (d.kind is .Sonar && a.status.sonar) || (d.kind.is_own() && a.status.is_held()) { return .None }
+    if (d.kind is .Sonar && a.status.sonar) || a.status.holds(d) { return .None }
     let i = audio.other_end(d, a.devices)?
     if works(a, a.devices[i].id) { .Some(a.devices[i].id.clone()) } else { .None }
 }
@@ -417,7 +430,7 @@ priv fn pick_cable(a: Arranger) -> Option<Cable> {
 }
 
 /// Gives channels their silent devices, each device only once.
-priv struct Giver { shown: Vec<bool>, taken: Vec<str>, sinks: Vec<Option<str>> = [.None, .None, .None, .None] }
+priv struct Giver { shown: Vec<bool>, taken: Vec<str>, sinks: Vec<Option<str>> = [.None, .None, .None, .None, .None] }
 
 priv fn Giver.give(mut g: Giver, channel: u64, id: str) {
     if !g.shown[channel] || g.sinks[channel] is .Some(_) || g.taken.contains(id) { return }
@@ -429,15 +442,19 @@ priv fn lay_out(a: Arranger) -> Layout needs { World } {
     let output = main_output(a)
     let outputs: Vec<Option<str>> = []
     for c in a.s.channels { outputs.push(first([only(c.output) { id => is_real(a, id) }, output.clone()])) }
+    // the same sound twice on one device helps nobody
+    let also = if a.s.channels[DUO].shown { only(a.s.channels[DUO].also) { id => is_real(a, id) && !is_it(outputs[DUO], id) } } else { Option<str>.None }
     // the microphone comes before the spare silent devices, because cables are rarer
     let cable = pick_cable(a)
     let g = Giver { shown: [], taken: there(outputs) }
     for c in a.s.channels { g.shown.push(c.shown) }
-    if output is .Some(id) { g.taken.push(id.clone()) }
+    for id in there([output.clone(), also.clone()]) { g.taken.push(id.clone()) }
     if a.s.mic.on && cable is .Some(c) { g.taken.push(c.into.clone()) }
     for i in 0..CHANNELS { if a.s.channels[i].sink.clone() is .Some(id) && is_usable(a, id) { g.give(i, id) } }
     // our own ones have the right names
     for d in a.devices { if d.kind.is_own() && is_usable(a, d.id) && channel_of(d) is .Some(i) { g.give(i, d.id) } }
+    // the duo channel came later, so its own one may be missing where the one for the spare channel is idle
+    if !g.shown[AUX] { for d in a.devices { if d.kind == audio.Kind.Own(AUX) && is_usable(a, d.id) { g.give(DUO, d.id) } } }
     // don't move apps around without need
     if a.on { for i in 0..CHANNELS { if a.lay.sinks[i].clone() is .Some(id) && is_usable(a, id) { g.give(i, id) } } }
     // Sonar's own ones are made for this, and programs may still be set to them
@@ -453,13 +470,13 @@ priv fn lay_out(a: Arranger) -> Layout needs { World } {
     for i in 0..CHANNELS { for id in spare { g.give(i, id) } }
     // whatever has no channel of its own ends up in the first one, so that one comes first
     if g.sinks[GAME] is .None {
-        for i in [AUX, MEDIA, CHAT] {
+        for i in [AUX, MEDIA, CHAT, DUO] {
             if g.sinks[GAME] is .Some(_) || g.sinks[i] is .None || a.s.channels[i].sink == g.sinks[i] { continue }
             g.sinks[GAME] = std.mem.replace(mut g.sinks[i], .None)
         }
     }
     let input = main_input(a)
-    Layout { output, outputs, sinks: g.sinks.clone(), input, cable }
+    Layout { output, outputs, also, sinks: g.sinks.clone(), input, cable }
 }
 
 priv fn is_usable(a: Arranger, id: str) -> bool { works(a, id) && is_so(a.devices, id, { d => a.status.fit(d) > 0 }) }
@@ -721,6 +738,8 @@ priv fn play(mut a: Arranger) needs { World } {
             programs: if a.on { a.direct.programs(i) } else { [] },
         })
     }
+    // the same once more for the second device. This has to be the last one
+    plan.channels.push(audio.ChannelPlan { output: a.lay.also.clone(), ..plan.channels[DUO].clone() })
     let feeds = feeds_mic(a, a.lay)
     let now = World.now_ms()
     let mic = audio.MicPlan { latency: a.s.how_late() }
@@ -973,8 +992,10 @@ priv fn report(mut a: Arranger) needs { World } {
         problem: a.status.problem.clone(),
         output: a.lay.output.clone(),
         outputs: a.lay.outputs.clone(),
+        also: a.lay.also.clone(),
         sinks: a.lay.sinks.clone(),
         output_health: health_of(a, a.lay.output),
+        also_health: health_of(a, a.lay.also),
         volume: a.status.volume,
         input: a.lay.input.clone(),
         mic_on: a.status.mic_on,
@@ -983,6 +1004,7 @@ priv fn report(mut a: Arranger) needs { World } {
         apps: list_apps(a),
         sonar: a.status.sonar,
         job: a.status.job,
+        kept: a.status.kept.clone(),
         devices: a.devices.clone(),
         meters: World.outlets(),
     }

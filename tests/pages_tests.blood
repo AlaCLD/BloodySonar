@@ -50,6 +50,12 @@ fn Hand.find(h: Hand, text: str) -> Option<P> {
     out
 }
 
+fn Hand.count(h: Hand, text: str) -> u64 {
+    let n: u64 = 0
+    for s in h.ui.g.seen { if s.text == text { n += 1 } }
+    n
+}
+
 fn Hand.at(h: Hand, text: str) -> P needs { win.Win } {
     if h.find(text) is .Some(q) { return q }
     let all = ""
@@ -295,7 +301,7 @@ test "a device gets profiles of its own" {
         let edge: f32 = 0.0
         for s in h.ui.g.seen { if s.text == "Correction from a measurement" { edge = s.at.x } }
         h.click_at(p(edge - 27.0 - 14.0 - 16.0 - 20.0, line.y))
-        assert(h.m.s.outputs.v[0].profile().tunes.v.len() == 4 && h.m.s.outputs.v[0].profile().tunes.v[app.GAME] == game)
+        assert(h.m.s.outputs.v[0].profile().tunes.v.len() == app.CHANNELS && h.m.s.outputs.v[0].profile().tunes.v[app.GAME] == game)
         h.m.s.edit_tune(app.GAME, { mut t => t.sound.preamp = 11.0 })
         h.click("In-ears")
         assert(h.m.s.tune(app.GAME).sound.preamp != 11.0)
@@ -330,6 +336,31 @@ test "programs move between channels" {
         h.write("50")
         h.key(.Enter)
         assert(h.sent({ c => c is .Volume(v) && !v.muted && (v.level - 0.5).abs() < 0.001 }))
+        h.close()
+    } }
+}
+
+test "the duo channel gets two devices" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let h = Hand.usual(.Mixer)?
+        h.click("Add a duo channel")
+        h.rest()
+        assert(h.m.s.channels[app.DUO].shown && h.m.s.channels[app.DUO].also is .None)
+        let times = h.count("Headphone DAC")
+        h.click("Pick a second device")
+        // what the first one is already heard on isn't offered
+        assert(h.find("No second device") is .Some(_) && h.count("Headphone DAC") == times)
+        h.click("Headphones (Wireless Headset)")
+        assert(h.m.s.channels[app.DUO].also == .Some("headset"))
+        assert(h.sent({ c => c is .Settings(s) && s.channels[app.DUO].also == .Some("headset") }))
+        // a program for it
+        h.click("Spotify")
+        h.click("Duo")
+        assert(h.m.s.apps.lookup("spotify.exe") == .Some(app.DUO))
+        // and gone again, with nothing forgotten
+        h.m.s.channels[app.DUO].shown = false
+        h.rest()
+        assert(h.find("Add a duo channel") is .Some(_) && h.m.s.channels[app.DUO].also == .Some("headset"))
         h.close()
     } }
 }
@@ -511,6 +542,7 @@ fn shaken(mut d: Dice) -> app.Status {
     let s = app.demo_status()
     s.on = d.roll(3) != 0
     s.sonar = d.roll(4) == 0
+    if d.roll(2) == 0 { s.also = .Some("headset") }
     s.devices.truncate(d.roll(11).to_u64())
     if d.roll(2) == 0 {
         s.output = if s.devices.is_empty() { .None } else { .Some(s.devices[0].id.clone()) }

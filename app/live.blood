@@ -194,7 +194,12 @@ pub layer World.Live(real: view std.sync.Mutex<Real>, hub: view std.sync.Shared<
     fn set_volume(id: str, v: Volume) { real.with({ mut r => { let _ = with_slider(r, id) { s => s.set(v.level, v.muted) } } }) }
     fn volume_db(id: str) -> f32 { real.with({ mut r => with_slider(r, id) { s => s.db() } ?? 0.0 }) }
     fn own_volume(id: str) -> (bool, bool) { real.with({ mut r => r.own_volume_of(id) }) }
-    fn lift(channel: u64, db: f32) { hub.with { h => h.chans[channel].lift.set(db) } }
+    fn lift(channel: u64, db: f32) {
+        hub.with { h =>
+            h.chans[channel].lift.set(db)
+            if channel == DUO { h.chans[audio.TWIN].lift.set(db) }
+        }
+    }
     fn sessions(ids: [str]) -> Vec<audio.Session> { real.with({ mut r => r.programs.sessions(r.devices, ids) }) }
     fn name(exe: str) -> str { real.with({ mut r => r.programs.name(exe) }) }
     fn route(pid: u32) -> audio.Route { real.with({ mut r => if r.routes is .Some(x) { x.get(pid) } else { audio.Route {} } }) }
@@ -251,7 +256,12 @@ pub layer World.Live(real: view std.sync.Mutex<Real>, hub: view std.sync.Shared<
     }
     fn play(plan: audio.Plan, mic: audio.MicPlan) { real.with({ mut r => r.play(hub, plan, mic) }) }
     fn tick() { real.with({ mut r => r.engine.tick(hub) }) }
-    fn try_sound(channel: u64, sound: Option<dsp.TestSound>) { real.with({ mut r => r.engine.test_sound(hub, channel, sound) }) }
+    fn try_sound(channel: u64, sound: Option<dsp.TestSound>) {
+        real.with({ mut r =>
+            r.engine.test_sound(hub, channel, sound)
+            if channel == DUO { r.engine.test_sound(hub, audio.TWIN, sound) }
+        })
+    }
     fn set_profile(id: str, p: dsp.EqParams) { real.with({ mut r => r.set_profile(hub, id, p) }) }
     fn outlets() -> Vec<str> { real.with({ mut r => r.engine.outlet_names() }) }
     fn health(id: str) -> audio.Health { real.with({ mut r => r.engine.health(id) }) }

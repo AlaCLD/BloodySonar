@@ -34,7 +34,15 @@ priv struct Mishap { id: str, why: str, at: u64 }
 
 const RETRY: u64 = 1_500_000_000
 
-priv struct Source { id: str, post: u64, ring: u64, format: Format, mask: u32 }
+priv struct Source {
+    id: str
+    post: u64
+    ring: u64
+    format: Format
+    mask: u32
+    /// Another channel listens to the same device already, and this one takes what arrives there.
+    shared: bool
+}
 
 /// Somebody who listens to one program by itself.
 priv struct Listener {
@@ -201,9 +209,10 @@ fn Engine.tend_source(mut e: Engine, hub: std.sync.Shared<Hub>, i: u64, t: u64) 
     let want: Option<str> = .None
     if i < e.plan.channels.len() && e.plan.channels[i].output is .Some(_) { want = e.plan.channels[i].source.clone() }
     if e.sources[i] is .Some(s) {
-        let ended = e.crew.finished(s.post)
+        // whoever takes part ends with the one that listens
+        let ended = if s.shared { e.listens_already(i, s.id) != .Some(s.ring) } else { e.crew.finished(s.post) }
         if ended || want != .Some(s.id.clone()) {
-            let why = e.crew.stop(hub, s.post)
+            let why = if s.shared { "" } else { e.crew.stop(hub, s.post) }
             hub.with { h => h.drop_ring(s.ring) }
             if ended && why != "" { note_trouble(mut e.trouble, s.id, why, t) }
             e.sources[i] = .None
@@ -211,7 +220,7 @@ fn Engine.tend_source(mut e: Engine, hub: std.sync.Shared<Hub>, i: u64, t: u64) 
     }
     if e.sources[i] is .Some(_) { return () }
     if want is .Some(id) {
-        if !may_try(e.trouble, id, t) { return () }
+        if e.take_part(hub, i, id) || !may_try(e.trouble, id, t) { return () }
         match try e.start_source(hub, id, i) {
             .Ok(s) => {
                 forget(mut e.trouble, id)
@@ -222,12 +231,32 @@ fn Engine.tend_source(mut e: Engine, hub: std.sync.Shared<Hub>, i: u64, t: u64) 
     }
 }
 
+/// The buffer in which an earlier channel already collects what is played into a device.
+fn Engine.listens_already(e: Engine, i: u64, id: str) -> Option<u64> {
+    for k in 0..i {
+        if e.sources[k] is .Some(s) && !s.shared && s.id == id { return .Some(s.ring) }
+    }
+    .None
+}
+
+/// Uses that one, if there is one. Both then play exactly the same.
+fn Engine.take_part(mut e: Engine, hub: std.sync.Shared<Hub>, i: u64, id: str) -> bool {
+    for k in 0..i {
+        if e.sources[k].clone() is .Some(s) && !s.shared && s.id == id {
+            hub.with { h => h.share_ring(s.ring) }
+            e.sources[i] = .Some(Source { shared: true, ..s })
+            return true
+        }
+    }
+    false
+}
+
 fn Engine.start_source(mut e: Engine, hub: std.sync.Shared<Hub>, id: str, i: u64) -> Source needs { win.Win, std.sys.Threads } fails { win.Fault } {
     // only the thread finds out what the device delivers, so this has to do for 7.1 as well
     let ring = ring_for(hub, 48000.0, 8)?
     errdefer hub.with { h => h.drop_ring(ring) }
     let post = e.crew.start(hub, ring, .Listen(id.clone(), i))?
-    hub.with { h => Source { id: id.clone(), post, ring, format: Format { rate: h.posts[post].rate.get(), chans: h.posts[post].chans.get().to_u64() }, mask: h.posts[post].mask.get() } }
+    hub.with { h => Source { id: id.clone(), post, ring, format: Format { rate: h.posts[post].rate.get(), chans: h.posts[post].chans.get().to_u64() }, mask: h.posts[post].mask.get(), shared: false } }
 }
 
 priv fn ring_for(hub: std.sync.Shared<Hub>, rate: f64, chans: u64) -> u64 fails { win.Fault } {

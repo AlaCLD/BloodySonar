@@ -1,8 +1,11 @@
 /// Sound devices of our own, "BloodySonar - Gaming" and so on, which programs can choose in their settings.
 namespace audio
 
-/// The number of the microphone among them; the ones before are the channels.
+/// The number of the microphone among them. The others are channels: the ones before it, and the duo
+/// channel, which came later.
 pub const MIC: u64 = 4
+pub const DUO_DEVICE: u64 = 5
+const PARTS: u64 = 6
 /// Where Windows lists our devices, and nobody else's. It is an old name, and the devices would be lost
 /// with a new one. Nothing outside of it is ever touched.
 const NODE: str = "ROOT\\TIZBAS\\"
@@ -37,11 +40,13 @@ pub fn part_of(place: str) -> Option<u64> {
     let all = std.text.ascii_upper_str(place)
     let at = all.find(NODE) catch { _ => return .None }
     let n = std.text.parse_u64(all[at + NODE.len()..]) catch { _ => return .None }
-    if n <= MIC { .Some(n) } else { .None }
+    if n < PARTS { .Some(n) } else { .None }
 }
 
-/// One for each channel, in their order, and the microphone.
-const NAMES: [str; 5] = ["Gaming", "Chat", "Media", "Aux", "Microphone"]
+/// The channel one of ours stands for.
+pub fn channel_of_part(part: u64) -> Option<u64> { if part < MIC { .Some(part) } else if part == DUO_DEVICE { .Some(DUO) } else { .None } }
+
+const NAMES: [str; 6] = ["Gaming", "Chat", "Media", "Aux", "Microphone", "Duo"]
 /// What Windows shows in brackets behind the name.
 const BRACKETS_TEXT: str = "BloodySonar Virtual Audio"
 const BRACKETS: [u32; 5] = win.key(ABOUT, 6)
@@ -69,12 +74,14 @@ pub fn possible() -> bool needs { win.Win } {
     true
 }
 
-/// The devices for the channels are all there, and the microphone.
+/// The devices for the channels are all there, and the microphone. The one for the duo channel doesn't count,
+/// because earlier versions didn't have it.
 pub fn own_there(devices: [Device]) -> (bool, bool) {
     let all = true
     for p in 0..MIC { all = all && has_end(devices, p, true) }
     (all, has_end(devices, MIC, true) && has_end(devices, MIC, false))
 }
+pub fn duo_there(devices: [Device]) -> bool { has_end(devices, DUO_DEVICE, true) }
 priv fn has_end(devices: [Device], part: u64, output: bool) -> bool { devices.any({ d => d.kind == Kind.Own(part) && d.output == output }) }
 
 /// Lets Windows ask the user for administrator rights and waits until the work is done. `started` is
@@ -143,9 +150,10 @@ priv fn add_own() -> Option<Trouble> needs { win.Win } {
     let devices = Devices.new() catch { e => return .Some(failed("the sound service", e)) }
     // Windows likes to make a new device the default one
     let before = own_defaults(devices)
+    let whole = own_there(own_ones(devices)) == (true, true)
     let new: Vec<u64> = []
     let trouble: Option<Trouble> = .None
-    for part in 0..MIC + 1 {
+    for part in 0..PARTS {
         match try create(part) {
             .Ok(is_new) => if is_new { new.push(part) }
             .Err(e) => {
@@ -154,7 +162,11 @@ priv fn add_own() -> Option<Trouble> needs { win.Win } {
             }
         }
     }
-    if trouble is .None { trouble = furnish(devices) }
+    if trouble is .None {
+        // those that are complete already may be in use this very moment
+        let parts: Vec<u64> = if whole && !new.is_empty() { new.clone() } else { [0, 1, 2, 3, 4, 5] }
+        trouble = furnish(devices, parts)
+    }
     match trouble {
         .Some(.NoMic) => remove_one(MIC)
         .Some(_) => for p in new { remove_one(p) }
@@ -173,7 +185,7 @@ priv fn remove_own() -> Option<Trouble> needs { win.Win } {
     // the program is letting go of them
     win.Win.sleep(1500)
     let trouble: Option<Trouble> = .None
-    for part in 0..MIC + 1 { delete(part) catch { e => { trouble = .Some(failed(NAMES[part], e)) } } }
+    for part in 0..PARTS { delete(part) catch { e => { trouble = .Some(failed(NAMES[part], e)) } } }
     bring_back(devices, before)
     devices.close()
     trouble
@@ -285,16 +297,18 @@ priv fn own_ones(devices: Devices) -> Vec<Device> needs { win.Win } {
     v
 }
 
-/// Waits until the sound service has noticed the new devices, and gives them names and formats. They
+/// Waits until the sound service has noticed these devices, and gives them names and formats. They
 /// stay switched off until they are needed.
-priv fn furnish(devices: Devices) -> Option<Trouble> needs { win.Win } {
+priv fn furnish(devices: Devices, parts: [u64]) -> Option<Trouble> needs { win.Win } {
     let start = win.now()
     let all: Vec<Device> = []
     loop {
         all = own_ones(devices)
+        all.retain({ d => if d.kind is .Own(part) { parts.any({ p => p == part }) } else { false } })
         let waited = (win.now() - start) / 1000000
         // the recording ends that nobody needs may take a moment longer
-        if own_there(all) == (true, true) && (all.len() == 10 || waited > 3000) { break }
+        let there = parts.all({ p => has_end(all, p, true) && (p != MIC || has_end(all, p, false)) })
+        if there && (all.len() == parts.len() * 2 || waited > 3000) { break }
         if waited > 20000 {
             win.note("own devices: only these have come up:${list_names(all)}")
             return .Some(.Failed)
@@ -312,16 +326,18 @@ priv fn furnish(devices: Devices) -> Option<Trouble> needs { win.Win } {
             v.close()
         }
     }
-    for part in 0..MIC {
+    let mic = true
+    for part in parts {
         let ends: Vec<Device> = []
-        for d in all { if d.output && d.kind == Kind.Own(part) { ends.push(d.clone()) } }
+        for d in all { if d.kind == Kind.Own(part) && (d.output || part == MIC) { ends.push(d.clone()) } }
+        if part == MIC {
+            mic = agree(devices, ends, [2, 1], [16, 32, 24])
+            continue
+        }
         // games can play in surround, and everything else is made for two
         let chans: Vec<u64> = if part == 0 { [8, 2] } else { [2] }
         let _ = agree(devices, ends, chans, [24, 32, 16])
     }
-    let ends: Vec<Device> = []
-    for d in all { if d.kind == Kind.Own(MIC) { ends.push(d.clone()) } }
-    let mic = agree(devices, ends, [2, 1], [16, 32, 24])
     for d in all { devices.set_active(d.id, false) catch { e => win.note("own devices: ${d.name} stays on: ${e.message()}") } }
     if mic { .None } else { .Some(.NoMic) }
 }

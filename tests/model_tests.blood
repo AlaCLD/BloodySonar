@@ -76,7 +76,7 @@ test "a deleted profile takes its history along" {
         let (list, game) = (Spot.Output("a"), Spot.Channel(GAME))
         let at = m.s.outputs.find(.Some("a")) ?? 99
         m.s.outputs.v[at].profiles = []
-        for i in 0..3 { m.s.outputs.v[at].profiles.push(Profile { name: "$i", tunes: Tunes { v: [Tune {}, Tune {}, Tune {}, Tune {}] } }) }
+        for i in 0..3 { m.s.outputs.v[at].profiles.push(Profile { name: "$i", tunes: Tunes { v: [Tune {}, Tune {}, Tune {}, Tune {}, Tune {}] } }) }
         m.after(0.01, .Some(list.clone()), false)
         for i in 1..3 {
             m.s.outputs.v[at].current = i

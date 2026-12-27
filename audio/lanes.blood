@@ -561,7 +561,7 @@ priv fn interleave(b: dsp.Block, mut to: [f32], from: u64, chans: u64) {
 /// Works out new headphone rooms. That takes a while, so it has a thread of its own.
 priv fn build_rooms(h: Hub, post: u64) needs { win.Win } {
     // the run each channel last got its convolver for
-    let served: [u64; 4] = [0; 4]
+    let served: [u64; 6] = [0; 6]
     h.report(post)
     while !h.posts[post].stop.get() {
         let _ = win.wait([h.rooms_call, h.posts[post].nudge], win.FOREVER)

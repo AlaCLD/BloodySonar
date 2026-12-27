@@ -5,12 +5,13 @@
 /// follows the device around. A profile can also bring its own set of channel tunes.
 namespace app
 
-/// Channels apps can play into: game, chat, media and one spare.
-pub const CHANNELS: u64 = 4
+/// Channels apps can play into: game, chat, media, one spare, and one that is heard on two devices.
+pub const CHANNELS: u64 = 5
 pub const GAME: u64 = 0
 pub const CHAT: u64 = 1
 pub const MEDIA: u64 = 2
 pub const AUX: u64 = 3
+pub const DUO: u64 = 4
 
 /// The three tone knobs, dB. A type of its own because arrays can't be stored as they are.
 @derive(Copy, std.Eq, Show)
@@ -268,6 +269,10 @@ pub struct ChannelCfg {
     pub muted: bool = false
     /// Used unless the device profile brings its own.
     pub tune: Tune = Tune {}
+    /// The second device of the duo channel. It has a volume of its own.
+    pub also: Option<str> = .None
+    pub also_volume: f32 = 1.0
+    pub also_muted: bool = false
 }
 
 /// What belongs to one output: its names, and a profile for each thing that gets plugged into it.
@@ -371,7 +376,7 @@ pub struct Settings {
     /// Device profiles, by device id.
     pub outputs: Shelf<OutputCfg> = Shelf {}
     pub inputs: Shelf<InputCfg> = Shelf {}
-    pub channels: Vec<ChannelCfg> = [ChannelCfg {}, ChannelCfg {}, ChannelCfg {}, ChannelCfg { shown: false }]
+    pub channels: Vec<ChannelCfg> = [ChannelCfg {}, ChannelCfg {}, ChannelCfg {}, ChannelCfg { shown: false }, ChannelCfg { shown: false }]
     pub mic: MicCfg = MicCfg {}
     /// -1 is only game, 1 is only chat.
     pub chatmix: f32 = 0.0
@@ -411,10 +416,11 @@ pub fn taper_db(v: f32) -> f32 { 20.0 * taper(v).max(1e-6).log10() }
 
 /// Pulls everything into range, whatever the file says.
 pub fn Settings.sane(mut s: Settings) {
-    while s.channels.len() < CHANNELS { s.channels.push(ChannelCfg {}) }
+    while s.channels.len() < CHANNELS { s.channels.push(ChannelCfg { shown: s.channels.len() < AUX }) }
     s.channels.truncate(CHANNELS)
     for i in 0..CHANNELS {
         s.channels[i].volume = fix(s.channels[i].volume, 0.0, 1.0, 1.0)
+        s.channels[i].also_volume = fix(s.channels[i].also_volume, 0.0, 1.0, 1.0)
         s.channels[i].tune.sound.sane()
     }
     s.mic.volume = fix(s.mic.volume, 0.0, 1.0, 1.0)
@@ -467,8 +473,14 @@ pub fn Settings.output_of(s: Settings, channel: u64) -> Option<str> {
 pub fn Settings.output_at(s: Settings, channel: u64) -> Option<u64> { s.outputs.find(s.output_of(channel)) }
 
 /// Whether what plays in a channel is heard on headphones.
-pub fn Settings.on_headphones(s: Settings, channel: u64) -> bool {
-    if s.output_at(channel) is .Some(i) { s.outputs.v[i].profile().headphones } else { true }
+pub fn Settings.on_headphones(s: Settings, channel: u64) -> bool { are_headphones(s, s.output_of(channel)) }
+priv fn are_headphones(s: Settings, id: Option<str>) -> bool { if s.outputs.find(id) is .Some(i) { s.outputs.v[i].profile().headphones } else { true } }
+
+/// Hears a channel on another device. If that is the second one of the duo channel, the two change places.
+pub fn Settings.set_output(mut s: Settings, channel: u64, to: Option<str>) {
+    let was = s.output_of(channel)
+    s.channels[channel].output = to.clone()
+    if channel == DUO && s.channels[DUO].also is .Some(_) && s.channels[DUO].also == s.output_of(DUO) { s.channels[DUO].also = was }
 }
 
 /// The device whose profile has a sound of its own for a channel.
@@ -525,7 +537,10 @@ pub fn Settings.meet(mut s: Settings, devices: [audio.Device], skip: [str]) {
                 if at is .Some(_) || is_here(devices, s.outputs.ids[i]) || plain_name(s.outputs.v[i].windows_name) != plain { continue }
                 let old = std.mem.replace(mut s.outputs.ids[i], id.clone())
                 for k in 0..s.order.len() { if s.order[k] == old { s.order[k] = id.clone() } }
-                for k in 0..CHANNELS { if (s.channels[k].output.clone() ?? "") == old { s.channels[k].output = .Some(id.clone()) } }
+                for k in 0..CHANNELS {
+                    if (s.channels[k].output.clone() ?? "") == old { s.channels[k].output = .Some(id.clone()) }
+                    if (s.channels[k].also.clone() ?? "") == old { s.channels[k].also = .Some(id.clone()) }
+                }
                 at = .Some(i)
             }
             let i = at ?? add(mut s.outputs, id, OutputCfg { profiles: [Profile { headphones: d.kind != .Display }] })
@@ -554,6 +569,13 @@ pub fn Settings.prefer(mut s: Settings, output: str) {
 pub fn Settings.strip(s: Settings, channel: u64) -> dsp.StripParams {
     let t = s.tune(channel)
     t.sound.params(t.eq_on, s.on_headphones(channel), s.level(channel))
+}
+
+/// What the second device of the duo channel gets: the same sound, made for that device.
+pub fn Settings.twin_strip(s: Settings) -> dsp.StripParams {
+    let t = s.tune(DUO)
+    let c = s.channels[DUO]
+    t.sound.params(t.eq_on, are_headphones(s, c.also), if c.also_muted { 0.0 } else { taper(c.also_volume) })
 }
 
 pub fn Settings.mic_params(s: Settings) -> dsp.MicParams {

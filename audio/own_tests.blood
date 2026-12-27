@@ -2,14 +2,22 @@
 namespace audio
 
 test "only our own are ours" {
-    assert(part_of("{1}.ROOT\\TIZBAS\\0000") == .Some(0) && part_of("{1}.Root\\Tizbas\\0004") == .Some(4))
-    for other in ["{1}.ROOT\\TIZBAS\\0005", "{1}.ROOT\\STEAMSTREAMINGSPEAKERS\\0000", "{1}.ROOT\\TIZBAS\\", ""] { assert(part_of(other) is .None) }
+    assert(part_of("{1}.ROOT\\TIZBAS\\0000") == .Some(0) && part_of("{1}.Root\\Tizbas\\0005") == .Some(5))
+    for other in ["{1}.ROOT\\TIZBAS\\0006", "{1}.ROOT\\STEAMSTREAMINGSPEAKERS\\0000", "{1}.ROOT\\TIZBAS\\", ""] { assert(part_of(other) is .None) }
     assert(part_of(place(3)) == .Some(3))
 }
 
 test "names say what is for others" {
     assert(label(0, true) == "BloodySonar - Gaming" && label(0, false) == "BloodySonar - Gaming (internal)")
     assert(label(4, true) == "BloodySonar - Microphone (internal)" && label(4, false) == "BloodySonar - Microphone")
+}
+
+test "every part has a name and a channel" {
+    assert(label(DUO_DEVICE, true) == "BloodySonar - Duo" && label(DUO_DEVICE, false) == "BloodySonar - Duo (internal)")
+    // the microphone came before the duo channel did
+    let channels: Vec<Option<u64>> = []
+    for part in 0..PARTS { channels.push(channel_of_part(part)) }
+    assert(channels == [Option<u64>.Some(0), .Some(1), .Some(2), .Some(3), .None, .Some(DUO)])
 }
 
 test "results survive the exit code" {

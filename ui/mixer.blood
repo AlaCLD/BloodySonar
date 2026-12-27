@@ -2,6 +2,10 @@
 namespace ui
 
 const VOLUME: Range = share(1.0)
+/// Columns narrower than this need every bit of their room.
+const TIGHT: f32 = 140.0
+
+priv fn inside(a: R) -> R { a.pad(if a.w < TIGHT { 10.0 } else { 14.0 }, 12.0) }
 
 fn mixer_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Win } {
     let l = m.lang
@@ -9,11 +13,17 @@ fn mixer_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Wi
     let top = a.top(34.0)
     let _ = a.top(12.0)
     let _ = ui.g.text(top, l.t("Mixer"), TITLE, ui.g.skin.ink, .Left)
-    if !m.s.channels[app.AUX].shown {
-        let text = l.t("Add a spare channel")
-        let w = ui.button_width(text, true)
-        ui.accent = ui.g.skin.channel[app.AUX]
-        if ui.button(id("add aux"), top.take_right(w), text, icons.PLUS, .Ghost) { m.s.channels[app.AUX].shown = true }
+    for (i, name) in [(app.AUX, "Add a spare channel"), (app.DUO, "Add a duo channel")] {
+        if m.s.channels[i].shown { continue }
+        let text = l.t(name)
+        let at = top.take_right(ui.button_width(text, true))
+        top.w -= 6.0
+        ui.accent = ui.g.skin.channel[i]
+        if ui.button(sub(4, "add", i), at, text, icons.PLUS, .Ghost) { m.s.channels[i].shown = true }
+        if i == app.DUO {
+            let over = ui.over(at)
+            ui.hint(at, over, l.t("One sound on two devices, for two people. Each has a volume of its own."))
+        }
     }
     let chat = m.s.channels[app.CHAT].shown
     let foot = a.take_bottom(if chat { 64.0 } else { 0.0 })
@@ -22,15 +32,23 @@ fn mixer_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Wi
     let shown = shown_channels(m)
     let n = (shown.len() + 2).to_f32()
     let gap: f32 = 12.0
-    let w = (a.w - gap * (n - 1.0)) / n
+    // two faders need more room than one
+    let extra: f32 = if m.s.channels[app.DUO].shown { 0.4 } else { 0.0 }
+    let w = (a.w - gap * (n - 1.0)) / (n + extra)
+    if w < TIGHT {
+        gap = 8.0
+        w = (a.w - gap * (n - 1.0)) / (n + extra)
+    }
     let foot_h = ((a.h - 140.0) * 0.42).clamp(96.0, 190.0)
     let cell = r(a.x, a.y, w, a.h)
     master(mut ui, mut m, mut v, cell, foot_h)
     for i in shown {
-        cell.x += w + gap
+        cell.x += cell.w + gap
+        cell.w = if i == app.DUO { w * (1.0 + extra) } else { w }
         column(mut ui, mut m, mut v, cell, i, foot_h)
     }
-    cell.x += w + gap
+    cell.x += cell.w + gap
+    cell.w = w
     mic_column(mut ui, mut m, mut v, cell, foot_h)
     if chat { chatmix(mut ui, mut m, foot) }
 }
@@ -41,8 +59,10 @@ priv fn column_title(mut ui: Ui, mut b: R, icon: str, name: str, me: u64) -> boo
     let hit = ui.act(me, line)
     let k = ui.glide(me, if hit.hover { 1.0 } else { 0.0 }, 20.0)
     ui.g.round(line.grow(3.0), 9.0, ui.g.skin.raised.a(k))
-    ui.g.icon(r(line.x + 4.0, line.y, 20.0, line.h), icon, ui.accent)
-    let _ = ui.g.text(r(line.x + 32.0, line.y, line.w - 36.0, line.h), name, HEAD, ui.g.skin.ink, .Left)
+    // where it is tight, the words matter more
+    let bare = !ui.g.fits(name, HEAD, line.w - 36.0) && ui.g.fits(name, HEAD, line.w)
+    if !bare { ui.g.icon(r(line.x + 4.0, line.y, 20.0, line.h), icon, ui.accent) }
+    let _ = ui.g.text(if bare { line } else { r(line.x + 32.0, line.y, line.w - 36.0, line.h) }, name, HEAD, ui.g.skin.ink, .Left)
     hit.clicked
 }
 
@@ -50,18 +70,23 @@ priv fn column_title(mut ui: Ui, mut b: R, icon: str, name: str, me: u64) -> boo
 priv fn fader_strip(mut ui: Ui, me: u64, all: R, mut value: f32, mut muted: bool, peaks: [f32; 2]) -> (bool, bool) needs { win.Win } {
     let l = ui.lang
     let a = all
-    let low = a.take_bottom(32.0)
+    // the number and the button next to each other, or one above the other
+    let slim = a.w < 84.0
+    let low = a.take_bottom(if slim { 66.0 } else { 32.0 })
+    let at = if slim { low.take_bottom(32.0) } else { low.take_right(34.0) }
+    low.h = 32.0
+    if !slim { low.w -= 6.0 }
     a.h -= 10.0
     let x = a.center().x
-    ui.g.fade = if muted { 0.45 } else { 1.0 }
+    let lit = ui.g.fade
+    ui.g.fade = if muted { lit * 0.45 } else { lit }
     let changed = ui.fader(sub(me, "fader", 0), r(x - 26.0, a.y, 34.0, a.h), mut value, VOLUME)
     ui.meter_up(sub(me, "meter", 0), r(x + 16.0, a.y + 5.5, 9.0, a.h - 11.0), peaks)
-    let n = low.left(low.w - 40.0)
-    if ui.number(sub(me, "level", 0), n, mut value, VOLUME, { v => percent(l, v) }) { changed = true }
-    ui.g.fade = 1.0
+    if ui.number(sub(me, "level", 0), low, mut value, VOLUME, { v => percent(l, v) }) { changed = true }
+    ui.g.fade = lit
     let keep = ui.accent
     if muted { ui.accent = ui.g.skin.bad }
-    let pressed = ui.icon_button(sub(me, "mute", 0), low.take_right(34.0).mid(34.0, 32.0), if muted { icons.MUTED } else { icons.VOLUME }, muted, if muted { l.t("Unmute") } else { l.t("Mute") })
+    let pressed = ui.icon_button(sub(me, "mute", 0), at.mid(34.0, 32.0), if muted { icons.MUTED } else { icons.VOLUME }, muted, if muted { l.t("Unmute") } else { l.t("Mute") })
     ui.accent = keep
     if pressed { muted = !muted }
     (changed, pressed)
@@ -78,7 +103,7 @@ priv fn master(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32) nee
     let l = m.lang
     ui.accent = ui.g.skin.device
     ui.card(a)
-    let b = a.pad(14.0, 12.0)
+    let b = inside(a)
     let out = m.s.now_output.clone()
     if column_title(mut ui, mut b, icons.HEADPHONES, l.t("Output"), id("go devices")) {
         v.device = if out is .Some(d) { .Some((true, d.clone())) } else { .None }
@@ -106,7 +131,7 @@ priv fn master(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32) nee
     let on = m.status.on
     let (peaks, delay, drops, awake) = m.hub({ h =>
         let drops: u32 = 0
-        for i in 0u64..4 { drops += h.chans[i].drops.get() }
+        for i in 0..audio.CHANNELS { drops += h.chans[i].drops.get() }
         let (peaks, awake) = ([0.0f32, 0.0f32], false)
         if outlet is .Some(i) {
             peaks = [h.outlets[i].left.take(), h.outlets[i].right.take()]
@@ -184,25 +209,42 @@ priv fn column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, i: u64, foot_h: 
             ui.drag = .None
         }
     }
-    let b = a.pad(14.0, 12.0)
-    if i == app.AUX {
+    let b = inside(a)
+    if i == app.AUX || i == app.DUO {
         let x = r(b.right() - 26.0, b.y + 3.0, 26.0, 26.0)
         b.w -= 28.0
-        let gone = ui.icon_button(id("hide aux"), x, icons.CLOSE, false, l.t("Remove this channel"))
+        let gone = ui.icon_button(sub(4, "hide", i), x, icons.CLOSE, false, l.t("Remove this channel"))
         if column_title(mut ui, mut b, CHANNEL_ICONS[i], channel_name(l, i), sub(4, "go", i)) { v.go(mut ui, .Channel(i)) }
         b.w += 28.0
         if gone {
-            m.s.channels[app.AUX].shown = false
+            m.s.channels[i].shown = false
             return
         }
     } else if column_title(mut ui, mut b, CHANNEL_ICONS[i], channel_name(l, i), sub(4, "go", i)) { v.go(mut ui, .Channel(i)) }
     preset_picker(mut ui, m, mut v, .Channel(i), b.top(32.0))
     let _ = b.top(6.0)
-    output_picker(mut ui, mut m, b.top(32.0), i)
+    if i == app.DUO { duo_pickers(mut ui, mut m, mut b) } else { output_picker(mut ui, mut m, b.top(32.0), i) }
     let _ = b.top(14.0)
 
     let foot = b.take_bottom(foot_h)
-    let _ = fader_strip(mut ui, sub(4, "strip", i), b, mut m.s.channels[i].volume, mut m.s.channels[i].muted, v.peaks[i])
+    if i == app.DUO {
+        let sides = b.columns([1.0, 1.0], 8.0)
+        for k in 0u64..2 {
+            let side = sides[k]
+            let _ = ui.g.text(side.top(18.0), ["1", "2"][k], STRONG, ui.g.skin.soft, .Center)
+            let _ = side.top(4.0)
+            if k == 0 {
+                let _ = fader_strip(mut ui, sub(4, "strip", i), side, mut m.s.channels[i].volume, mut m.s.channels[i].muted, v.peaks[i])
+            } else {
+                // without a second device there is nothing to turn
+                ui.g.fade = if second_device(m) is .Some(_) { 1.0 } else { 0.45 }
+                let _ = fader_strip(mut ui, id("second strip"), side, mut m.s.channels[i].also_volume, mut m.s.channels[i].also_muted, v.peaks[audio.TWIN])
+                ui.g.fade = 1.0
+            }
+        }
+    } else {
+        let _ = fader_strip(mut ui, sub(4, "strip", i), b, mut m.s.channels[i].volume, mut m.s.channels[i].muted, v.peaks[i])
+    }
 
     foot_line(mut ui, mut foot)
     // without a silent device of its own, a channel can't tell its programs apart
@@ -223,7 +265,7 @@ priv fn mic_column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, foot_h: f32)
     let l = m.lang
     ui.accent = ui.g.skin.mic
     ui.card(a)
-    let b = a.pad(14.0, 12.0)
+    let b = inside(a)
     if column_title(mut ui, mut b, icons.MIC, if b.w < 124.0 { l.t("Mic") } else { l.t("Microphone") }, id("go mic")) { v.go(mut ui, .Mic) }
     preset_picker(mut ui, m, mut v, .Mic, b.top(32.0))
     let _ = b.top(6.0)

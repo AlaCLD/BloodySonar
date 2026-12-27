@@ -19,6 +19,7 @@ fn channel_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R, i: u64) need
     ui.accent = ui.g.skin.channel[i]
     let spot = app.Spot.Channel(i)
     let on = title_or(m, m.s.output_of(i), "")
+    if i == app.DUO && on != "" && second_device(m) is .Some(b) { on = l.tf("{} and {}", [on, title_of(m, b)]) }
     let own = if m.s.output_at(i) is .Some(n) { !m.s.outputs.v[n].profile().tunes.v.is_empty() } else { false }
     let about = if on == "" { l.t("No output") } else if own { l.tf("Plays on {}, with sounds of its own", [on]) } else { l.tf("Plays on {}", [on]) }
     let _ = page_head(mut ui, mut m, mut v, spot, mut a, CHANNEL_ICONS[i], channel_name(l, i), about)
@@ -161,9 +162,49 @@ priv fn place_card(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win }
     ui.card(a)
     let b = a.pad(16.0, 14.0)
     let _ = card_title(mut ui, mut b, icons.VOLUME, m.lang.t("Output and programs"))
-    output_picker(mut ui, mut m, b.top(32.0), i)
-    let _ = b.top(12.0)
+    if i == app.DUO {
+        duo_pickers(mut ui, mut m, mut b)
+        let _ = b.top(8.0)
+    } else {
+        output_picker(mut ui, mut m, b.top(32.0), i)
+        let _ = b.top(12.0)
+    }
     programs(mut ui, mut m, b, i)
+}
+
+/// The second device of the duo channel, if it is one of its own.
+fn second_device(m: app.Model) -> Option<str> {
+    let b = m.s.channels[app.DUO].also.clone()?
+    if m.s.output_of(app.DUO) == .Some(b.clone()) { .None } else { .Some(b) }
+}
+
+/// Both devices of the duo channel, one below the other.
+fn duo_pickers(mut ui: Ui, mut m: app.Model, mut b: R) needs { win.Win } {
+    for name in ["1", "2"] {
+        let line = b.top(32.0)
+        if name == "1" { let _ = b.top(6.0) }
+        let _ = ui.g.text(line.left(18.0), name, STRONG, ui.g.skin.soft, .Left)
+        if name == "1" { output_picker(mut ui, mut m, line, app.DUO) } else { second_picker(mut ui, mut m, line) }
+    }
+}
+
+/// Where the duo channel is heard as well.
+priv fn second_picker(mut ui: Ui, mut m: app.Model, a: R) needs { win.Win } {
+    let l = m.lang
+    let now = m.s.channels[app.DUO].also.clone()
+    let first = m.s.output_of(app.DUO)
+    let me = id("second output")
+    let list = listenable(m)
+    list.retain({ d => first != .Some(d.id.clone()) })
+    let ask = l.t("Pick a second device")
+    if !ui.g.fits(ask, SMALL, a.w - 58.0) { ask = l.t("Choose") }
+    let text = if now is .None { ask } else if now == first { l.t("The same as 1") } else { title_or(m, now, "") }
+    if ui.picker(me, a, if now is .None { icons.PLUS } else { output_icon(m, now) }, text, SMALL) {
+        let menu: Vec<Item> = [Item { mark: now is .None, ..item(l.t("No second device")) }]
+        for d in list { menu.push(Item { icon: output_icon(m, .Some(d.id.clone())), mark: now == .Some(d.id.clone()), ..item(device_title(m, d)) }) }
+        ui.open_menu(me, a, menu)
+    }
+    if ui.picked(me) is .Some(n) { m.s.channels[app.DUO].also = if n >= 1 && n <= list.len() { .Some(list[n - 1].id.clone()) } else { .None } }
 }
 
 /// Where a channel is heard. Usually on the main output, whatever that is at the moment.
@@ -173,10 +214,12 @@ fn output_picker(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win } {
     let me = sub(5, "channel output", i)
     let list = listenable(m)
     let icon = output_icon(m, if own is .Some(_) { own.clone() } else { m.s.now_output.clone() })
-    if ui.picker(me, a, icon, title_or(m, own, l.t("Main output")), SMALL) {
+    let main = l.t("Main output")
+    if !ui.g.fits(main, SMALL, a.w - 20.0) { main = l.t("Main") }
+    if ui.picker(me, a, icon, title_or(m, own, main), SMALL) {
         let menu: Vec<Item> = [Item { icon: icons.VOLUME, note: title_or(m, m.s.now_output, ""), mark: own is .None, ..item(l.t("Main output")) }]
         for d in list { menu.push(Item { icon: output_icon(m, .Some(d.id.clone())), mark: own == .Some(d.id.clone()), ..item(device_title(m, d)) }) }
         ui.open_menu(me, a, menu)
     }
-    if ui.picked(me) is .Some(n) { m.s.channels[i].output = if n >= 1 && n <= list.len() { .Some(list[n - 1].id.clone()) } else { .None } }
+    if ui.picked(me) is .Some(n) { m.s.set_output(i, if n >= 1 && n <= list.len() { .Some(list[n - 1].id.clone()) } else { .None }) }
 }

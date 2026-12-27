@@ -28,11 +28,32 @@ fn with_own(mut m: app.Model, job: Option<audio.Job>) needs { win.Win } {
                 s.devices.push(audio.Device { id: if output { "t${i}true" } else { "t${i}false" }, name: "$label (BloodySonar Virtual Audio)", label, output, active: true, kind: .Own(i) })
             }
         }
-        s.sinks = [.Some("t0true"), .Some("t1true"), .Some("t2true"), .None]
+        s.sinks = [.Some("t0true"), .Some("t1true"), .Some("t2true"), .None, .None]
         s.cable = .Some(s.devices[s.devices.len() - 1].clone())
         m.s.forget_devices()
     }
     s.job = job
+    m.brain().pretend(s, [])
+    m.refresh()
+}
+
+/// Two people watch something together, or are about to.
+fn with_duo(mut m: app.Model, name: str) needs { win.Win } {
+    let s = app.demo_status()
+    m.s.channels[app.DUO].shown = true
+    s.sinks[app.DUO] = .Some("own duo")
+    if std.text.contains(name, "alone") {
+        // the most there can be in the smallest window
+        m.s.channels[app.AUX].shown = true
+        s.sinks[app.AUX] = .Some("own aux")
+        // names of programs may be cut, and this one counts as ours
+        s.apps.retain({ x => x.name != "System sounds" })
+    } else {
+        m.s.channels[app.DUO].also = .Some("headset")
+        m.s.channels[app.DUO].also_volume = 0.6
+        s.also = .Some("headset")
+        for i in 0..s.apps.len() { if s.apps[i].channel == app.MEDIA { s.apps[i].channel = app.DUO } }
+    }
     m.brain().pretend(s, [])
     m.refresh()
 }
@@ -62,13 +83,18 @@ fn prepare(shot: Shot, mut m: app.Model, mut v: View) needs { win.Win } {
         m.refresh()
         return
     }
+    if std.text.contains(n, "duo") {
+        if n == "options-own-duo" { with_own(mut m, .None) } else { with_duo(mut m, n) }
+        m.s.channels[app.DUO].shown = true
+        return
+    }
     if n == "options-own" || n == "mic-own" { with_own(mut m, .None) } else if n == "options-own-busy" { with_own(mut m, .Some(.Working(true))) } else if n == "game-band" {
         v.graph.selected = .Some(3)
     } else if n == "presets" { v.sheet = .Some(preset_sheet(.Channel(app.GAME), r(760.0, 74.0, 230.0, 34.0))) } else if n == "start" {
         m.s.power = false
         s.on = false
         s.sonar = true
-        s.sinks = [.Some("steam"), .Some("spdif"), .None, .None]
+        s.sinks = [.Some("steam"), .Some("spdif"), .None, .None, .None]
         m.brain().pretend(s, [])
         m.refresh()
     } else if n == "problem" {
@@ -80,7 +106,7 @@ fn prepare(shot: Shot, mut m: app.Model, mut v: View) needs { win.Win } {
     } else if n == "start-ready" {
         // the moment after Sonar was switched off
         s.on = false
-        s.sinks = [.Some("sg"), .Some("sc"), .Some("sm"), .Some("sa")]
+        s.sinks = [.Some("sg"), .Some("sc"), .Some("sm"), .Some("sa"), .None]
         for (id, name) in [("sg", "Gaming"), ("sc", "Chat"), ("sm", "Media"), ("sa", "Aux")] {
             let (label, maker) = ("SteelSeries Sonar - $name", "SteelSeries Sonar Virtual Audio Device")
             s.devices.push(audio.Device { id: id.clone(), name: "$label ($maker)", label, maker, output: true, active: id != "sa", kind: .Sonar })
@@ -107,11 +133,11 @@ fn pretend_sound(h: audio.Hub, part: [f32], soft: [f32], outlet: u64, n: u64) ne
     let now = win.now()
     let peak: f32 = 0.0
     for x in part { peak = peak.max(x.abs()) }
-    for i in 0u64..4 {
+    for i in 0..audio.CHANNELS {
         let _ = h.chans[i].taps.before.push(soft, now)
         let _ = h.chans[i].taps.after.push(part, now)
-        h.chans[i].left.raise(peak * [0.5f32, 0.2, 0.7, 0.0][i])
-        h.chans[i].right.raise(peak * [0.42f32, 0.21, 0.6, 0.0][i])
+        h.chans[i].left.raise(peak * [0.5f32, 0.2, 0.7, 0.0, 0.6, 0.25][i])
+        h.chans[i].right.raise(peak * [0.42f32, 0.21, 0.6, 0.0, 0.55, 0.23][i])
         h.chans[i].limited.raise(if n > 90 { 3.5 } else { 0.0 })
     }
     let _ = h.outlets[outlet].taps.before.push(soft, now)
@@ -229,6 +255,26 @@ test "pictures of our own devices" {
             Shot { name: "mic-own", page: .Mic }
             Shot { name: "device-mic", page: .Devices }
             Shot { name: "licences", page: .Options }
+        ])? == "")
+    } }
+}
+
+test "pictures of the duo channel" {
+    provide { std.Unsafe } { provide { win.Win } {
+        assert(take_shots([
+            Shot { name: "duo-mixer", page: .Mixer }
+            Shot { name: "duo", page: .Channel(app.DUO) }
+            Shot { name: "small-duo-mixer", page: .Mixer, small: true }
+            Shot { name: "small-duo", page: .Channel(app.DUO), small: true, end: true }
+            Shot { name: "small-duo-alone", page: .Mixer, small: true }
+            Shot { name: "options-own-duo", page: .Options }
+            Shot { name: "theme-dots-duo-mixer", page: .Mixer, theme: "dots" }
+            Shot { name: "theme-daylight-duo-mixer", page: .Mixer, theme: "daylight" }
+            Shot { name: "theme-forest-duo-mixer", page: .Mixer, theme: "forest" }
+            Shot { name: "theme-blood-duo-mixer", page: .Mixer, theme: "blood" }
+            Shot { name: "theme-dots-duo", page: .Channel(app.DUO), theme: "dots" }
+            Shot { name: "theme-dots-small-duo-mixer", page: .Mixer, small: true, theme: "dots" }
+            Shot { name: "theme-dots-small-duo-alone", page: .Mixer, small: true, theme: "dots" }
         ])? == "")
     } }
 }

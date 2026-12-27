@@ -79,7 +79,7 @@ fn wiring(s: Settings) -> Settings {
         w.outputs.ids.push(s.outputs.ids[i].clone())
         w.outputs.v.push(OutputCfg { windows_name: o.windows_name.clone(), auto: o.auto })
     }
-    for c in s.channels { w.channels.push(ChannelCfg { shown: c.shown, sink: c.sink.clone(), output: c.output.clone() }) }
+    for c in s.channels { w.channels.push(ChannelCfg { shown: c.shown, sink: c.sink.clone(), output: c.output.clone(), also: c.also.clone() }) }
     w
 }
 
@@ -125,7 +125,9 @@ pub fn Model.refresh(mut m: Model) needs { win.Win } {
                 m.warn(l.tf("Not used, because no sound comes through: {}", [names]))
             }
             .Own { add, trouble } => {
-                if add && trouble is .None | .Some(.NoMic) { m.s.forget_devices() }
+                if add && trouble is .None | .Some(.NoMic) {
+                    if m.status.kept.is_empty() { m.s.forget_devices() } else { m.s.channels[DUO].sink = .None }
+                }
                 match trouble {
                     .None => m.say(if add { l.t("The devices are there. Any program can pick them while BloodySonar is on.") } else { l.t("The devices are gone.") })
                     .Some(.Refused) => m.say(l.t("Windows got a no, so nothing was changed."))
@@ -373,6 +375,9 @@ priv fn Model.push(m: Model, all: bool) needs { win.Win } {
             if all || p != m.pushed.strip(i) { h.set_chan(i, p) }
             h.set_room(i, m.s.tune(i).sound.room())
         }
+        let p = m.s.twin_strip()
+        if all || p != m.pushed.twin_strip() { h.set_chan(audio.TWIN, p) }
+        h.set_room(audio.TWIN, m.s.tune(DUO).sound.room())
         let p = m.s.mic_params()
         if all || p != m.pushed.mic_params() { h.set_mic(p) }
     }

@@ -24,7 +24,7 @@ test "saves and loads everything" {
         s.now_input = some("mic")
         s.edit_voice() { mut v => v.sound.clean = 0.77 }
         s.outputs.ids.push("dac")
-        s.outputs.v.push(app.OutputCfg { profiles: [app.Profile { name: "IEM", preamp: -5.5, tunes: app.Tunes { v: [app.Tune {}, app.Tune {}, app.Tune {}, app.Tune {}] } }] })
+        s.outputs.v.push(app.OutputCfg { profiles: [app.Profile { name: "IEM", preamp: -5.5, tunes: app.Tunes { v: [app.Tune {}, app.Tune {}, app.Tune {}, app.Tune {}, app.Tune {}] } }] })
         s.apps.insert("spotify.exe", app.MEDIA)
         s.lang = .Some(.Tr)
         s.theme = "daylight"
@@ -160,11 +160,57 @@ test "reads the settings of the first version" {
         if !win.file_exists(p) { return }
         let text = win.read_text(p)?
         let s = std.json.decode<app.Settings>(text)?
+        // a file from before the duo channel gets one more, and nothing else is different
+        let old = s.clone()
+        old.sane()
+        assert(old.channels.len() == app.CHANNELS && old.channels.view_of()[0..s.channels.len()] == s.channels)
+        s.channels = old.channels.clone()
         assert(app.Settings.load(p) == s)
         // for a closer look from outside
         let copy = win.variable("TIZBAS_COPY")
         if copy.len() > 0 { win.write_file(copy, std.bytes.of_str(std.json.format_pretty(std.json.encode(s))?))? }
     } }
+}
+
+test "settings from before there was a duo channel" {
+    let s = std.json.decode<app.Settings>("{\"channels\":[{},{\"volume\":0.5},{},{\"shown\":true}]}")?
+    s.sane()
+    assert(s.channels.len() == app.CHANNELS && s.channels[1].volume == 0.5 && s.channels[app.AUX].shown)
+    assert(!s.channels[app.DUO].shown && s.channels[app.DUO].also is .None && s.channels[app.DUO].also_volume == 1.0)
+    // neither is anything missing where a profile has channel sounds of its own
+    let s = std.json.decode<app.Settings>("{\"order\":[\"x\"],\"outputs\":{\"x\":{\"profiles\":[{\"tunes\":[{},{},{\"eq_on\":false},{}]},{}]}}}")?
+    s.sane()
+    let tunes = s.outputs.v[0].profiles[0].tunes.v.clone()
+    assert(tunes.len() == app.CHANNELS && !tunes[app.MEDIA].eq_on && s.tune(app.DUO) == app.Tune {})
+    assert(s.outputs.v[0].profiles[1].tunes.v.is_empty())
+    // nobody had one of the first four hidden by surprise either
+    for i in 0..app.AUX { assert(s.channels[i].shown) }
+}
+
+test "the two devices of the duo channel" {
+    let s = app.Settings { order: ["a"] }
+    s.channels[app.DUO].also = some("b")
+    s.channels[app.DUO].volume = 0.8
+    s.channels[app.DUO].also_volume = 0.3
+    let (one, two) = (s.strip(app.DUO).volume, s.twin_strip().volume)
+    assert(one > two && two > 0.0)
+    s.channels[app.DUO].also_muted = true
+    assert(s.strip(app.DUO).volume == one && s.twin_strip().volume == 0.0)
+    // whoever picks the other one's device changes places
+    s.set_output(app.DUO, some("c"))
+    s.set_output(app.DUO, some("b"))
+    assert(s.channels[app.DUO].output == some("b") && s.channels[app.DUO].also == some("c"))
+    // for the other channels it is simply theirs
+    s.set_output(app.CHAT, some("c"))
+    assert(s.channels[app.CHAT].output == some("c") && s.channels[app.DUO].also == some("c"))
+}
+
+test "the second device on another port" {
+    let s = app.Settings {}
+    s.meet([device("port1", "Headphones (Second)", .Headphones, true)], [])
+    s.channels[app.DUO].also = some("port1")
+    s.meet([device("port2", "Headphones (2- Second)", .Headphones, true)], [])
+    assert(s.channels[app.DUO].also == some("port2"))
 }
 
 test "settings from before there were themes" {
