@@ -3,7 +3,7 @@
 A free equalizer, mixer and microphone processor for everything Windows plays, in one 7 MB program with no driver of its own and no installer, written in [Blood](https://github.com/anomalyco/blood).
 
 - **Mixer** with Game, Chat and Media, plus a spare channel. Each has its own equalizer, preset, volume and output. ChatMix fades between the game and the voices.
-- **Duo**, a channel that is heard on two devices at once, for two people with a pair of headphones each. The same programs, equalizer and preset, but a volume and a mute button for each of them. *Add a duo channel* in the mixer brings it up.
+- **Duo**, a channel that is heard on two devices at once, for two people with a pair of headphones each. Both hear the same programs, but each device has its own volume, equalizer, preset, spatial sound and smart volume. *Add a duo channel* in the mixer brings it up, and the switch at the top of its page goes from one device to the other.
 - **Equalizer** with up to 20 bands per channel (bell, shelves, cuts, notch), drawn over the live spectrum. Quick knobs for bass, mids and treble. A/B comparison, undo, and a preamp from **-30 to +30 dB**. When a boost asks for more room than there is, the boost gives way instead of the voices, and a limiter keeps the rest from distorting. Both let go slowly while a sound dies away, so that the room behind it isn't pumped up into a reverb, and not at all between the waves of deep bass.
 - **Device profiles**. Every output has its own correction equalizer and preamp on top of the channels, and they switch by themselves when the output changes or is plugged in. One device can hold several profiles, for example one for each pair of headphones on the same DAC, and a profile can bring its own set of channel sounds.
 - **Microphone** with DeepFilterNet 3 noise removal, noise gate, compressor, low cut, equalizer and preamp. Every microphone remembers its own settings.
@@ -14,7 +14,8 @@ A free equalizer, mixer and microphone processor for everything Windows plays, i
 
 ![The equalizer of the game channel](docs/equalizer.png)
 
-![The mixer with the duo channel, which plays on two devices at once](docs/duo.png)
+| ![The mixer with the duo channel, which plays on two devices at once](docs/duo.png) | ![The equalizer of the second device](docs/duo-second.png) |
+| --- | --- |
 
 | ![Mixer](docs/mixer.png) | ![Microphone](docs/microphone.png) |
 | --- | --- |

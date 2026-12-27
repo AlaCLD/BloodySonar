@@ -51,6 +51,8 @@ fn with_duo(mut m: app.Model, name: str) needs { win.Win } {
     } else {
         m.s.channels[app.DUO].also = .Some("headset")
         m.s.channels[app.DUO].also_volume = 0.6
+        m.s.channels[app.DUO].tune = m.s.channels[app.GAME].tune.clone()
+        m.s.channels[app.DUO].also_tune = .Some(m.s.channels[app.MEDIA].tune.clone())
         s.also = .Some("headset")
         for i in 0..s.apps.len() { if s.apps[i].channel == app.MEDIA { s.apps[i].channel = app.DUO } }
     }
@@ -182,6 +184,7 @@ fn take_shots(shots: [Shot]) -> str needs { win.Win } fails { win.Fault } {
             v.visible = true
             ui.io.dt = 1.0 / 60.0
             prepare(x, mut m, mut v)
+            v.second = std.text.contains(x.name, "second")
             if m.status.meters.is_empty() {
                 // `prepare` starts from the plain status
                 m.status.meters = ["dac"]
@@ -265,14 +268,16 @@ test "pictures of the duo channel" {
             Shot { name: "duo-mixer", page: .Mixer }
             Shot { name: "duo", page: .Channel(app.DUO) }
             Shot { name: "small-duo-mixer", page: .Mixer, small: true }
-            Shot { name: "small-duo", page: .Channel(app.DUO), small: true, end: true }
+            Shot { name: "duo-second", page: .Channel(app.DUO) }
+            Shot { name: "small-duo", page: .Channel(app.DUO), small: true }
             Shot { name: "small-duo-alone", page: .Mixer, small: true }
             Shot { name: "options-own-duo", page: .Options }
             Shot { name: "theme-dots-duo-mixer", page: .Mixer, theme: "dots" }
             Shot { name: "theme-daylight-duo-mixer", page: .Mixer, theme: "daylight" }
             Shot { name: "theme-forest-duo-mixer", page: .Mixer, theme: "forest" }
             Shot { name: "theme-blood-duo-mixer", page: .Mixer, theme: "blood" }
-            Shot { name: "theme-dots-duo", page: .Channel(app.DUO), theme: "dots" }
+            Shot { name: "theme-dots-duo-second", page: .Channel(app.DUO), theme: "dots" }
+            Shot { name: "theme-dots-small-duo", page: .Channel(app.DUO), small: true, theme: "dots" }
             Shot { name: "theme-dots-small-duo-mixer", page: .Mixer, small: true, theme: "dots" }
             Shot { name: "theme-dots-small-duo-alone", page: .Mixer, small: true, theme: "dots" }
         ])? == "")

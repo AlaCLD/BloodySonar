@@ -22,7 +22,7 @@ fn mixer_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R) needs { win.Wi
         if ui.button(sub(4, "add", i), at, text, icons.PLUS, .Ghost) { m.s.channels[i].shown = true }
         if i == app.DUO {
             let over = ui.over(at)
-            ui.hint(at, over, l.t("One sound on two devices, for two people. Each has a volume of its own."))
+            ui.hint(at, over, l.t("One sound on two devices, for two people. Each has a volume and an equalizer of its own."))
         }
     }
     let chat = m.s.channels[app.CHAT].shown
@@ -221,10 +221,16 @@ priv fn column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, i: u64, foot_h: 
             return
         }
     } else if column_title(mut ui, mut b, CHANNEL_ICONS[i], channel_name(l, i), sub(4, "go", i)) { v.go(mut ui, .Channel(i)) }
-    preset_picker(mut ui, m, mut v, .Channel(i), b.top(32.0))
-    let _ = b.top(6.0)
-    if i == app.DUO { duo_pickers(mut ui, mut m, mut b) } else { output_picker(mut ui, mut m, b.top(32.0), i) }
-    let _ = b.top(14.0)
+    if i == app.DUO {
+        // each device has a preset of its own, over its volume
+        duo_pickers(mut ui, mut m, mut b)
+        let _ = b.top(10.0)
+    } else {
+        preset_picker(mut ui, m, mut v, .Channel(i), b.top(32.0))
+        let _ = b.top(6.0)
+        output_picker(mut ui, mut m, b.top(32.0), i)
+        let _ = b.top(14.0)
+    }
 
     let foot = b.take_bottom(foot_h)
     if i == app.DUO {
@@ -232,16 +238,17 @@ priv fn column(mut ui: Ui, mut m: app.Model, mut v: View, a: R, i: u64, foot_h: 
         for k in 0u64..2 {
             let side = sides[k]
             let _ = ui.g.text(side.top(18.0), ["1", "2"][k], STRONG, ui.g.skin.soft, .Center)
-            let _ = side.top(4.0)
+            // without a second device there is nothing to turn
+            ui.g.fade = if k == 0 || second_device(m) is .Some(_) { 1.0 } else { 0.45 }
+            preset_picker(mut ui, m, mut v, .Channel(if k == 0 { app.DUO } else { app.TWIN }), side.top(30.0))
+            let _ = side.top(12.0)
             if k == 0 {
                 let _ = fader_strip(mut ui, sub(4, "strip", i), side, mut m.s.channels[i].volume, mut m.s.channels[i].muted, v.peaks[i])
             } else {
-                // without a second device there is nothing to turn
-                ui.g.fade = if second_device(m) is .Some(_) { 1.0 } else { 0.45 }
                 let _ = fader_strip(mut ui, id("second strip"), side, mut m.s.channels[i].also_volume, mut m.s.channels[i].also_muted, v.peaks[audio.TWIN])
-                ui.g.fade = 1.0
             }
         }
+        ui.g.fade = 1.0
     } else {
         let _ = fader_strip(mut ui, sub(4, "strip", i), b, mut m.s.channels[i].volume, mut m.s.channels[i].muted, v.peaks[i])
     }

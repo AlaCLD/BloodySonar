@@ -17,6 +17,8 @@ pub struct View {
     pub wish: Option<Wish> = .None
     /// A name being changed: whose it is, and the text so far.
     rename: Option<(str, str)> = .None
+    /// The page of the duo channel shows the sound of its second device.
+    pub second: bool = false
     /// The highest samples of every channel since the last frame.
     peaks: [[f32; 2]; 6] = [[0.0; 2]; 6]
     /// Windows has the driver for devices of our own, and Sonar has left presets. Looked up once in a while.
@@ -42,7 +44,7 @@ pub enum Wish {
 
 pub const CHANNEL_ICONS: [str; 5] = [icons.GAME, icons.CHAT, icons.MEDIA, icons.AUX, icons.DUO]
 
-pub fn channel_name(l: app.Lang, i: u64) -> str { l.t(["Game", "Chat", "Media", "Aux", "Duo"][i]) }
+pub fn channel_name(l: app.Lang, i: u64) -> str { l.t(["Game", "Chat", "Media", "Aux", "Duo", "Duo"][i]) }
 
 pub fn device_icon(k: audio.Kind) -> str {
     match k {
@@ -65,10 +67,13 @@ pub fn View.go(mut v: View, mut ui: Ui, page: Page) {
     ui.scroll_to_top(id("page"))
 }
 
+/// Whose sound a channel's page shows.
+fn View.ear(v: View, i: u64) -> u64 { if i == app.DUO && v.second { app.TWIN } else { i } }
+
 /// What Ctrl+Z works on.
 pub fn View.spot(v: View, m: app.Model) -> Option<app.Spot> {
     match v.page {
-        .Channel(i) => .Some(.Channel(i))
+        .Channel(i) => .Some(.Channel(v.ear(i)))
         .Mic => if m.s.now_input is .Some(_) { Option.Some(app.Spot.Mic) } else { .None }
         .Devices => if v.device is .Some((out, dev)) && out { Option.Some(app.Spot.Output(dev.clone())) } else { .None }
         _ => .None
@@ -119,9 +124,10 @@ priv fn peaks_of(h: audio.Hub) -> [[f32; 2]; 6] {
 /// Tells the audio side what is being looked at. Pictures nobody sees are not worth any work.
 pub fn look_at(mut m: app.Model, v: View) needs { win.Win } {
     let shown: Option<u64> = if v.visible && v.page == .Devices && v.device is .Some((out, dev)) && out { m.status.meter(.Some(dev.clone())) } else { .None }
+    let ear: Option<u64> = if v.visible && v.page is .Channel(i) { .Some(v.ear(i)) } else { .None }
     let mic_page = v.visible && v.page == .Mic
     let hear_test = m.hub({ h =>
-        for i in 0..app.CHANNELS { h.chans[i].watched.set(v.visible && v.page == .Channel(i)) }
+        for i in 0..audio.CHANNELS { h.chans[i].watched.set(ear == .Some(i)) }
         for i in 0..h.outlets.len() { h.outlets[i].watched.set(shown == .Some(i)) }
         h.mic.watched.set(mic_page)
         if !mic_page && h.mic_test() != .Off { h.set_mic_test(.Off) }
@@ -632,7 +638,7 @@ fn load_preset(mut m: app.Model, spot: app.Spot, key: str) {
 fn preset_picker(mut ui: Ui, m: app.Model, mut v: View, spot: app.Spot, a: R) needs { win.Win } {
     let (name, changed) = preset_of(m, spot)
     let me = sub(2, "preset", if spot is .Channel(i) { i } else { 99 })
-    if ui.picker(me, a, icons.LEVEL, if changed { m.lang.tf("{} (changed)", [name]) } else { name }, BODY) { v.sheet = .Some(preset_sheet(spot, a)) }
+    if ui.picker(me, a, icons.LEVEL, if changed { m.lang.tf("{} (changed)", [name]) } else { name }, if a.w < 100.0 { SMALL } else { BODY }) { v.sheet = .Some(preset_sheet(spot, a)) }
 }
 
 /// Preset, history and everything else that goes for the whole page. Returns the room for a title.

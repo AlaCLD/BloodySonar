@@ -192,17 +192,61 @@ test "the two devices of the duo channel" {
     s.channels[app.DUO].also = some("b")
     s.channels[app.DUO].volume = 0.8
     s.channels[app.DUO].also_volume = 0.3
-    let (one, two) = (s.strip(app.DUO).volume, s.twin_strip().volume)
+    let (one, two) = (s.strip(app.DUO).volume, s.strip(app.TWIN).volume)
     assert(one > two && two > 0.0)
     s.channels[app.DUO].also_muted = true
-    assert(s.strip(app.DUO).volume == one && s.twin_strip().volume == 0.0)
-    // whoever picks the other one's device changes places
-    s.set_output(app.DUO, some("c"))
-    s.set_output(app.DUO, some("b"))
+    assert(s.strip(app.DUO).volume == one && s.strip(app.TWIN).volume == 0.0)
+    // whoever picks the other one's device changes places, and everyone keeps their own sound
+    assert(!s.set_output(app.DUO, some("c")))
+    s.edit_tune(app.TWIN) { mut t => t.sound.preamp = 2.0 }
+    let (one, two) = (s.strip(app.DUO), s.strip(app.TWIN))
+    assert(s.set_output(app.DUO, some("b")))
     assert(s.channels[app.DUO].output == some("b") && s.channels[app.DUO].also == some("c"))
+    assert(s.strip(app.DUO) == two && s.strip(app.TWIN) == one && one != two)
+    // choosing the same one again is nothing new
+    assert(!s.set_output(app.DUO, some("b")) && s.strip(app.DUO) == two)
     // for the other channels it is simply theirs
-    s.set_output(app.CHAT, some("c"))
+    assert(!s.set_output(app.CHAT, some("c")))
     assert(s.channels[app.CHAT].output == some("c") && s.channels[app.DUO].also == some("c"))
+}
+
+test "each device of the duo channel has a sound of its own" {
+    let s = app.Settings { now_output: some("a") }
+    s.meet([device("a", "Headphones (A)", .Headphones, true), device("b", "Headphones (B)", .Headphones, true)], [])
+    s.channels[app.DUO].also = some("b")
+    s.edit_tune(app.DUO) { mut t => t.sound.preamp = 3.0 }
+    s.edit_tune(app.TWIN) { mut t => t.sound.preamp = -7.0 }
+    assert(s.strip(app.DUO).eq.preamp == 3.0 && s.strip(app.TWIN).eq.preamp == -7.0)
+    // speakers are speakers, whatever the other one is
+    s.outputs.v[1].profiles[0].headphones = false
+    assert(s.on_headphones(app.DUO) && !s.on_headphones(app.TWIN))
+    // a profile that starts to bring its own sounds starts with what is heard on that device
+    s.set_own_tunes(1, true)
+    assert(s.tune(app.TWIN).sound.preamp == -7.0)
+    s.edit_tune(app.TWIN) { mut t => t.sound.preamp = 1.0 }
+    assert(s.tune(app.TWIN).sound.preamp == 1.0 && s.tune(app.DUO).sound.preamp == 3.0)
+    s.set_own_tunes(1, false)
+    assert(s.tune(app.TWIN).sound.preamp == -7.0)
+    s.set_own_tunes(0, true)
+    s.edit_tune(app.DUO) { mut t => t.sound.preamp = 5.0 }
+    assert(s.tune(app.DUO).sound.preamp == 5.0 && s.tune(app.TWIN).sound.preamp == -7.0)
+    // all of it survives the file
+    assert(std.json.decode<app.Settings>(std.json.encode(s))? == s)
+}
+
+/// There both devices had the same sound, and nobody should hear a difference after the update.
+test "the duo channel of version 2.4.0" {
+    let s = std.json.decode<app.Settings>("{\"channels\":[{},{},{},{},{\"shown\":true,\"also\":\"b\",\"tune\":{\"sound\":{\"preamp\":4},\"preset\":\"Mine\"}}]}")?
+    s.sane()
+    assert(s.tune(app.TWIN) == s.tune(app.DUO) && s.tune(app.TWIN).sound.preamp == 4.0)
+    // the same where the profile of the first device brings the sound, even if the file is damaged
+    let p = std.json.decode<app.Settings>("{\"now_output\":\"a\",\"channels\":[{},{},{},{},{}],\"outputs\":{\"a\":{\"current\":7,\"profiles\":[{\"tunes\":[{},{},{},{},{\"sound\":{\"preamp\":-5}}]}]}}}")?
+    p.sane()
+    assert(p.outputs.v[0].current == 0 && p.tune(app.DUO).sound.preamp == -5.0 && p.tune(app.TWIN).sound.preamp == -5.0)
+    // from now on they go their own ways
+    s.edit_tune(app.DUO) { mut t => t.sound.preamp = 9.0 }
+    s.sane()
+    assert(s.tune(app.TWIN).sound.preamp == 4.0)
 }
 
 test "the second device on another port" {

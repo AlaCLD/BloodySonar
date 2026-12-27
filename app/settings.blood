@@ -12,6 +12,8 @@ pub const CHAT: u64 = 1
 pub const MEDIA: u64 = 2
 pub const AUX: u64 = 3
 pub const DUO: u64 = 4
+/// Not a channel of its own: the sound of the duo channel on its second device.
+pub const TWIN: u64 = 5
 
 /// The three tone knobs, dB. A type of its own because arrays can't be stored as they are.
 @derive(Copy, std.Eq, Show)
@@ -269,10 +271,12 @@ pub struct ChannelCfg {
     pub muted: bool = false
     /// Used unless the device profile brings its own.
     pub tune: Tune = Tune {}
-    /// The second device of the duo channel. It has a volume of its own.
+    /// The second device of the duo channel. It has a volume and a sound of its own.
     pub also: Option<str> = .None
     pub also_volume: f32 = 1.0
     pub also_muted: bool = false
+    /// None in files of version 2.4.0, where both devices had the same one.
+    pub also_tune: Option<Tune> = .None
 }
 
 /// What belongs to one output: its names, and a profile for each thing that gets plugged into it.
@@ -376,7 +380,7 @@ pub struct Settings {
     /// Device profiles, by device id.
     pub outputs: Shelf<OutputCfg> = Shelf {}
     pub inputs: Shelf<InputCfg> = Shelf {}
-    pub channels: Vec<ChannelCfg> = [ChannelCfg {}, ChannelCfg {}, ChannelCfg {}, ChannelCfg { shown: false }, ChannelCfg { shown: false }]
+    pub channels: Vec<ChannelCfg> = [ChannelCfg {}, ChannelCfg {}, ChannelCfg {}, ChannelCfg { shown: false }, ChannelCfg { shown: false, also_tune: .Some(Tune {}) }]
     pub mic: MicCfg = MicCfg {}
     /// -1 is only game, 1 is only chat.
     pub chatmix: f32 = 0.0
@@ -426,6 +430,10 @@ pub fn Settings.sane(mut s: Settings) {
     s.mic.volume = fix(s.mic.volume, 0.0, 1.0, 1.0)
     s.mic.listen = false
     for k in 0..s.outputs.v.len() { s.outputs.v[k].sane() }
+    // looks into the profiles, so they have to be in order
+    let twin = s.channels[DUO].also_tune.clone() ?? s.tune(DUO)
+    twin.sound.sane()
+    s.channels[DUO].also_tune = .Some(twin)
     for k in 0..s.inputs.v.len() { s.inputs.v[k].tune.sound.sane() }
     s.chatmix = fix(s.chatmix, -1.0, 1.0, 0.0)
     s.apps.retain { _, c => c < CHANNELS }
@@ -459,6 +467,7 @@ pub fn Settings.how_late(s: Settings) -> audio.Latency {
 
 /// The level a channel ends up at, everything included.
 pub fn Settings.level(s: Settings, channel: u64) -> f32 {
+    if channel == TWIN { return if s.channels[DUO].also_muted { 0.0 } else { taper(s.channels[DUO].also_volume) } }
     if s.channels[channel].muted { return 0.0 }
     let mix: f32 = if channel == GAME { 1.0 - s.chatmix.max(0.0) } else if channel == CHAT { 1.0 + s.chatmix.min(0.0) } else { 1.0 }
     taper(s.channels[channel].volume) * taper(mix)
@@ -466,6 +475,7 @@ pub fn Settings.level(s: Settings, channel: u64) -> f32 {
 
 /// The device a channel is heard on.
 pub fn Settings.output_of(s: Settings, channel: u64) -> Option<str> {
+    if channel == TWIN { return s.channels[DUO].also.clone() }
     if s.channels[channel].output is .Some(_) { s.channels[channel].output.clone() } else { s.now_output.clone() }
 }
 
@@ -473,14 +483,21 @@ pub fn Settings.output_of(s: Settings, channel: u64) -> Option<str> {
 pub fn Settings.output_at(s: Settings, channel: u64) -> Option<u64> { s.outputs.find(s.output_of(channel)) }
 
 /// Whether what plays in a channel is heard on headphones.
-pub fn Settings.on_headphones(s: Settings, channel: u64) -> bool { are_headphones(s, s.output_of(channel)) }
-priv fn are_headphones(s: Settings, id: Option<str>) -> bool { if s.outputs.find(id) is .Some(i) { s.outputs.v[i].profile().headphones } else { true } }
+pub fn Settings.on_headphones(s: Settings, channel: u64) -> bool { if s.output_at(channel) is .Some(i) { s.outputs.v[i].profile().headphones } else { true } }
 
-/// Hears a channel on another device. If that is the second one of the duo channel, the two change places.
-pub fn Settings.set_output(mut s: Settings, channel: u64, to: Option<str>) {
+/// Hears a channel on another device. If that is the second one of the duo channel, the two change places
+/// and take their sound and volume along. Says whether that happened.
+fn Settings.set_output(mut s: Settings, channel: u64, to: Option<str>) -> bool {
     let was = s.output_of(channel)
     s.channels[channel].output = to.clone()
-    if channel == DUO && s.channels[DUO].also is .Some(_) && s.channels[DUO].also == s.output_of(DUO) { s.channels[DUO].also = was }
+    let now = s.output_of(channel)
+    if channel != DUO || was == now || s.channels[DUO].also is .None || s.channels[DUO].also != now { return false }
+    let (one, two) = (s.channels[DUO].clone(), s.general_tune(TWIN))
+    s.channels[DUO] = ChannelCfg {
+        tune: two, volume: one.also_volume, muted: one.also_muted,
+        also: was, also_tune: .Some(one.tune.clone()), also_volume: one.volume, also_muted: one.muted, ..one
+    }
+    true
 }
 
 /// The device whose profile has a sound of its own for a channel.
@@ -489,16 +506,29 @@ priv fn own_place(s: Settings, channel: u64) -> Option<u64> {
     if s.outputs.v[i].profile().tunes.v.is_empty() { .None } else { .Some(i) }
 }
 
+/// Where a device profile keeps the sound for a channel. Every device has one for the duo channel, whether it
+/// is the first or the second one there.
+fn tune_at(channel: u64) -> u64 { if channel == TWIN { DUO } else { channel } }
+
+/// The sound of a channel where no device profile brings its own.
+fn Settings.general_tune(s: Settings, channel: u64) -> Tune {
+    if channel == TWIN { s.channels[DUO].also_tune.clone() ?? s.channels[DUO].tune.clone() } else { s.channels[channel].tune.clone() }
+}
+
 /// The sound of a channel: the device profile's own one if it has them, else the general one.
 pub fn Settings.tune(s: Settings, channel: u64) -> Tune {
-    let i = own_place(s, channel) ?? return s.channels[channel].tune.clone()
-    s.outputs.v[i].profiles[s.outputs.v[i].current].tunes.v[channel].clone()
+    let i = own_place(s, channel) ?? return s.general_tune(channel)
+    s.outputs.v[i].profiles[s.outputs.v[i].current].tunes.v[tune_at(channel)].clone()
 }
 
 pub fn Settings.edit_tune(mut s: Settings, channel: u64, how: |mut Tune| -> ()) {
     match own_place(s, channel) {
-        .Some(i) => how(mut s.outputs.v[i].profiles[s.outputs.v[i].current].tunes.v[channel]),
-        .None => how(mut s.channels[channel].tune),
+        .Some(i) => how(mut s.outputs.v[i].profiles[s.outputs.v[i].current].tunes.v[tune_at(channel)]),
+        .None => if channel == TWIN {
+            let t = s.general_tune(TWIN)
+            how(mut t)
+            s.channels[DUO].also_tune = .Some(t)
+        } else { how(mut s.channels[channel].tune) },
     }
 }
 
@@ -507,7 +537,12 @@ pub fn Settings.set_own_tunes(mut s: Settings, at: u64, own: bool) {
     let now = s.outputs.v[at].current
     if own == !s.outputs.v[at].profiles[now].tunes.v.is_empty() { return }
     let tunes: Vec<Tune> = []
-    if own { for c in s.channels { tunes.push(c.tune.clone()) } }
+    if own {
+        for i in 0..CHANNELS {
+            let second = i == DUO && s.output_at(TWIN) == .Some(at) && s.output_at(DUO) != .Some(at)
+            tunes.push(s.general_tune(if second { TWIN } else { i }))
+        }
+    }
     s.outputs.v[at].profiles[now].tunes.v = tunes
 }
 
@@ -569,13 +604,6 @@ pub fn Settings.prefer(mut s: Settings, output: str) {
 pub fn Settings.strip(s: Settings, channel: u64) -> dsp.StripParams {
     let t = s.tune(channel)
     t.sound.params(t.eq_on, s.on_headphones(channel), s.level(channel))
-}
-
-/// What the second device of the duo channel gets: the same sound, made for that device.
-pub fn Settings.twin_strip(s: Settings) -> dsp.StripParams {
-    let t = s.tune(DUO)
-    let c = s.channels[DUO]
-    t.sound.params(t.eq_on, are_headphones(s, c.also), if c.also_muted { 0.0 } else { taper(c.also_volume) })
 }
 
 pub fn Settings.mic_params(s: Settings) -> dsp.MicParams {

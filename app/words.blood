@@ -2,7 +2,7 @@
 /// Sorted by the English text.
 namespace app
 
-pub const WORDS: [(str, str); 292] = [
+pub const WORDS: [(str, str); 296] = [
     ("+{} more", "+{} tane daha"),
     ("20 to 35 ms on top of what a program already has, depending on the devices. For fast games; may crackle when the processor is very busy.", "Programın kendi gecikmesine aygıtlara göre 20-35 ms ekler. Hızlı oyunlar için; işlemci çok meşgulken çıtırtı olabilir."),
     ("35 to 45 ms. The right choice for almost everybody.", "35-45 ms. Hemen herkes için doğru seçim."),
@@ -44,6 +44,7 @@ pub const WORDS: [(str, str); 292] = [
     ("BloodySonar {} did not start on this PC, so the old version stayed.", "BloodySonar {} bu bilgisayarda açılmadı, bu yüzden eski sürüm kaldı."),
     ("BloodySonar {} is ready.", "BloodySonar {} hazır."),
     ("BloodySonar {} is ready. It is installed at the next start.", "BloodySonar {} hazır. Bir sonraki açılışta kurulacak."),
+    ("Both devices sound the same now", "İki aygıt artık aynı sesi veriyor"),
     ("Bring over from Sonar", "Sonar'dan aktar"),
     ("Built in", "Hazır ayarlar"),
     ("By hand", "Elle"),
@@ -55,6 +56,8 @@ pub const WORDS: [(str, str); 292] = [
     ("Compare two versions. B starts as a copy of A.", "İki sürümü karşılaştır. B, A'nın kopyası olarak başlar."),
     ("Compressor", "Kompresör"),
     ("Copy equalizer", "Ekolayzırı kopyala"),
+    ("Copy from 1", "1 numaradan kopyala"),
+    ("Copy from 2", "2 numaradan kopyala"),
     ("Correction from a measurement", "Ölçümden düzeltme"),
     ("Cut rumble", "Uğultuyu kes"),
     ("Daylight", "Gün ışığı"),
@@ -158,7 +161,7 @@ pub const WORDS: [(str, str); 292] = [
     ("On", "Açık"),
     ("Once a day BloodySonar asks GitHub for the latest version, and sends nothing else. A new one is installed when BloodySonar starts the next time, never while you are listening.", "BloodySonar günde bir kez GitHub'a en son sürümü sorar, başka hiçbir şey göndermez. Yeni sürüm sen dinlerken değil, BloodySonar bir sonraki açılışında kurulur."),
     ("One moment…", "Bir saniye…"),
-    ("One sound on two devices, for two people. Each has a volume of its own.", "İki kişi için aynı ses iki aygıtta birden. Her birinin ses düzeyi ayrı."),
+    ("One sound on two devices, for two people. Each has a volume and an equalizer of its own.", "İki kişi için aynı ses iki aygıtta birden. Her birinin ses düzeyi ve ekolayzırı ayrı."),
     ("One tone from the lowest to the highest", "En pesten en tize kayan tek ton"),
     ("Open BloodySonar", "BloodySonar'ı aç"),
     ("Open its settings", "Ayarlarını aç"),
@@ -234,6 +237,7 @@ pub const WORDS: [(str, str); 292] = [
     ("Switch to it as soon as it is plugged in", "Takılınca hemen buna geç"),
     ("Switched off in Windows", "Windows'ta devre dışı"),
     ("System sounds", "Sistem sesleri"),
+    ("Takes over the equalizer, the preset and the effects", "Ekolayzır, ön ayar ve efektleri alır"),
     ("Test", "Dene"),
     ("That did not work. The log in the settings folder says why.", "Olmadı. Nedeni ayar klasöründeki günlükte yazıyor."),
     ("The devices are gone.", "Aygıtlar kaldırıldı."),

@@ -17,12 +17,15 @@ fn channel_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R, i: u64) need
     let l = m.lang
     let a = page
     ui.accent = ui.g.skin.channel[i]
-    let spot = app.Spot.Channel(i)
+    // the duo channel sounds different on each of its devices
+    let ear = v.ear(i)
+    let spot = app.Spot.Channel(ear)
     let on = title_or(m, m.s.output_of(i), "")
     if i == app.DUO && on != "" && second_device(m) is .Some(b) { on = l.tf("{} and {}", [on, title_of(m, b)]) }
-    let own = if m.s.output_at(i) is .Some(n) { !m.s.outputs.v[n].profile().tunes.v.is_empty() } else { false }
+    let own = if m.s.output_at(ear) is .Some(n) { !m.s.outputs.v[n].profile().tunes.v.is_empty() } else { false }
     let about = if on == "" { l.t("No output") } else if own { l.tf("Plays on {}, with sounds of its own", [on]) } else { l.tf("Plays on {}", [on]) }
     let _ = page_head(mut ui, mut m, mut v, spot, mut a, CHANNEL_ICONS[i], channel_name(l, i), about)
+    if i == app.DUO { duo_sides(mut ui, mut m, mut v, mut a) }
 
     let wide = a.w >= 1000.0
     let low: f32 = if wide { 208.0 } else { 208.0 * 2.0 + 14.0 }
@@ -36,17 +39,52 @@ fn channel_page(mut ui: Ui, mut m: app.Model, mut v: View, page: R, i: u64) need
     let _ = b.top(14.0)
     let cells = four_cells(mut b, wide, [1.0, 1.5], [1.0, 1.15], [1.0, 1.7, 0.95, 1.1])
     let rest = tone_card(mut ui, mut m, spot, cells[0])
-    test_row(mut ui, m, rest, i)
-    space_card(mut ui, mut m, cells[1], i)
-    smart_card(mut ui, mut m, cells[2], i)
+    test_row(mut ui, m, rest, ear)
+    space_card(mut ui, mut m, cells[1], ear)
+    smart_card(mut ui, mut m, cells[2], ear)
     place_card(mut ui, mut m, cells[3], i)
     ui.scroll_end(me, shown, all)
+}
+
+/// Whose sound this is: a switch between the two devices of the duo channel.
+priv fn duo_sides(mut ui: Ui, mut m: app.Model, mut v: View, mut a: R) needs { win.Win } {
+    let l = m.lang
+    let line = a.top(34.0)
+    let _ = a.top(12.0)
+    let ear = v.ear(app.DUO)
+    let other = if v.second { app.DUO } else { app.TWIN }
+    // one of them can take over what the other one has
+    if m.s.tune(ear) != m.s.tune(other) {
+        let text = l.t(if v.second { "Copy from 1" } else { "Copy from 2" })
+        let at = line.take_right(ui.button_width(text, true))
+        let _ = line.take_right(12.0)
+        if ui.button(id("copy side"), at, text, icons.COPY, .Ghost) {
+            let spot = app.Spot.Channel(ear)
+            m.settle(spot)
+            let t = m.s.tune(other)
+            m.s.edit_tune(ear, { mut to => to = t.clone() })
+            m.settle(spot)
+            m.say_undo(l.t("Both devices sound the same now"), .Last(spot))
+        }
+        let over = ui.over(at)
+        ui.hint(at, over, l.t("Takes over the equalizer, the preset and the effects"))
+    }
+    let two = if second_device(m) is .Some(b) { title_of(m, b) } else { l.t("No second device") }
+    let names = ["1 · ${title_or(m, m.s.output_of(app.DUO), l.t("No output"))}", "2 · $two"]
+    let at: u64 = if v.second { 1 } else { 0 }
+    if ui.segments(id("side"), line.left(line.w.min(620.0)), names, mut at) {
+        // a test sound is for one pair of ears
+        if m.hub({ h => h.is_testing(ear) }) { m.brain().send(.Test(ear, .None)) }
+        v.second = at == 1
+    }
 }
 
 /// Sounds to try the settings with.
 priv fn test_row(mut ui: Ui, m: app.Model, rest: R, i: u64) needs { win.Win } {
     let l = m.lang
     let playing = m.hub({ h => h.is_testing(i) })
+    // nobody would hear it
+    let deaf = i == app.TWIN && second_device(m) is .None && !playing
     let a = rest
     let _ = a.top(6.0)
     let b = a.top(32.0)
@@ -54,15 +92,17 @@ priv fn test_row(mut ui: Ui, m: app.Model, rest: R, i: u64) needs { win.Win } {
     let _ = ui.g.text(label, l.t("Test"), BODY, ui.g.skin.soft, .Left)
     let which = id("which test")
     let hints = [l.t("Music with bass, voice and treble"), l.t("Footsteps, moving around you"), l.t("One tone from the lowest to the highest"), l.t("Noise")]
+    ui.g.fade = if deaf { 0.35 } else { 1.0 }
     for n in 0u64..4 {
         let at = b.left(34.0).mid(32.0, 32.0)
         let mine = playing && ui.memo(which) == n.to_f32()
-        if ui.icon_button(sub(5, "test", n), at, if mine { icons.STOP } else { TEST_ICONS[n] }, mine, hints[n]) {
+        if ui.icon_button(sub(5, "test", n), at, if mine { icons.STOP } else { TEST_ICONS[n] }, mine, hints[n]) && !deaf {
             let sound: Option<dsp.TestSound> = if mine { .None } else { .Some(dsp.TEST_SOUNDS[n]) }
             m.brain().send(.Test(i, sound))
             ui.set_memo(which, n.to_f32())
         }
     }
+    ui.g.fade = 1.0
     if playing { ui.again = true }
 }
 
@@ -221,5 +261,5 @@ fn output_picker(mut ui: Ui, mut m: app.Model, a: R, i: u64) needs { win.Win } {
         for d in list { menu.push(Item { icon: output_icon(m, .Some(d.id.clone())), mark: own == .Some(d.id.clone()), ..item(device_title(m, d)) }) }
         ui.open_menu(me, a, menu)
     }
-    if ui.picked(me) is .Some(n) { m.s.set_output(i, if n >= 1 && n <= list.len() { .Some(list[n - 1].id.clone()) } else { .None }) }
+    if ui.picked(me) is .Some(n) { m.set_output(i, if n >= 1 && n <= list.len() { .Some(list[n - 1].id.clone()) } else { .None }) }
 }

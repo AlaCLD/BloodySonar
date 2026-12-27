@@ -357,6 +357,25 @@ test "the duo channel gets two devices" {
         h.click("Spotify")
         h.click("Duo")
         assert(h.m.s.apps.lookup("spotify.exe") == .Some(app.DUO))
+        // each of them has a sound of its own
+        h.v.go(mut h.ui, .Channel(app.DUO))
+        h.rest()
+        assert(h.find("Copy from 2") is .None)
+        h.m.s.edit_tune(app.DUO, { mut t => t.sound.preamp = 5.0 })
+        h.click("2 · Headphones (Wireless Headset)")
+        h.rest()
+        assert(h.v.spot(h.m) == .Some(app.Spot.Channel(app.TWIN)) && h.m.s.tune(app.TWIN).sound.preamp == 0.0)
+        assert(h.m.hub({ x => x.chans[app.TWIN].watched.get() && !x.chans[app.DUO].watched.get() }))
+        h.m.s.edit_tune(app.TWIN, { mut t => t.sound.preamp = -3.0 })
+        h.rest()
+        assert(h.m.s.tune(app.DUO).sound.preamp == 5.0)
+        // one takes over what the other one has, and thinks better of it
+        h.click("Copy from 1")
+        assert(h.m.s.tune(app.TWIN).sound.preamp == 5.0)
+        h.ctrl('Z')
+        assert(h.m.s.tune(app.TWIN).sound.preamp == -3.0 && h.m.s.tune(app.DUO).sound.preamp == 5.0)
+        h.v.go(mut h.ui, .Mixer)
+        h.rest()
         // and gone again, with nothing forgotten
         h.m.s.channels[app.DUO].shown = false
         h.rest()

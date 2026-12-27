@@ -442,10 +442,11 @@ pub fn Ui.picker(mut ui: Ui, i: u64, a: R, icon: str, text: str, st: Style) -> b
         let c = b.left(26.0)
         ui.g.icon(r(c.x, c.y, 18.0, c.h), icon, ui.g.skin.soft)
     }
-    if a.w >= 150.0 || ui.g.fits(text, st, b.w - 18.0) || !ui.g.fits(text, st, b.w) {
+    if a.w >= 150.0 || ui.g.fits(text, st, b.w - 18.0) || a.w >= 100.0 && !ui.g.fits(text, st, b.w) {
         let d = b.take_right(18.0)
         ui.g.icon(d.mid(18.0, 18.0), icons.DOWN, ui.g.skin.soft)
     }
+    if t.hover && !ui.g.fits(text, st, b.w) { ui.hint(a, true, text) }
     let _ = ui.g.text(b, text, st, ui.g.skin.ink, .Left)
     t.clicked
 }

@@ -130,7 +130,10 @@ priv fn rename_preset(mut m: app.Model, spot: app.Spot, old: str, typed: str) ne
         for i in 0..m.s.inputs.v.len() { m.s.inputs.v[i].tune.preset = renamed(m.s.inputs.v[i].tune.preset, old, new) }
     } else {
         for i in 0..m.s.sounds.len() { if m.s.sounds[i].name == old { m.s.sounds[i].name = new.clone() } }
-        for i in 0..m.s.channels.len() { m.s.channels[i].tune.preset = renamed(m.s.channels[i].tune.preset, old, new) }
+        for i in 0..m.s.channels.len() {
+            m.s.channels[i].tune.preset = renamed(m.s.channels[i].tune.preset, old, new)
+            if m.s.channels[i].also_tune.clone() is .Some(t) { m.s.channels[i].also_tune = .Some(app.Tune { preset: renamed(t.preset, old, new), ..t }) }
+        }
         for i in 0..m.s.outputs.v.len() {
             for k in 0..m.s.outputs.v[i].profiles.len() {
                 for c in 0..m.s.outputs.v[i].profiles[k].tunes.v.len() {

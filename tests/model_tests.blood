@@ -54,6 +54,37 @@ test "a drag is one step and undo goes back" {
     } }
 }
 
+test "undo keeps the two devices of the duo channel apart" {
+    provide { std.Unsafe } { provide { win.Win } {
+        let m = model()?
+        let (one, two) = (Spot.Channel(DUO), Spot.Channel(TWIN))
+        for (spot, i, v) in [(one.clone(), DUO, 6.0f32), (two.clone(), TWIN, -8.0f32)] {
+            m.after(0.01, .Some(spot.clone()), false)
+            m.s.edit_tune(i, { mut t => t.sound.preamp = v })
+            m.settle(spot)
+        }
+        assert(m.s.tune(DUO).sound.preamp == 6.0 && m.s.tune(TWIN).sound.preamp == -8.0)
+        m.undo(two)
+        assert(m.s.tune(DUO).sound.preamp == 6.0 && m.s.tune(TWIN).sound.preamp == 0.0)
+        m.redo(two)
+        m.undo(one)
+        assert(m.s.tune(DUO).sound.preamp == 0.0 && m.s.tune(TWIN).sound.preamp == -8.0)
+        // and so does comparing two versions
+        m.swap_ab(two)
+        assert(m.is_b(two) && !m.is_b(one))
+        // when the devices change places, the history goes along
+        m.s.now_output = .Some("a")
+        m.s.channels[DUO].also = .Some("b")
+        m.set_output(DUO, .Some("b"))
+        assert(m.s.tune(DUO).sound.preamp == -8.0 && m.s.tune(TWIN).sound.preamp == 0.0)
+        assert(m.is_b(one) && !m.is_b(two))
+        m.undo(one)
+        m.redo(two)
+        assert(m.s.tune(DUO).sound.preamp == 0.0 && m.s.tune(TWIN).sound.preamp == 6.0)
+        m.close()
+    } }
+}
+
 test "leaving a page finishes the step" {
     provide { std.Unsafe } { provide { win.Win } {
         let m = model()?

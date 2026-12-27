@@ -184,7 +184,7 @@ fn Model.key(m: Model, spot: Spot) -> str {
             let own = m.s.output_at(i)
             if own is .Some(at) {
                 let o = m.s.outputs.v[at]
-                if !o.profile().tunes.v.is_empty() { return "$i\n${m.s.outputs.ids[at]}\n${o.current}" }
+                if !o.profile().tunes.v.is_empty() { return "${tune_at(i)}\n${m.s.outputs.ids[at]}\n${o.current}" }
             }
             "$i"
         }
@@ -204,7 +204,7 @@ priv fn Model.part_by_key(m: Model, key: str) -> Option<Part> {
         return .Some(.Output(m.s.outputs.v[i].clone()))
     }
     let n = std.text.parse_u64(words[0]) catch { _ => return .None }
-    if words.len() < 3 { return .Some(.Sound(m.s.channels[n].tune.clone())) }
+    if words.len() < 3 { return .Some(.Sound(m.s.general_tune(n))) }
     let i = m.s.outputs.find(.Some(words[1].clone()))?
     let at = std.text.parse_u64(words[2]) catch { _ => return .None }
     if at >= m.s.outputs.v[i].profiles.len() { return .None }
@@ -286,6 +286,17 @@ priv fn Model.forget_moved(mut m: Model) {
         m.other.retain({ p => !std.text.contains(p.key, mark) })
     }
 }
+
+/// Hears a channel on another device. The history of a sound stays with the device it was made for.
+pub fn Model.set_output(mut m: Model, channel: u64, to: Option<str>) {
+    m.settle(.Channel(DUO))
+    m.settle(.Channel(TWIN))
+    if !m.s.set_output(channel, to) { return }
+    for i in 0..m.past.len() { m.past[i].key = changed_places(m.past[i].key) }
+    for i in 0..m.other.len() { m.other[i].key = changed_places(m.other[i].key) }
+}
+
+priv fn changed_places(key: str) -> str { if key == "$DUO" { "$TWIN" } else if key == "$TWIN" { "$DUO" } else { key.clone() } }
 
 /// Puts a change into the history right away.
 pub fn Model.settle(mut m: Model, spot: Spot) {
@@ -370,14 +381,11 @@ pub fn Model.take_back(mut m: Model, u: Undo) {
 /// Sends the settings to the audio threads. Only what changed, unless `all`.
 priv fn Model.push(m: Model, all: bool) needs { win.Win } {
     m.brain.hub.with { h =>
-        for i in 0..CHANNELS {
+        for i in 0..audio.CHANNELS {
             let p = m.s.strip(i)
             if all || p != m.pushed.strip(i) { h.set_chan(i, p) }
             h.set_room(i, m.s.tune(i).sound.room())
         }
-        let p = m.s.twin_strip()
-        if all || p != m.pushed.twin_strip() { h.set_chan(audio.TWIN, p) }
-        h.set_room(audio.TWIN, m.s.tune(DUO).sound.room())
         let p = m.s.mic_params()
         if all || p != m.pushed.mic_params() { h.set_mic(p) }
     }

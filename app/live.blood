@@ -256,12 +256,7 @@ pub layer World.Live(real: view std.sync.Mutex<Real>, hub: view std.sync.Shared<
     }
     fn play(plan: audio.Plan, mic: audio.MicPlan) { real.with({ mut r => r.play(hub, plan, mic) }) }
     fn tick() { real.with({ mut r => r.engine.tick(hub) }) }
-    fn try_sound(channel: u64, sound: Option<dsp.TestSound>) {
-        real.with({ mut r =>
-            r.engine.test_sound(hub, channel, sound)
-            if channel == DUO { r.engine.test_sound(hub, audio.TWIN, sound) }
-        })
-    }
+    fn try_sound(channel: u64, sound: Option<dsp.TestSound>) { real.with({ mut r => r.engine.test_sound(hub, channel, sound) }) }
     fn set_profile(id: str, p: dsp.EqParams) { real.with({ mut r => r.set_profile(hub, id, p) }) }
     fn outlets() -> Vec<str> { real.with({ mut r => r.engine.outlet_names() }) }
     fn health(id: str) -> audio.Health { real.with({ mut r => r.engine.health(id) }) }

@@ -153,6 +153,20 @@ priv fn found_in(played: [f32], heard: [f32]) -> (u64, f32) {
     best
 }
 
+/// How many times louder a channel has become on its way.
+priv fn gain_of(t: dsp.Taps) -> f32 {
+    let a: Vec<f32> = Vec.filled(12000, 0.0)
+    let b: Vec<f32> = Vec.filled(12000, 0.0)
+    t.before.tail(mut a)
+    t.after.tail(mut b)
+    let (x, y) = (0.0f32, 0.0f32)
+    for i in 0..a.len() {
+        x += a[i] * a[i]
+        y += b[i] * b[i]
+    }
+    (y / x.max(1e-20)).sqrt()
+}
+
 /// `TIZBAS_LONG` makes it go on for that many seconds, to see whether two clocks stay together.
 priv fn on_two(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.Engine, one: str, two: str, real: bool) needs { win.Win, std.sys.Stdio, std.sys.Threads } fails { win.Fault } {
     let seconds = std.text.parse_u64(win.variable("TIZBAS_LONG")) catch { _ => 2u64 }
@@ -160,7 +174,8 @@ priv fn on_two(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.E
         for i in [audio.DUO, audio.TWIN] { h.chans[i].watched.set(true) }
         // the first one is where the noise comes from, so it has to stay silent there
         h.set_chan(audio.DUO, dsp.StripParams { volume: 0.0 })
-        h.set_chan(audio.TWIN, dsp.StripParams { volume: 1.0 })
+        // and the second one has an equalizer of its own
+        h.set_chan(audio.TWIN, dsp.StripParams { eq: dsp.EqParams { preamp: 6.0 }, volume: 1.0 })
     }
     let channels: Vec<audio.ChannelPlan> = []
     for _ in 0..audio.CHANNELS { channels.push(audio.ChannelPlan {}) }
@@ -197,6 +212,7 @@ priv fn on_two(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.E
         let c = h.chans.view_of()
         (c[audio.DUO].delay.get(), c[audio.TWIN].delay.get(), c[audio.DUO].drops.get(), c[audio.TWIN].drops.get(), c[audio.DUO].left.take(), c[audio.TWIN].left.take())
     }
+    let louder = hub.with { h => [gain_of(h.chans[audio.DUO].taps), gain_of(h.chans[audio.TWIN].taps)] }
     let (one_at, one_like) = found_in(played, a)
     let (two_at, two_like) = found_in(played, b)
     std.sys.Stdio.eprintln("delay ${v.0} and ${v.1} ms, dropouts ${v.2} and ${v.3}, at the end ${v.4} and ${v.5}, like what was played: $one_like and $two_like, ${one_at.to_i64() - two_at.to_i64()} samples apart")
@@ -204,8 +220,12 @@ priv fn on_two(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.E
     // just like with two, so they don't count
     assert(v.3 == 0 && v.1 > 3.0 && v.1 < 120.0 && two_like > 0.5)
     if real { assert(v.2 == 0 && v.0 > 3.0 && v.0 < 120.0 && one_like > 0.5) }
+    // each with its own equalizer
+    std.sys.Stdio.eprintln("the equalizers make it ${louder[0]} and ${louder[1]} times as loud")
+    assert((louder[1] - 1.995).abs() < 0.15)
+    if real { assert((louder[0] - 1.0).abs() < 0.08) }
     // and each at a volume of its own
-    assert(v.4 == 0.0 && v.5 > TINY * 0.3 && v.5 < TINY * 3.0)
+    assert(v.4 == 0.0 && v.5 > TINY * 0.6 && v.5 < TINY * 6.0)
     // the second one is taken away while the first one plays on
     channels[audio.TWIN] = audio.ChannelPlan {}
     e.apply(hub, audio.Plan { channels, latency: .Balanced }, audio.MicPlan {})
