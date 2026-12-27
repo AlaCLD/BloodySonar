@@ -14,6 +14,8 @@ A free equalizer, mixer and microphone processor for everything Windows plays, i
 
 ![The equalizer of the game channel](docs/equalizer.png)
 
+![The mixer with the duo channel, which plays on two devices at once](docs/duo.png)
+
 | ![Mixer](docs/mixer.png) | ![Microphone](docs/microphone.png) |
 | --- | --- |
 

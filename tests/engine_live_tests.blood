@@ -15,20 +15,20 @@ priv fn pick(d: audio.Devices) -> Option<str> needs { win.Win } {
 }
 
 /// Two of them, and rather a silent one than none. That one comes first, so that nothing that starts playing
-/// meanwhile gets into it.
-priv fn pick_two(d: audio.Devices) -> Option<(str, str)> needs { win.Win } {
+/// meanwhile gets into it. The flag says whether the first one is real.
+priv fn pick_two(d: audio.Devices) -> Option<(str, str, bool)> needs { win.Win } {
     let p = audio.Programs.new()
     let (free, silent): (Vec<str>, Vec<str>) = ([], [])
     for x in d.list() {
         if !x.output || !x.active || x.kind.is_own() || p.sessions(d, [x.id.clone()]).view_of().any({ s => s.active }) { continue }
         if x.kind is .Headphones | .Speakers | .Display { free.push(x.id.clone()) } else if x.kind is .Virtual { silent.push(x.id.clone()) }
     }
-    if free.len() >= 2 { return .Some((free[0].clone(), free[1].clone())) }
-    if free.len() == 1 && silent.len() > 0 { .Some((silent[0].clone(), free[0].clone())) } else { .None }
+    if free.len() >= 2 { return .Some((free[0].clone(), free[1].clone(), true)) }
+    if free.len() == 1 && silent.len() > 0 { .Some((silent[0].clone(), free[0].clone(), false)) } else { .None }
 }
 
-/// Plays the noise for a while.
-priv fn hum(p: audio.Player, mut r: dsp.Rng, ms: u64) needs { win.Win } fails { win.Fault } {
+/// Plays the noise for a while, and writes down what it was.
+priv fn hum(p: audio.Player, mut r: dsp.Rng, ms: u64, mut played: Vec<f32>) needs { win.Win } fails { win.Fault } {
     let end = win.now() + ms * 1000000
     let x: Vec<f32> = []
     while win.now() < end {
@@ -37,6 +37,7 @@ priv fn hum(p: audio.Player, mut r: dsp.Rng, ms: u64) needs { win.Win } fails { 
         x.clear()
         for _ in 0..n {
             let v = TINY * r.next()
+            played.push(v)
             for _ in 0..p.format.chans { x.push(v) }
         }
         p.write(n, x)?
@@ -54,12 +55,13 @@ priv fn all_the_way(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: au
     let p = audio.open_player(d, spare, true, 0)?
     p.start(p.period)?
     let r = dsp.Rng.new(5)
-    hum(p, mut r, 200)?
+    let played: Vec<f32> = []
+    hum(p, mut r, 200, mut played)?
     let t = win.now()
     e.apply(hub, plan, audio.MicPlan {})
     std.sys.Stdio.eprintln("started in ${(win.now() - t) / 1000000} ms")
     for _ in 0u64..12 {
-        hum(p, mut r, 100)?
+        hum(p, mut r, 100, mut played)?
         e.tick(hub)
     }
     let health = e.health(spare)
@@ -85,13 +87,13 @@ priv fn all_the_way(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: au
     // heard by itself instead
     let direct = audio.Plan { channels: [audio.ChannelPlan { source: .Some(spare.clone()), output: .Some(spare.clone()), programs: [(own, true)] }], latency: .Balanced }
     e.apply(hub, direct, audio.MicPlan {})
-    hum(p, mut r, 700)?
+    hum(p, mut r, 700, mut played)?
     let more = hub.with { h => (h.chans[0].delay.get(), h.chans[0].drops.get()) }
     std.sys.Stdio.eprintln("with the program by itself: delay ${more.0} ms, dropouts ${more.1}")
     assert(more.0 > 0.0 && more.1 == 0)
     // a test sound, and then everything off
     e.test_sound(hub, 0, .Some(dsp.TestSound.Noise))
-    hum(p, mut r, 300)?
+    hum(p, mut r, 300, mut played)?
     e.test_sound(hub, 0, .None)
     let t = win.now()
     e.apply(hub, audio.Plan {}, audio.MicPlan {})
@@ -114,10 +116,10 @@ test "sound goes all the way, on one device and on two" {
             if done is .Err(x) { std.sys.Stdio.eprintln(x.message()) }
             assert(done is .Ok(_))
         }
-        if pick_two(d) is .Some((one, two)) {
+        if pick_two(d) is .Some((one, two, real)) {
             let hub = std.sync.Shared.new(audio.Hub.new()?)
             let e = audio.Engine.new(hub)
-            let done = try on_two(d, hub, mut e, one, two)
+            let done = try on_two(d, hub, mut e, one, two, real)
             e.close(hub)
             hub.release_with { move h => h.close() }
             if done is .Err(x) { std.sys.Stdio.eprintln(x.message()) }
@@ -128,29 +130,31 @@ test "sound goes all the way, on one device and on two" {
     } }
 }
 
-/// How far apart two pieces of the same noise are, in samples, and how alike they are there.
-/// Compares a short piece only: two clocks are never quite the same, and a noise forgives nothing.
-priv fn apart(a: [f32], b: [f32]) -> (i64, f32) {
+/// Looks for a short piece out of the middle of `heard` in what was played. How many samples before the end of
+/// it that was, and how alike the two are. Only a short one: two clocks are never quite the same, and a noise
+/// forgives nothing.
+priv fn found_in(played: [f32], heard: [f32]) -> (u64, f32) {
     let n: u64 = 512
-    let most = (a.len() - n) / 2
+    let mid = heard.len() / 2
+    let from = std.num.max(played.len(), heard.len() * 2) - heard.len() * 2
     let power: f32 = 0.0
-    for i in 0..n { power += a[most + i] * a[most + i] }
-    let best = (0i64, 0.0f32)
-    for shift in 0..2 * most {
+    for i in 0..n { power += heard[mid + i] * heard[mid + i] }
+    let best = (0u64, 0.0f32)
+    for at in from..played.len() - n {
         let (sum, own) = (0.0f32, 0.0f32)
         for i in 0..n {
-            let y = b[shift + i]
-            sum += a[most + i] * y
+            let y = played[at + i]
+            sum += heard[mid + i] * y
             own += y * y
         }
         let like = sum / (power * own).sqrt().max(1e-20)
-        if like > best.1 { best = (shift.to_i64() - most.to_i64(), like) }
+        if like > best.1 { best = (played.len() - at, like) }
     }
     best
 }
 
 /// `TIZBAS_LONG` makes it go on for that many seconds, to see whether two clocks stay together.
-priv fn on_two(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.Engine, one: str, two: str) needs { win.Win, std.sys.Stdio, std.sys.Threads } fails { win.Fault } {
+priv fn on_two(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.Engine, one: str, two: str, real: bool) needs { win.Win, std.sys.Stdio, std.sys.Threads } fails { win.Fault } {
     let seconds = std.text.parse_u64(win.variable("TIZBAS_LONG")) catch { _ => 2u64 }
     hub.with { h =>
         for i in [audio.DUO, audio.TWIN] { h.chans[i].watched.set(true) }
@@ -165,10 +169,11 @@ priv fn on_two(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.E
     let p = audio.open_player(d, one, false, 0)?
     p.start(p.period)?
     let r = dsp.Rng.new(5)
-    hum(p, mut r, 200)?
+    let played: Vec<f32> = []
+    hum(p, mut r, 200, mut played)?
     e.apply(hub, audio.Plan { channels: channels.clone(), latency: .Balanced }, audio.MicPlan {})
     for n in 0..seconds * 10 {
-        hum(p, mut r, 100)?
+        hum(p, mut r, 100, mut played)?
         e.tick(hub)
         // the start doesn't count
         if n == 5 { hub.with { h => for i in [audio.DUO, audio.TWIN] {
@@ -192,21 +197,21 @@ priv fn on_two(d: audio.Devices, hub: std.sync.Shared<audio.Hub>, mut e: audio.E
         let c = h.chans.view_of()
         (c[audio.DUO].delay.get(), c[audio.TWIN].delay.get(), c[audio.DUO].drops.get(), c[audio.TWIN].drops.get(), c[audio.DUO].left.take(), c[audio.TWIN].left.take())
     }
-    let (shift, like) = apart(a, b)
-    std.sys.Stdio.eprintln("delay ${v.0} and ${v.1} ms, dropouts ${v.2} and ${v.3}, at the end ${v.4} and ${v.5}, alike $like, $shift samples apart")
-    // the same sound, without a gap, on both of them
-    assert(v.2 == 0 && v.3 == 0)
-    // virtual devices don't play at an even pace, so the first one gets more time
-    assert(v.0 > 3.0 && v.0 < 250.0 && v.1 > 3.0 && v.1 < 120.0)
-    assert(like > 0.5)
+    let (one_at, one_like) = found_in(played, a)
+    let (two_at, two_like) = found_in(played, b)
+    std.sys.Stdio.eprintln("delay ${v.0} and ${v.1} ms, dropouts ${v.2} and ${v.3}, at the end ${v.4} and ${v.5}, like what was played: $one_like and $two_like, ${one_at.to_i64() - two_at.to_i64()} samples apart")
+    // what was played, without a gap, on both of them. Virtual devices don't play at an even pace, with one output
+    // just like with two, so they don't count
+    assert(v.3 == 0 && v.1 > 3.0 && v.1 < 120.0 && two_like > 0.5)
+    if real { assert(v.2 == 0 && v.0 > 3.0 && v.0 < 120.0 && one_like > 0.5) }
     // and each at a volume of its own
     assert(v.4 == 0.0 && v.5 > TINY * 0.3 && v.5 < TINY * 3.0)
     // the second one is taken away while the first one plays on
     channels[audio.TWIN] = audio.ChannelPlan {}
     e.apply(hub, audio.Plan { channels, latency: .Balanced }, audio.MicPlan {})
-    hum(p, mut r, 500)?
+    hum(p, mut r, 500, mut played)?
     assert(e.health(one) == .Fine && e.health(two) == .Off)
-    assert(hub.with { h => h.chans[audio.DUO].drops.get() } == 0)
+    assert(hub.with { h => h.chans[audio.DUO].drops.get() } == 0 || !real)
     e.apply(hub, audio.Plan {}, audio.MicPlan {})
     p.close()
 }
